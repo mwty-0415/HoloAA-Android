@@ -13,6 +13,7 @@ import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
 import android.view.View
+import android.widget.AdapterView
 import android.widget.ArrayAdapter
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
@@ -50,6 +51,7 @@ class MainActivity : AppCompatActivity() {
 
     private val songLabels = mutableListOf<String>()
     private val songLabelToQuery = linkedMapOf<String, String>()
+    private var hasSavedBoardPlan: Boolean = false
 
     private val bridgeLogListener = object : AndroidHostBridge.LogListener {
         override fun onLog(level: String, message: String) {
@@ -108,6 +110,12 @@ class MainActivity : AppCompatActivity() {
         refreshPermissionBadges()
     }
 
+    private val boardWebViewLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult(),
+    ) {
+        refreshBoardPlanSummary()
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         binding = ActivityMainBinding.inflate(layoutInflater)
@@ -118,7 +126,7 @@ class MainActivity : AppCompatActivity() {
         Shizuku.addRequestPermissionResultListener(shizukuPermissionListener)
         Shizuku.addBinderReceivedListenerSticky(shizukuBinderListener)
 
-        setupDifficultySpinner()
+        setupTaskModeAndSpinners()
         setupClickListeners()
         refreshPermissionBadges()
         initPythonAndSongs(refreshSongs = false)
@@ -148,13 +156,70 @@ class MainActivity : AppCompatActivity() {
         super.onDestroy()
     }
 
-    private fun setupDifficultySpinner() {
-        val diffs = listOf("expert", "hard", "normal", "easy")
-        val adapter = ArrayAdapter(this, android.R.layout.simple_spinner_item, diffs).apply {
+    private fun setupTaskModeAndSpinners() {
+        val modes = listOf(
+            "单机打歌（自动识曲 / 手动）",
+            "目标刷分 / 清体力",
+            "自动补 AP / S",
+            "自动点面板（0 钻石保护）",
+        )
+        binding.spinnerTaskMode.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_item, modes).apply {
             setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
         }
-        binding.spinnerDifficulty.adapter = adapter
+        binding.spinnerTaskMode.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
+                updateModeCardsVisibility(position)
+            }
+
+            override fun onNothingSelected(parent: AdapterView<*>?) {
+                updateModeCardsVisibility(0)
+            }
+        }
+        binding.spinnerTaskMode.setSelection(0)
+        updateModeCardsVisibility(0)
+
+        val diffs = listOf("expert", "hard", "normal", "easy")
+        val diffAdapter = ArrayAdapter(this, android.R.layout.simple_spinner_item, diffs).apply {
+            setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
+        }
+        binding.spinnerDifficulty.adapter = diffAdapter
         binding.spinnerDifficulty.setSelection(0)
+
+        val farmDiffAdapter = ArrayAdapter(this, android.R.layout.simple_spinner_item, diffs).apply {
+            setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
+        }
+        binding.spinnerFarmDifficulty.adapter = farmDiffAdapter
+        binding.spinnerFarmDifficulty.setSelection(0)
+
+        val lbOptions = listOf("0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "自动", "保持设置")
+        val farmLbAdapter = ArrayAdapter(this, android.R.layout.simple_spinner_item, lbOptions).apply {
+            setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
+        }
+        binding.spinnerFarmLbCost.adapter = farmLbAdapter
+        binding.spinnerFarmLbCost.setSelection(0)
+
+        val apsLbAdapter = ArrayAdapter(this, android.R.layout.simple_spinner_item, lbOptions).apply {
+            setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
+        }
+        binding.spinnerApsLbCost.adapter = apsLbAdapter
+        binding.spinnerApsLbCost.setSelection(0)
+
+        val apsTargets = listOf("AP+S", "仅AP", "仅S")
+        val apsTargetAdapter = ArrayAdapter(this, android.R.layout.simple_spinner_item, apsTargets).apply {
+            setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
+        }
+        binding.spinnerApsTarget.adapter = apsTargetAdapter
+        binding.spinnerApsTarget.setSelection(0)
+    }
+
+    private fun updateModeCardsVisibility(position: Int) {
+        binding.cardModeStandalone.visibility = if (position == 0) View.VISIBLE else View.GONE
+        binding.cardModeFarm.visibility = if (position == 1) View.VISIBLE else View.GONE
+        binding.cardModeAps.visibility = if (position == 2) View.VISIBLE else View.GONE
+        binding.cardModeBoard.visibility = if (position == 3) View.VISIBLE else View.GONE
+        if (position == 3) {
+            refreshBoardPlanSummary()
+        }
     }
 
     private fun setupClickListeners() {
@@ -214,6 +279,14 @@ class MainActivity : AppCompatActivity() {
             runTestOcrOnce()
         }
 
+        binding.btnOpenBoardWebview.setOnClickListener {
+            boardWebViewLauncher.launch(Intent(this, BoardWebViewActivity::class.java))
+        }
+
+        binding.btnImportBoardClipboard.setOnClickListener {
+            importBoardPlanFromClipboard()
+        }
+
         binding.btnSaveOffset.setOnClickListener {
             val off = parseOffsetMs()
             lifecycleScope.launch(Dispatchers.IO) {
@@ -232,12 +305,83 @@ class MainActivity : AppCompatActivity() {
             if (!ScreenCaptureService.isRunning()) {
                 Toast.makeText(this, "提示：尚未启动屏幕共享，请先点「授权截屏」", Toast.LENGTH_SHORT).show()
             }
-            val songQuery = resolveSelectedSongQuery()
-            val diff = binding.spinnerDifficulty.selectedItem?.toString() ?: "expert"
             val offsetMs = parseOffsetMs()
             val noteSpeed = parseNoteSpeed()
+            val modeIdx = binding.spinnerTaskMode.selectedItemPosition
+
+            val songQuery = resolveSelectedSongQuery()
+            val diff = binding.spinnerDifficulty.selectedItem?.toString() ?: "expert"
             val loopMode = binding.switchLoop.isChecked
             val autoDetect = binding.switchAutoDetect.isChecked
+
+            var taskMode = "standalone"
+            val payload = JSONObject()
+            var modeDesc = if (autoDetect) "单机打歌/自动识曲" else "单机打歌/手动选曲"
+
+            when (modeIdx) {
+                1 -> {
+                    val targetScore = binding.editTargetScore.text?.toString()?.replace(",", "")?.trim()?.toLongOrNull() ?: 0L
+                    val clearBoost = binding.switchClearBoost.isChecked
+                    if (targetScore <= 0L && !clearBoost) {
+                        Toast.makeText(this, "请输入目标分数或勾选「清完体力即停」", Toast.LENGTH_LONG).show()
+                        return@setOnClickListener
+                    }
+                    taskMode = if (targetScore > 0L) "target_score" else "clear_boost"
+                    val farmSongRaw = binding.inputFarmSong.text?.toString()?.trim().orEmpty()
+                    val farmSong = songLabelToQuery[farmSongRaw] ?: farmSongRaw
+                    val farmDiff = binding.spinnerFarmDifficulty.selectedItem?.toString() ?: "expert"
+                    val farmRuns = binding.editFarmRuns.text?.toString()?.trim()?.toIntOrNull()?.coerceAtLeast(0) ?: 0
+                    val lbSel = binding.spinnerFarmLbCost.selectedItem?.toString() ?: "0"
+
+                    payload.put("mode", taskMode)
+                    payload.put("target_score", targetScore)
+                    payload.put("clear_boost", clearBoost || taskMode == "clear_boost")
+                    payload.put("song", farmSong)
+                    payload.put("difficulty", farmDiff)
+                    payload.put("runs", farmRuns)
+                    payload.put("offset_ms", offsetMs)
+                    payload.put("note_speed", noteSpeed)
+                    applyLbOptionToPayload(payload, lbSel)
+                    modeDesc = if (taskMode == "target_score") "目标刷分($targetScore)" else "自动清体力"
+                }
+
+                2 -> {
+                    taskMode = "ap_s"
+                    val apsTarget = when (binding.spinnerApsTarget.selectedItemPosition) {
+                        1 -> "ap"
+                        2 -> "s"
+                        else -> "both"
+                    }
+                    val apsDiffs = binding.editApsDifficulties.text?.toString()?.trim().orEmpty().ifBlank { "expert" }
+                    val apsRetries = binding.editApsMaxRetries.text?.toString()?.trim()?.toIntOrNull()?.coerceAtLeast(1) ?: 2
+                    val lbSel = binding.spinnerApsLbCost.selectedItem?.toString() ?: "0"
+
+                    payload.put("mode", "ap_s")
+                    payload.put("ap_s_target", apsTarget)
+                    payload.put("ap_s_difficulties", apsDiffs)
+                    payload.put("ap_s_max_retries", apsRetries)
+                    payload.put("ap_s_use_filter", binding.switchApsUseFilter.isChecked)
+                    payload.put("runs", 0)
+                    payload.put("offset_ms", offsetMs)
+                    payload.put("note_speed", noteSpeed)
+                    applyLbOptionToPayload(payload, lbSel)
+                    modeDesc = "自动补 AP/S ($apsTarget, $apsDiffs)"
+                }
+
+                3 -> {
+                    if (!hasSavedBoardPlan) {
+                        Toast.makeText(this, "请先通过内置浏览器抓取或从剪贴板导入面板方案", Toast.LENGTH_LONG).show()
+                        return@setOnClickListener
+                    }
+                    taskMode = "board"
+                    payload.put("fast_path", true)
+                    payload.put("equip_connect_cards", binding.switchBoardConnectCards.isChecked)
+                    payload.put("skip_if_matched", binding.switchBoardSkipMatched.isChecked)
+                    payload.put("reconcile", binding.switchBoardReconcile.isChecked)
+                    payload.put("dry_run", binding.switchBoardDryRun.isChecked)
+                    modeDesc = "自动点面板(0钻石保护)"
+                }
+            }
 
             val intent = Intent(this, FloatingControlService::class.java).apply {
                 action = FloatingControlService.ACTION_SHOW
@@ -247,10 +391,11 @@ class MainActivity : AppCompatActivity() {
                 putExtra(FloatingControlService.EXTRA_NOTE_SPEED, noteSpeed)
                 putExtra(FloatingControlService.EXTRA_LOOP_MODE, loopMode)
                 putExtra(FloatingControlService.EXTRA_AUTO_DETECT, autoDetect)
+                putExtra(FloatingControlService.EXTRA_TASK_MODE, taskMode)
+                putExtra(FloatingControlService.EXTRA_TASK_PAYLOAD_JSON, payload.toString())
             }
             startService(intent)
-            val modeTag = if (autoDetect) "自动识曲" else "手动选曲"
-            appendLog("INFO", "已开启悬浮控制条（$modeTag）：曲目=${songQuery.ifBlank { "(未指定)" }} [$diff] offset=${offsetMs}ms")
+            appendLog("INFO", "已开启悬浮控制条（$modeDesc）：offset=${offsetMs}ms")
         }
 
         binding.btnStopAll.setOnClickListener {
@@ -278,6 +423,96 @@ class MainActivity : AppCompatActivity() {
             bridge.clearLogs()
             syncLogsFromBridge()
             Toast.makeText(this, "日志已清空", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun applyLbOptionToPayload(payload: JSONObject, selection: String) {
+        when (selection) {
+            "自动" -> {
+                payload.put("lb_auto", true)
+            }
+            "保持设置" -> {
+                payload.put("lb_auto", false)
+            }
+            else -> {
+                payload.put("lb_auto", false)
+                val v = selection.toIntOrNull()
+                if (v != null) {
+                    payload.put("lb_cost", v)
+                }
+            }
+        }
+    }
+
+    private fun importBoardPlanFromClipboard() {
+        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        val clip = cm.primaryClip
+        val raw = if (clip != null && clip.itemCount > 0) {
+            clip.getItemAt(0).coerceToText(this)?.toString().orEmpty()
+        } else {
+            ""
+        }
+        if (raw.isBlank()) {
+            Toast.makeText(this, "剪贴板为空，请先复制 holodori.best 面板 JSON", Toast.LENGTH_LONG).show()
+            return
+        }
+        lifecycleScope.launch(Dispatchers.IO) {
+            try {
+                val resJson = bridge.saveBoardPlanJson(raw)
+                val obj = JSONObject(resJson)
+                withContext(Dispatchers.Main) {
+                    if (obj.optBoolean("ok", false)) {
+                        val mc = obj.optInt("member_count", 0)
+                        val resets = obj.optInt("total_resets", 0)
+                        val unlocks = obj.optInt("total_unlocks", 0)
+                        val cards = obj.optInt("total_connect_cards", 0)
+                        val msg = "已从剪贴板导入面板方案：$mc 名成员（重置 $resets / 解锁 $unlocks / 连结卡 $cards）"
+                        appendLog("INFO", msg)
+                        Toast.makeText(this@MainActivity, msg, Toast.LENGTH_LONG).show()
+                        refreshBoardPlanSummary()
+                    } else {
+                        val err = obj.optString("error", "导入失败")
+                        appendLog("WARNING", "导入面板 JSON 失败：$err")
+                        Toast.makeText(this@MainActivity, err, Toast.LENGTH_LONG).show()
+                    }
+                }
+            } catch (t: Throwable) {
+                withContext(Dispatchers.Main) {
+                    appendLog("ERROR", "导入面板 JSON 异常：${t.message}")
+                }
+            }
+        }
+    }
+
+    private fun refreshBoardPlanSummary() {
+        lifecycleScope.launch(Dispatchers.IO) {
+            try {
+                val resJson = bridge.getSavedBoardPlanSummary()
+                val obj = JSONObject(resJson)
+                withContext(Dispatchers.Main) {
+                    val exists = obj.optBoolean("ok", false) && obj.optBoolean("exists", false)
+                    hasSavedBoardPlan = exists
+                    if (!exists) {
+                        binding.txtBoardSummary.text = getString(R.string.board_summary_empty)
+                    } else {
+                        val mc = obj.optInt("member_count", 0)
+                        val resets = obj.optInt("total_resets", 0)
+                        val unlocks = obj.optInt("total_unlocks", 0)
+                        val cards = obj.optInt("total_connect_cards", 0)
+                        val membersArr = obj.optJSONArray("members")
+                        val names = mutableListOf<String>()
+                        if (membersArr != null) {
+                            for (i in 0 until membersArr.length().coerceAtMost(6)) {
+                                names.add(membersArr.getJSONObject(i).optString("member", ""))
+                            }
+                        }
+                        val tail = if (names.isNotEmpty()) "\n成员：${names.joinToString("、")}" else ""
+                        binding.txtBoardSummary.text =
+                            "已就绪面板方案：$mc 名成员（重置 $resets / 解锁 $unlocks / 连结卡 $cards）$tail"
+                    }
+                }
+            } catch (_: Throwable) {
+            }
         }
     }
 
@@ -398,8 +633,15 @@ class MainActivity : AppCompatActivity() {
                         songLabels,
                     )
                     binding.inputSong.setAdapter(adapter)
+                    val farmSongAdapter = ArrayAdapter(
+                        this@MainActivity,
+                        android.R.layout.simple_dropdown_item_1line,
+                        songLabels,
+                    )
+                    binding.inputFarmSong.setAdapter(farmSongAdapter)
                     appendLog("INFO", "Python 核心就绪，已加载曲库 ${labels.size} 首")
                     refreshPermissionBadges()
+                    refreshBoardPlanSummary()
                 }
             } catch (t: Throwable) {
                 withContext(Dispatchers.Main) {

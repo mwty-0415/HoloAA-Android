@@ -197,6 +197,24 @@ def parse_totals(items: list[OcrItem], screen_w: float = 1280.0) -> ResultCounts
     labels = find_labels(items)
     rows = {k: _row_numbers(v, items, screen_w * 0.35) for k, v in labels.items()}
     counts = {j: rows[j][0] for j in JUDGEMENTS if rows.get(j)}
+    if "perfect" in labels:
+        # 兼容 Ver.1.3.100 开启 PERFECT+ 后上下两行（PERFECT+ / PERFECT）合并累加，同时避开右上角 ALL PERFECT!
+        base_p = labels["perfect"]
+        great_lbl = labels.get("great")
+        extra_p_cands = [
+            it
+            for it in items
+            if it is not base_p
+            and classify_label(it.text) == "perfect"
+            and abs(it.x - base_p.x) <= 60.0
+            and 12.0 <= (base_p.cy - it.cy) <= 75.0
+            and (great_lbl is None or it.cy < great_lbl.cy)
+        ]
+        for it in sorted(extra_p_cands, key=lambda x: base_p.cy - x.cy):
+            extra_nums = _row_numbers(it, items, screen_w * 0.35)
+            if extra_nums:
+                counts["perfect"] = counts.get("perfect", 0) + extra_nums[0]
+                break
     score = max(rows["score"]) if rows.get("score") else None
     if (score is None or score == 0) and "score" in labels:
         below = _below_number(labels["score"], items, max_dy=65.0, max_dx=260.0)

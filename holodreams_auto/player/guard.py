@@ -39,8 +39,13 @@ class LifeDepleted(RuntimeError):
 
 
 def load_template(path: Path = TEMPLATE_PATH) -> np.ndarray | None:
+    target = Path(path)
+    if target == TEMPLATE_PATH and not target.is_file():
+        bundled = Path(__file__).resolve().parent.parent / "assets" / "play_pause.png"
+        if bundled.is_file():
+            target = bundled
     try:
-        data = np.fromfile(path, np.uint8)
+        data = np.fromfile(target, np.uint8)
     except OSError:
         return None
     return cv2.imdecode(data, cv2.IMREAD_COLOR) if data.size else None

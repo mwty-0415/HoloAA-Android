@@ -29,6 +29,10 @@
             </intent-filter>
         </activity>
 
+        <activity
+            android:name=".ui.BoardWebViewActivity"
+            android:exported="false" />
+
         <service
             android:name=".capture.ScreenCaptureService"
             android:enabled="true"

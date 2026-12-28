@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import contextlib
 import inspect
 import logging
 import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 from ..config import Config
 from ..device.base import FrameSource, TouchBackend
@@ -271,15 +273,28 @@ class PlaySession:
             self.touch,
             **cp_kwargs,
         )
-        with raised_thread_priority():
+        is_android_local = str(getattr(self.cfg.device, "backend", "")).strip().lower() == "android_local"
+        priority_ctx = contextlib.nullcontext() if is_android_local else raised_thread_priority()
+        run_kwargs: dict[str, Any] = {
+            "stop": stop,
+            "max_duration_s": max_duration_s,
+            "idle_timeout_s": idle_timeout_s,
+            "pause_template": self.guard_template,
+            "guard_lost_s": (
+                max(3.5, self.cfg.play.guard_lost_s) if is_android_local else max(1.5, self.cfg.play.guard_lost_s)
+            ),
+            "check_life_zero": use_life_guard,
+        }
+        if is_android_local:
+            run_kwargs.update(
+                raise_visual_priority=False,
+                post_lock_yield_s=0.012,
+                disable_gc=True,
+            )
+        with priority_ctx:
             cstats = player.run(
                 self.source,
-                stop=stop,
-                max_duration_s=max_duration_s,
-                idle_timeout_s=idle_timeout_s,
-                pause_template=self.guard_template,
-                guard_lost_s=max(1.5, self.cfg.play.guard_lost_s),
-                check_life_zero=use_life_guard,
+                **run_kwargs,
             )
             self.last_fps = cstats.fps or None
             estats = ExecStats(

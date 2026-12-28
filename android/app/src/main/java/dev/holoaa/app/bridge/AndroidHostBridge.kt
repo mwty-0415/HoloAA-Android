@@ -198,6 +198,42 @@ class AndroidHostBridge(
         ).toString()
     }
 
+    fun startAutoTask(taskJson: String, listener: LogListener?): String {
+        if (!runtimeInitialized) ensureRuntimeInitialized()
+        lastRegionSeq = -1L
+        activePlayListener = listener
+        touchClient.ensureBound(2500L)
+        val entry = ensurePythonStarted().getModule(ENTRY_MODULE)
+        return entry.callAttr("start_auto_task", taskJson, pythonLogSink).toString()
+    }
+
+    fun getBoardExtractorJs(): String {
+        if (!runtimeInitialized) ensureRuntimeInitialized()
+        val entry = ensurePythonStarted().getModule(ENTRY_MODULE)
+        return entry.callAttr("get_board_extractor_js").toString()
+    }
+
+    fun saveBoardPlanJson(rawJson: String): String {
+        if (!runtimeInitialized) ensureRuntimeInitialized()
+        val entry = ensurePythonStarted().getModule(ENTRY_MODULE)
+        return entry.callAttr("save_board_plan_json_str", rawJson).toString()
+    }
+
+    fun getSavedBoardPlanSummary(): String {
+        if (!runtimeInitialized) ensureRuntimeInitialized()
+        val entry = ensurePythonStarted().getModule(ENTRY_MODULE)
+        return entry.callAttr("get_saved_board_plan_summary").toString()
+    }
+
+    fun startBoardOptimize(optionsJson: String, listener: LogListener?): String {
+        if (!runtimeInitialized) ensureRuntimeInitialized()
+        lastRegionSeq = -1L
+        activePlayListener = listener
+        touchClient.ensureBound(2500L)
+        val entry = ensurePythonStarted().getModule(ENTRY_MODULE)
+        return entry.callAttr("start_board_optimize", optionsJson, pythonLogSink).toString()
+    }
+
     fun stopPlay(): String {
         if (!Python.isStarted()) {
             touchClient.releaseAll()

@@ -398,7 +398,7 @@ class Runner:
                     errors += 1
                     logger.error("补 AP/S 导航/运行异常 (%d/%d)：%s", errors, loop.max_errors, e)
                     if loop.max_errors > 0 and errors >= loop.max_errors:
-                        self._notify_safe("error", "HoloDreams-Auto 补 AP/S 异常停止", str(e))
+                        self._notify_safe("error", "HoloAA 补 AP/S 异常停止", str(e))
                         raise
                     self._sleep(3.0)
         finally:
@@ -416,7 +416,7 @@ class Runner:
         self.last_ap_s_summary = summary
         logger.info("补 AP/S 完成：%s", summary)
         if not self.stop.is_set():
-            self._notify_safe("done", "HoloDreams-Auto 补 AP/S 完成", summary)
+            self._notify_safe("done", "HoloAA 补 AP/S 完成", summary)
         return completed
 
     def run(self) -> int:
@@ -453,7 +453,7 @@ class Runner:
                 if reached:
                     reason = "，".join(reached)
                     logger.info("已达成活动目标（%s），停止打歌（共完成 %d 局）", reason, completed)
-                    self._notify_safe("done", "HoloDreams-Auto 活动目标已达成", f"{reason}（共完成 {completed} 局）")
+                    self._notify_safe("done", "HoloAA 活动目标已达成", f"{reason}（共完成 {completed} 局）")
                     break
                 if loop.target_score > 0:
                     if counts.score is not None and counts.score >= loop.target_score:
@@ -465,7 +465,7 @@ class Runner:
                         )
                         self._notify_safe(
                             "done",
-                            "HoloDreams-Auto 刷分目标已达成",
+                            "HoloAA 刷分目标已达成",
                             f"本局得分 {counts.score} >= 目标 {loop.target_score}（共完成 {completed} 局）",
                         )
                         break
@@ -479,7 +479,7 @@ class Runner:
             except LbExhausted as e:
                 if loop.clear_boost:
                     logger.info("演出能量已清空（%s），清体力任务完成", e)
-                    self._notify_safe("done", "HoloDreams-Auto 清体力完成", f"共完成 {completed} 局演出")
+                    self._notify_safe("done", "HoloAA 清体力完成", f"共完成 {completed} 局演出")
                 else:
                     logger.info("%s，停止运行", e)
                 break
@@ -497,7 +497,7 @@ class Runner:
                 errors += 1
                 logger.error("导航/运行异常 (%d/%d)：%s", errors, loop.max_errors, e)
                 if loop.max_errors > 0 and errors >= loop.max_errors:
-                    self._notify_safe("error", "HoloDreams-Auto 异常停止", str(e))
+                    self._notify_safe("error", "HoloAA 异常停止", str(e))
                     raise
                 self._sleep(3.0)
         return completed

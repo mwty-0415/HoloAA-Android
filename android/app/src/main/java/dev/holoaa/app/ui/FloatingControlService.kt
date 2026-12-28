@@ -38,6 +38,8 @@ class FloatingControlService : Service() {
         const val EXTRA_NOTE_SPEED = "extra_note_speed"
         const val EXTRA_LOOP_MODE = "extra_loop_mode"
         const val EXTRA_AUTO_DETECT = "extra_auto_detect"
+        const val EXTRA_TASK_MODE = "extra_task_mode"
+        const val EXTRA_TASK_PAYLOAD_JSON = "extra_task_payload_json"
     }
 
     private lateinit var windowManager: WindowManager
@@ -58,6 +60,8 @@ class FloatingControlService : Service() {
     private var noteSpeed: Double = 10.0
     private var loopMode: Boolean = true
     private var autoDetect: Boolean = true
+    private var taskMode: String = "standalone"
+    private var taskPayloadJson: String = "{}"
     private var isPlaying: Boolean = false
     private var isCollapsed: Boolean = false
 
@@ -65,7 +69,12 @@ class FloatingControlService : Service() {
         override fun onLog(level: String, message: String) {
             mainHandler.post {
                 txtStatusLine?.text = message
-                if (message.contains("单机打歌已停止") || level == "ERROR") {
+                if (
+                    message.contains("单机打歌已停止") ||
+                    message.contains("自动任务已停止") ||
+                    message.contains("自动点面板已停止") ||
+                    level == "ERROR"
+                ) {
                     refreshPlayStateFromPython()
                 }
             }
@@ -96,6 +105,8 @@ class FloatingControlService : Service() {
                     noteSpeed = intent.getDoubleExtra(EXTRA_NOTE_SPEED, noteSpeed)
                     loopMode = intent.getBooleanExtra(EXTRA_LOOP_MODE, loopMode)
                     autoDetect = intent.getBooleanExtra(EXTRA_AUTO_DETECT, autoDetect)
+                    taskMode = intent.getStringExtra(EXTRA_TASK_MODE)?.trim()?.ifBlank { "standalone" } ?: taskMode
+                    taskPayloadJson = intent.getStringExtra(EXTRA_TASK_PAYLOAD_JSON)?.trim()?.ifBlank { "{}" } ?: taskPayloadJson
                 }
                 ensureOverlayAttached()
                 updateUiTexts()
@@ -225,45 +236,101 @@ class FloatingControlService : Service() {
     }
 
     private fun startPlayingAsync() {
-        if (!autoDetect && songQuery.isBlank()) {
-            txtStatusLine?.text = "请先在主界面选择曲目（或开启自动识曲）"
-            return
-        }
-        isPlaying = true
-        updateUiTexts()
-        txtStatusLine?.text = if (autoDetect && songQuery.isBlank()) {
-            "自动识曲中…"
-        } else {
-            "启动中：$songQuery [$difficulty]..."
-        }
-        Thread {
-            try {
-                val res = bridge.startStandalonePlay(
-                    songQuery = songQuery,
-                    difficulty = difficulty,
-                    offsetMs = offsetMs,
-                    noteSpeed = noteSpeed,
-                    loopMode = loopMode,
-                    listener = logListener,
-                    autoDetect = autoDetect,
-                )
-                val obj = JSONObject(res)
-                if (!obj.optBoolean("ok", false)) {
-                    val err = obj.optString("error", "启动失败")
-                    mainHandler.post {
-                        isPlaying = false
-                        updateUiTexts()
-                        txtStatusLine?.text = err
+        when (taskMode) {
+            "standalone" -> {
+                if (!autoDetect && songQuery.isBlank()) {
+                    txtStatusLine?.text = "请先在主界面选择曲目（或开启自动识曲）"
+                    return
+                }
+                isPlaying = true
+                updateUiTexts()
+                txtStatusLine?.text = if (autoDetect && songQuery.isBlank()) {
+                    "自动识曲中…"
+                } else {
+                    "启动中：$songQuery [$difficulty]..."
+                }
+                Thread {
+                    try {
+                        val res = bridge.startStandalonePlay(
+                            songQuery = songQuery,
+                            difficulty = difficulty,
+                            offsetMs = offsetMs,
+                            noteSpeed = noteSpeed,
+                            loopMode = loopMode,
+                            listener = logListener,
+                            autoDetect = autoDetect,
+                        )
+                        handleStartResponse(res)
+                    } catch (t: Throwable) {
+                        handleStartException(t)
                     }
-                }
-            } catch (t: Throwable) {
-                mainHandler.post {
-                    isPlaying = false
-                    updateUiTexts()
-                    txtStatusLine?.text = "启动异常: ${t.message}"
-                }
+                }.start()
             }
-        }.start()
+
+            "target_score", "clear_boost", "ap_s" -> {
+                isPlaying = true
+                updateUiTexts()
+                txtStatusLine?.text = when (taskMode) {
+                    "target_score" -> "启动目标刷分中…"
+                    "clear_boost" -> "启动自动清体力中…"
+                    else -> "启动自动补 AP/S 中…"
+                }
+                Thread {
+                    try {
+                        val obj = try {
+                            JSONObject(taskPayloadJson)
+                        } catch (_: Throwable) {
+                            JSONObject()
+                        }
+                        obj.put("mode", taskMode)
+                        obj.put("offset_ms", offsetMs)
+                        obj.put("note_speed", noteSpeed)
+                        val res = bridge.startAutoTask(obj.toString(), logListener)
+                        handleStartResponse(res)
+                    } catch (t: Throwable) {
+                        handleStartException(t)
+                    }
+                }.start()
+            }
+
+            "board" -> {
+                isPlaying = true
+                updateUiTexts()
+                txtStatusLine?.text = "启动自动点面板（0 钻石保护）…"
+                Thread {
+                    try {
+                        val res = bridge.startBoardOptimize(taskPayloadJson, logListener)
+                        handleStartResponse(res)
+                    } catch (t: Throwable) {
+                        handleStartException(t)
+                    }
+                }.start()
+            }
+
+            else -> {
+                txtStatusLine?.text = "未知任务模式：$taskMode"
+            }
+        }
+    }
+
+    private fun handleStartResponse(res: String) {
+        val obj = JSONObject(res)
+        if (!obj.optBoolean("ok", false)) {
+            val err = obj.optString("error", "启动失败")
+            mainHandler.post {
+                isPlaying = false
+                updateUiTexts()
+                txtStatusLine?.text = err
+            }
+        }
+    }
+
+    private fun handleStartException(t: Throwable) {
+        mainHandler.post {
+            isPlaying = false
+            updateUiTexts()
+            txtStatusLine?.text = "启动异常: ${t.message}"
+        }
     }
 
     private fun stopPlayingAndRelease() {

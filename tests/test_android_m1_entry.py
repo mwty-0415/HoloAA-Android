@@ -343,6 +343,7 @@ class TestAndroidM1EntryAndProject(unittest.TestCase):
             "rikka.shizuku.ShizukuProvider",
             "${applicationId}.shizuku",
             ".ui.MainActivity",
+            ".ui.BoardWebViewActivity",
             ".ui.FloatingControlService",
             ".capture.ScreenCaptureService",
         ):
@@ -486,8 +487,13 @@ class TestAndroidM1EntryAndProject(unittest.TestCase):
             "fun ort_ocr_status()",
             "fun ort_run_det(",
             "fun ort_run_rec_ctc(",
+            "fun startAutoTask(",
+            "fun getBoardExtractorJs()",
+            "fun saveBoardPlanJson(",
+            "fun getSavedBoardPlanSummary()",
+            "fun startBoardOptimize(",
         ):
-            self.assertIn(token, bridge_txt, f"AndroidHostBridge.kt 缺少 M1.5/M2-A1 逻辑: {token}")
+            self.assertIn(token, bridge_txt, f"AndroidHostBridge.kt 缺少 M1.5/M2 逻辑: {token}")
         self.assertNotIn("elapsedRealtimeNanos", bridge_txt)
         self.assertNotIn('builtins.callAttr("eval"', bridge_txt)
         self.assertNotIn("eval(", bridge_txt)
@@ -551,8 +557,48 @@ class TestAndroidM1EntryAndProject(unittest.TestCase):
             "bridge.isOcrReady()",
             "bridge.testOcrOnce()",
             "OCR: ",
+            "BoardWebViewActivity",
+            "spinnerTaskMode",
+            "EXTRA_TASK_MODE",
+            "EXTRA_TASK_PAYLOAD_JSON",
+            "btnOpenBoardWebview",
+            "btnImportBoardClipboard",
+            "bridge.saveBoardPlanJson",
+            "bridge.getSavedBoardPlanSummary",
         ):
             self.assertIn(token, main_act_txt, f"MainActivity.kt 缺少关键逻辑: {token}")
+
+        # BoardWebViewActivity 与布局：域名白名单、受控 JS 桥、轮询 __HOLO_BOARD_JSON
+        board_web_txt = (
+            android_root
+            / "app"
+            / "src"
+            / "main"
+            / "java"
+            / "dev"
+            / "holoaa"
+            / "app"
+            / "ui"
+            / "BoardWebViewActivity.kt"
+        ).read_text(encoding="utf-8")
+        for token in (
+            "https://holodori.best/tools/optimizer",
+            "holodori.best",
+            "www.holodori.best",
+            "@JavascriptInterface",
+            "HoloBoardBridge",
+            "__HOLO_BOARD_JSON",
+            "bridge.getBoardExtractorJs()",
+            "bridge.saveBoardPlanJson(",
+        ):
+            self.assertIn(token, board_web_txt, f"BoardWebViewActivity.kt 缺少关键逻辑: {token}")
+
+        board_layout_txt = (
+            android_root / "app" / "src" / "main" / "res" / "layout" / "activity_board_webview.xml"
+        ).read_text(encoding="utf-8")
+        ET.fromstring(board_layout_txt)
+        for token in ("web_board", "btn_board_back", "btn_board_refresh", "btn_board_extract", "txt_board_web_status"):
+            self.assertIn(token, board_layout_txt, f"activity_board_webview.xml 缺少元素: {token}")
 
         floating_txt = (
             android_root
@@ -566,8 +612,16 @@ class TestAndroidM1EntryAndProject(unittest.TestCase):
             / "ui"
             / "FloatingControlService.kt"
         ).read_text(encoding="utf-8")
-        for token in ("EXTRA_AUTO_DETECT", "autoDetect = autoDetect", "自动识曲中"):
-            self.assertIn(token, floating_txt, f"FloatingControlService.kt 缺少自动识曲逻辑: {token}")
+        for token in (
+            "EXTRA_AUTO_DETECT",
+            "EXTRA_TASK_MODE",
+            "EXTRA_TASK_PAYLOAD_JSON",
+            "autoDetect = autoDetect",
+            "自动识曲中",
+            "bridge.startAutoTask(",
+            "bridge.startBoardOptimize(",
+        ):
+            self.assertIn(token, floating_txt, f"FloatingControlService.kt 缺少多模式逻辑: {token}")
 
         layout_txt = (android_root / "app" / "src" / "main" / "res" / "layout" / "activity_main.xml").read_text(
             encoding="utf-8"
@@ -582,6 +636,13 @@ class TestAndroidM1EntryAndProject(unittest.TestCase):
             "btn_clear_logs",
             "switch_auto_detect",
             "btn_test_ocr",
+            "spinner_task_mode",
+            "card_mode_standalone",
+            "card_mode_farm",
+            "card_mode_aps",
+            "card_mode_board",
+            "btn_open_board_webview",
+            "btn_import_board_clipboard",
         ):
             self.assertIn(token, layout_txt, f"activity_main.xml 缺少界面元素: {token}")
         for token in (
@@ -1164,6 +1225,367 @@ class TestAndroidM1EntryAndProject(unittest.TestCase):
                 self.assertTrue(vision_ran.wait(timeout=2.5))
                 android_entry.stop_play(timeout_s=3.0)
             self.assertTrue(any("vision_fallback" in m for _, m in v_logs))
+
+    def test_guard_load_template_falls_back_to_bundled_apk_asset(self) -> None:
+        """M2-A2：当 TEMPLATE_PATH 缺失时，guard.load_template() 自动回退随包 assets/play_pause.png。"""
+        from holodreams_auto.player import guard as guard_mod
+
+        real_tpl = load_template()
+        self.assertIsNotNone(real_tpl)
+        assert real_tpl is not None
+        ok_enc, png_bytes = cv2.imencode(".png", real_tpl)
+        self.assertTrue(ok_enc)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_pkg_root = Path(tmp) / "holodreams_auto"
+            fake_guard_py = fake_pkg_root / "player" / "guard.py"
+            fake_asset = fake_pkg_root / "assets" / "play_pause.png"
+            fake_guard_py.parent.mkdir(parents=True, exist_ok=True)
+            fake_asset.parent.mkdir(parents=True, exist_ok=True)
+            fake_asset.write_bytes(png_bytes.tobytes())
+
+            missing_default = Path(tmp) / "missing_resource" / "play_pause.png"
+            with (
+                mock.patch.object(guard_mod, "TEMPLATE_PATH", missing_default),
+                mock.patch.object(guard_mod, "__file__", str(fake_guard_py)),
+            ):
+                loaded = guard_mod.load_template(missing_default)
+                self.assertIsNotNone(loaded)
+                assert loaded is not None
+                self.assertEqual(loaded.shape, real_tpl.shape)
+
+                # 传入显式不存在的非默认路径时不得回退
+                explicit_missing = Path(tmp) / "other_missing.png"
+                self.assertIsNone(guard_mod.load_template(explicit_missing))
+
+    def test_play_session_play_chart_android_local_vs_pc_tuning(self) -> None:
+        """M2-A2：PlaySession.play_chart 在 android_local 下跳过外层提优并透传 M1.7 参数，PC 端保持原行为。"""
+        from contextlib import contextmanager
+        from holodreams_auto.config import Config
+        from holodreams_auto.player.chart_player import ChartPlayStats
+        from holodreams_auto.player.session import PlaySession
+
+        synth_chart = Chart(
+            music_id="m_sess_m2",
+            difficulty="expert",
+            score_level=26,
+            measure_count=4,
+            wave_offset_s=0.0,
+            base_bpm=120.0,
+            bpms=[BpmPoint(0.0, 120.0, 0.0)],
+            speeds=[SpeedPoint(0.0, 1.0, 0.0)],
+            taps=[TapNote(1.0, 0.5, 2, 2, False)],
+            slides=[],
+        )
+
+        class _StubSource:
+            size = (1600, 720)
+
+            def grab(self):
+                return np.zeros((720, 1600, 3), dtype=np.uint8), time.perf_counter()
+
+        class _StubTouch:
+            is_keyboard_lanes = False
+
+            def down(self, f, x, y):
+                pass
+
+            def move(self, f, x, y):
+                pass
+
+            def up(self, f):
+                pass
+
+            def flush(self):
+                pass
+
+            def release_all(self):
+                pass
+
+        for backend_name in ("android_local", "pc"):
+            cfg = Config()
+            cfg.device.backend = backend_name
+            cfg.play.guard_lost_s = 2.0
+            prio_entered = {"count": 0}
+            captured_kwargs: list[dict[str, object]] = []
+
+            @contextmanager
+            def _fake_prio():
+                prio_entered["count"] += 1
+                yield
+
+            def _fake_run(self_cp, source, **kwargs):
+                captured_kwargs.append(dict(kwargs))
+                return ChartPlayStats(frames=10, fps=60.0, actions_sent=2, actions_total=2)
+
+            with (
+                mock.patch("holodreams_auto.player.session.raised_thread_priority", side_effect=_fake_prio),
+                mock.patch("holodreams_auto.player.session.ChartPlayer.run", new=_fake_run),
+            ):
+                sess = PlaySession(cfg, _StubSource(), _StubTouch())  # type: ignore[arg-type]
+                outcome = sess.play_chart("m_sess_m2", "expert", preloaded_chart=synth_chart)
+
+            self.assertEqual(outcome.actual_method, "chart")
+            self.assertEqual(len(captured_kwargs), 1)
+            kw = captured_kwargs[0]
+            if backend_name == "android_local":
+                self.assertEqual(prio_entered["count"], 0, "android_local 不得进入外层 raised_thread_priority()")
+                self.assertGreaterEqual(float(kw["guard_lost_s"]), 3.5)
+                self.assertIs(kw["raise_visual_priority"], False)
+                self.assertAlmostEqual(float(kw["post_lock_yield_s"]), 0.012, places=6)
+                self.assertIs(kw["disable_gc"], True)
+            else:
+                self.assertEqual(prio_entered["count"], 1, "PC 端必须保留外层 raised_thread_priority()")
+                self.assertAlmostEqual(float(kw["guard_lost_s"]), 2.0, places=6)
+                self.assertNotIn("raise_visual_priority", kw)
+                self.assertNotIn("post_lock_yield_s", kw)
+                self.assertNotIn("disable_gc", kw)
+
+    def test_start_auto_task_modes_validation_and_realtime_log_forwarding(self) -> None:
+        """M2-A2：start_auto_task 覆盖 target_score / clear_boost / ap_s 参数校验、配置映射与日志实时转发。"""
+        import logging as _logging
+
+        class _OcrHost(_MockAndroidHost):
+            def ocr_read(self, _bgr, _w, _h, _roi):
+                return []
+
+        host = _OcrHost(width=1600, height=720)
+        with tempfile.TemporaryDirectory() as tmp:
+            android_entry.init_runtime(tmp, host)
+
+            # 1) 参数校验拦截
+            self.assertFalse(json.loads(android_entry.start_auto_task("{bad json"))["ok"])
+            self.assertFalse(json.loads(android_entry.start_auto_task(json.dumps({"mode": "unknown"})))["ok"])
+            self.assertFalse(
+                json.loads(android_entry.start_auto_task(json.dumps({"mode": "target_score", "target_score": 0})))["ok"]
+            )
+            self.assertFalse(
+                json.loads(
+                    android_entry.start_auto_task(json.dumps({"mode": "clear_boost", "difficulty": "master"}))
+                )["ok"]
+            )
+
+            # 2) 三模式完整跑通并校验 Runner 配置与实时日志转发
+            cases = [
+                (
+                    "target_score",
+                    {
+                        "mode": "target_score",
+                        "target_score": "2,963,619",
+                        "song": "BIBBIDIBA",
+                        "difficulty": "expert",
+                        "lb_cost": 0,
+                        "runs": 5,
+                        "offset_ms": -18.5,
+                        "note_speed": 10.2,
+                    },
+                ),
+                (
+                    "clear_boost",
+                    {
+                        "mode": "clear_boost",
+                        "difficulty": "hard",
+                        "lb_auto": True,
+                        "runs": 0,
+                        "offset_ms": -19.0,
+                        "note_speed": 10.0,
+                    },
+                ),
+                (
+                    "ap_s",
+                    {
+                        "mode": "ap_s",
+                        "ap_s_target": "ap",
+                        "ap_s_difficulties": "hard,expert",
+                        "ap_s_max_retries": 3,
+                        "ap_s_use_filter": False,
+                        "lb_cost": 0,
+                    },
+                ),
+            ]
+
+            for expected_mode, payload in cases:
+                captured_cfg: list[object] = []
+                logs: list[tuple[str, str]] = []
+                done_ev = threading.Event()
+                status_while_running: list[dict[str, object]] = []
+
+                class _FakeRunner:
+                    def __init__(self, cfg, nav, session, store, stop=None) -> None:
+                        captured_cfg.append(cfg)
+                        self.last_ap_s_summary = "补打汇总：完成 2 局" if expected_mode == "ap_s" else ""
+
+                    def run(self) -> int:
+                        status_while_running.append(json.loads(android_entry.get_status()))
+                        _logging.getLogger("holodreams_auto.runner").info("模拟核心日志：模式=%s 得分=3000000", expected_mode)
+                        done_ev.set()
+                        return 2
+
+                with (
+                    mock.patch("holodreams_auto.android_entry.make_navigator") as m_nav,
+                    mock.patch("holodreams_auto.android_entry.PlaySession") as m_sess,
+                    mock.patch("holodreams_auto.android_entry.Runner", new=_FakeRunner),
+                ):
+                    m_nav.return_value = mock.MagicMock(humanizer=None)
+                    m_sess.return_value = mock.MagicMock()
+                    res = json.loads(
+                        android_entry.start_auto_task(
+                            json.dumps(payload, ensure_ascii=False),
+                            log_callback=lambda lvl, msg: logs.append((lvl, msg)),
+                        )
+                    )
+                    self.assertTrue(res["ok"], f"{expected_mode} 启动失败: {res}")
+                    self.assertEqual(res["mode"], expected_mode)
+                    self.assertTrue(done_ev.wait(timeout=3.0))
+                    stop_res = json.loads(android_entry.stop_play(timeout_s=3.0))
+                    self.assertTrue(stop_res["ok"])
+
+                self.assertEqual(len(captured_cfg), 1)
+                rcfg = captured_cfg[0]
+                self.assertEqual(rcfg.device.backend, "android_local")
+                self.assertEqual(rcfg.play.mode, "chart")
+                self.assertEqual(rcfg.game.play_method, "chart")
+                self.assertFalse(rcfg.loop.auto_live)
+                self.assertEqual(status_while_running[0]["mode"], expected_mode)
+                self.assertEqual(json.loads(android_entry.get_status())["mode"], "")
+
+                if expected_mode == "target_score":
+                    self.assertEqual(rcfg.loop.target_score, 2963619)
+                    self.assertEqual(rcfg.loop.song, "BIBBIDIBA")
+                    self.assertEqual(rcfg.loop.runs, 5)
+                    self.assertEqual(rcfg.game.lb_cost, 0)
+                    self.assertAlmostEqual(rcfg.play.chart_offset_ms, -18.5, places=5)
+                elif expected_mode == "clear_boost":
+                    self.assertTrue(rcfg.loop.clear_boost)
+                    self.assertTrue(rcfg.game.lb_auto)
+                    self.assertIsNone(rcfg.game.lb_cost)
+                    self.assertEqual(rcfg.game.difficulty, "hard")
+                elif expected_mode == "ap_s":
+                    self.assertEqual(rcfg.loop.ap_s_target, "ap")
+                    self.assertEqual(rcfg.loop.ap_s_difficulties, "hard,expert")
+                    self.assertEqual(rcfg.loop.ap_s_max_retries, 3)
+                    self.assertFalse(rcfg.loop.ap_s_use_filter)
+                    self.assertEqual(rcfg.game.lb_cost, 0)
+
+                joined = "\n".join(msg for _, msg in logs)
+                self.assertIn(f"模拟核心日志：模式={expected_mode} 得分=3000000", joined)
+                self.assertIn("全自动任务已完成", joined)
+
+    def test_board_optimizer_mobile_pipeline_and_ort_open_ocr_bridge(self) -> None:
+        """M2-B：校验提取 JS、方案校验原子写盘、摘要读取、run_board_plan 调度及 ORT-only 宿主直连 open_ocr。"""
+        import logging as _logging
+        from holodreams_auto.context import open_ocr
+
+        # 1) 提取 JS 含官方 window.__HOLO_BOARD_JSON 标记
+        js = android_entry.get_board_extractor_js()
+        self.assertTrue(len(js) > 200)
+        self.assertIn("window.__HOLO_BOARD_JSON", js)
+
+        class _OrtOnlyHost(_MockAndroidHost):
+            def ort_ocr_status(self) -> str:
+                return json.dumps({"ready": True, "keys_path": "", "error": ""})
+
+            def ort_run_det(self, _inp: bytes, h: int, w: int):
+                return np.zeros((h, w), dtype="<f4").tobytes()
+
+            def ort_run_rec_ctc(self, _inp: bytes, b: int, h: int, w: int):
+                return (np.zeros((b, 1), dtype="<i4").tobytes(), np.zeros((b, 1), dtype="<f4").tobytes(), b, 1)
+
+        host = _OrtOnlyHost(width=1600, height=720)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            android_entry.init_runtime(str(root), host)
+
+            # 校验 ORT-only 宿主经 _HostAdapter 包装后，context.open_ocr() 也能无报错直接拿到 AndroidLocalOcr（供 run_board_plan 使用）
+            cfg_check = load_config(root / "config.yaml")
+            ocr_via_ctx = open_ocr(cfg_check)
+            self.assertIsNotNone(ocr_via_ctx)
+            self.assertIsNotNone(getattr(ocr_via_ctx, "_rapid", None))
+
+            # 2) 未保存前摘要返回 exists=False；直接启动报错
+            empty_sum = json.loads(android_entry.get_saved_board_plan_summary())
+            self.assertTrue(empty_sum["ok"])
+            self.assertFalse(empty_sum["exists"])
+            no_plan_start = json.loads(android_entry.start_board_optimize("{}"))
+            self.assertFalse(no_plan_start["ok"])
+
+            # 3) 非法或空成员 JSON 必须被拒绝
+            self.assertFalse(json.loads(android_entry.save_board_plan_json_str("not json"))["ok"])
+            self.assertFalse(json.loads(android_entry.save_board_plan_json_str('{"version":5,"members":[]}'))["ok"])
+
+            # 4) 合法多成员方案原子写盘并返回准确摘要
+            sample_plan_json = json.dumps(
+                {
+                    "version": 5,
+                    "members": [
+                        {
+                            "member": "Hoshimachi Suisei",
+                            "reset_nodes": [[1, 0]],
+                            "unlock_nodes": [[0, 1], [0, 2]],
+                            "target_unlocked": [[0, 1], [0, 2]],
+                            "connect_cards": [{"slot": [0, 0], "card_id": "00014-5-uniq-0013-00"}],
+                        }
+                    ],
+                },
+                ensure_ascii=False,
+            )
+            saved = json.loads(android_entry.save_board_plan_json_str(sample_plan_json))
+            self.assertTrue(saved["ok"])
+            self.assertEqual(saved["member_count"], 1)
+            self.assertEqual(saved["total_resets"], 1)
+            self.assertEqual(saved["total_unlocks"], 2)
+            self.assertEqual(saved["total_connect_cards"], 1)
+            plan_file = root / "data" / "board_plans" / "latest_plan.json"
+            self.assertTrue(plan_file.is_file())
+
+            summary = json.loads(android_entry.get_saved_board_plan_summary())
+            self.assertTrue(summary["ok"])
+            self.assertTrue(summary["exists"])
+            self.assertEqual(summary["members"][0]["member"], "Hoshimachi Suisei")
+
+            # 5) start_board_optimize 透传参数与绝对 report_path 给 run_board_plan，并转发日志
+            captured: list[dict[str, object]] = []
+            board_logs: list[tuple[str, str]] = []
+            done_ev = threading.Event()
+
+            def _fake_run_board_plan(cfg, plan, **kwargs):
+                captured.append({"cfg": cfg, "plan": plan, "kwargs": dict(kwargs)})
+                _logging.getLogger("holodreams_auto.board_optimizer").warning("面板重置弹窗：检测到钻石字样，立即安全关闭")
+                done_ev.set()
+                return {"summary": {"resets_clicked": 1, "unlocks_clicked": 2}}
+
+            with mock.patch("holodreams_auto.board_optimizer.run_board_plan", side_effect=_fake_run_board_plan):
+                res_b = json.loads(
+                    android_entry.start_board_optimize(
+                        json.dumps(
+                            {
+                                "fast_path": True,
+                                "dry_run": True,
+                                "reconcile": True,
+                                "equip_connect_cards": False,
+                                "skip_if_matched": False,
+                            }
+                        ),
+                        log_callback=lambda lvl, msg: board_logs.append((lvl, msg)),
+                    )
+                )
+                self.assertTrue(res_b["ok"])
+                self.assertEqual(res_b["mode"], "board")
+                self.assertTrue(done_ev.wait(timeout=3.0))
+                android_entry.stop_play(timeout_s=3.0)
+
+            self.assertEqual(len(captured), 1)
+            kw_b = captured[0]["kwargs"]
+            self.assertIs(kw_b["fast_path"], True)
+            self.assertIs(kw_b["dry_run"], True)
+            self.assertIs(kw_b["reconcile"], True)
+            self.assertIs(kw_b["equip_connect_cards"], False)
+            self.assertIs(kw_b["skip_if_matched"], False)
+            expected_report = (root / "data" / "board_audit_report.json").resolve()
+            self.assertEqual(Path(str(kw_b["report_path"])).resolve(), expected_report)
+            joined_b = "\n".join(m for _, m in board_logs)
+            self.assertIn("检测到钻石字样，立即安全关闭", joined_b)
+            self.assertIn("自动点面板已完成：执行重置=1，解锁=2", joined_b)
 
 
 if __name__ == "__main__":

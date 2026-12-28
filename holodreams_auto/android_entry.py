@@ -3,17 +3,22 @@
 面向脱离电脑运行的独立 Android APK：
 - 仅依赖 Python 标准库、numpy、cv2、PyYAML、requests 与 ``holodreams_auto`` 移动端核心；
 - 供 Kotlin 层通过 Chaquopy 直接调用：
-  - :func:`init_runtime`：初始化可写目录、可选 <1MB 核心热更覆盖层与本机宿主注册；
+  - :func:`init_runtime`：初始化可写目录、只读根目录保护、可选 <1MB 核心热更覆盖层与本机宿主注册；
   - :func:`list_songs`：查询/刷新公开曲库索引供手机端选曲；
-  - :func:`start_standalone_play` / :func:`stop_play`：后台守护线程驱动 :class:`ChartPlayer` 单机 10 指看谱打歌；
-  - :func:`update_offset` / :func:`get_status`：持久化偏移微调与实时运行态查询。
+  - :func:`start_standalone_play` / :func:`start_auto_task` / :func:`start_board_optimize` / :func:`stop_play`：
+    后台守护线程驱动单机看谱打歌、全自动挂机任务（目标刷分/清体力/补 AP-S）与 0 钻石安全自动点面板；
+  - :func:`get_board_extractor_js` / :func:`save_board_plan_json_str` / :func:`get_saved_board_plan_summary`：
+    配合内置 WebView 与剪贴板完成面板方案提取、校验与原子持久化；
+  - :func:`update_offset` / :func:`get_status` / :func:`test_ocr_once`：偏移微调、运行态查询与离线识屏自检。
 """
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import logging
+import os
 import sys
 import threading
 import time
@@ -22,16 +27,25 @@ from typing import Any
 
 import numpy as np
 
-from .config import Config, load_config, save_config
+from .config import (
+    Config,
+    load_config,
+    parse_ap_s_difficulties,
+    parse_int_number,
+    save_config,
+    sync_config_aliases,
+)
+from .context import make_navigator
 from .device.android_local import (
     AndroidLocalOcr,
     AndroidLocalSource,
+    _has_ort_ocr_callbacks,
     get_android_local_host,
     open_android_local_device,
     open_android_local_ocr,
     register_android_local_host,
 )
-from .device.ppocr_onnx import _as_uint8_array
+from .device.ppocr_onnx import PpOcrOnnxEngine, _as_uint8_array
 from .geometry import Geometry
 from .nav.song_detect import detect_song_and_difficulty_from_ocr
 from .player.chart import (
@@ -43,12 +57,17 @@ from .player.chart import (
 )
 from .player.chart_player import ChartPlayer
 from .player.guard import MATCH_THRESHOLD, life_fill, load_template, pause_match
+from .player.session import PlaySession
 from .player.vision import VisionPlayer
+from .records import RecordStore
+from .runner import Runner
 
 logger = logging.getLogger(__name__)
 
 APK_API_VERSION = 1
 _VALID_DIFFICULTIES = frozenset(("easy", "normal", "hard", "expert"))
+_VALID_AUTO_MODES = frozenset(("target_score", "clear_boost", "ap_s"))
+_VALID_AP_S_TARGETS = frozenset(("both", "ap", "s"))
 
 _STATE_LOCK = threading.RLock()
 _files_dir: Path | None = None
@@ -61,6 +80,7 @@ _worker_thread: threading.Thread | None = None
 _active_touch: Any | None = None
 
 _running: bool = False
+_current_mode: str = ""
 _current_song: str = ""
 _current_difficulty: str = "expert"
 _current_offset_ms: float = -20.0
@@ -74,6 +94,7 @@ class _HostAdapter:
 
     def __init__(self, raw_host: Any) -> None:
         self._raw = raw_host
+        self._ort_ppocr: PpOcrOnnxEngine | None = None
 
     def get_frame_size(self) -> tuple[int, int]:
         fn = getattr(self._raw, "get_frame_size", None)
@@ -123,6 +144,25 @@ class _HostAdapter:
         idx_buf, score_buf, out_b, seq_len = seq
         return (_as_uint8_array(idx_buf), _as_uint8_array(score_buf), int(out_b), int(seq_len))
 
+    def _get_ort_ppocr(self) -> PpOcrOnnxEngine:
+        if self._ort_ppocr is None:
+            self._ort_ppocr = PpOcrOnnxEngine(self)
+        return self._ort_ppocr
+
+    def _ort_ocr_read_bridge(
+        self,
+        bgr_bytes: bytes,
+        width: int,
+        height: int,
+        roi_px: tuple[int, int, int, int] | None = None,
+    ) -> list[dict[str, Any]]:
+        arr = np.frombuffer(bgr_bytes, dtype=np.uint8).reshape((int(height), int(width), 3))
+        return self._get_ort_ppocr().read_boxes(arr, roi_px=roi_px)
+
+    def _ort_ocr_rec_only_bridge(self, bgr_bytes: bytes, width: int, height: int) -> str:
+        arr = np.frombuffer(bgr_bytes, dtype=np.uint8).reshape((int(height), int(width), 3))
+        return self._get_ort_ppocr().rec_only(arr)
+
     def grab_frame(self) -> tuple[Any, ...]:
         fn = getattr(self._raw, "grab_frame", None)
         if not callable(fn):
@@ -130,7 +170,16 @@ class _HostAdapter:
         return self._normalize_frame_tuple(fn())
 
     def __getattr__(self, name: str) -> Any:
-        attr = getattr(self._raw, name)
+        try:
+            attr = getattr(self._raw, name)
+        except AttributeError:
+            # 当宿主仅暴露低层 ORT OCR 回调时，透明补齐 ocr_read / ocr_rec_only，
+            # 让 context.open_ocr()（如 board_optimizer.run_board_plan）无需修改即可直连原生 PP-OCRv6
+            if name == "ocr_read" and _has_ort_ocr_callbacks(self._raw):
+                return self._ort_ocr_read_bridge
+            if name == "ocr_rec_only" and _has_ort_ocr_callbacks(self._raw):
+                return self._ort_ocr_rec_only_bridge
+            raise
         if name == "grab_region" and callable(attr):
             return lambda y0, y1: self._normalize_frame_tuple(attr(int(y0), int(y1)))
         if name == "grab_rect" and callable(attr):
@@ -157,15 +206,9 @@ def _set_last_message(msg: str) -> None:
         _last_message = str(msg)
 
 
-def _emit_log(log_callback: Any, level: str, msg: str) -> None:
+def _dispatch_log_callback(log_callback: Any, level: str, msg: str) -> None:
     _set_last_message(msg)
     lvl = str(level or "INFO").upper()
-    if lvl == "ERROR":
-        logger.error("[android_entry] %s", msg)
-    elif lvl == "WARNING":
-        logger.warning("[android_entry] %s", msg)
-    else:
-        logger.info("[android_entry] %s", msg)
     if callable(log_callback):
         try:
             log_callback(lvl, str(msg))
@@ -176,6 +219,56 @@ def _emit_log(log_callback: Any, level: str, msg: str) -> None:
             log_callback.onLog(lvl, str(msg))
         except Exception:
             logger.debug("Kotlin log_callback.onLog 回调异常（已忽略）", exc_info=True)
+
+
+def _emit_log(log_callback: Any, level: str, msg: str) -> None:
+    lvl = str(level or "INFO").upper()
+    if lvl == "ERROR":
+        logger.error("[android_entry] %s", msg)
+    elif lvl == "WARNING":
+        logger.warning("[android_entry] %s", msg)
+    else:
+        logger.info("[android_entry] %s", msg)
+    _dispatch_log_callback(log_callback, lvl, msg)
+
+
+class _CallbackLogHandler(logging.Handler):
+    """将 ``holodreams_auto`` 核心日志（INFO / WARNING / ERROR）实时转发至移动端回调。"""
+
+    def __init__(self, log_callback: Any) -> None:
+        super().__init__(level=logging.INFO)
+        self._callback = log_callback
+
+    def emit(self, record: logging.LogRecord) -> None:
+        if record.name == __name__:
+            return
+        try:
+            msg = record.getMessage()
+            if not msg:
+                return
+            lvl = record.levelname.upper()
+            if lvl not in ("INFO", "WARNING", "ERROR"):
+                lvl = "ERROR" if record.levelno >= logging.ERROR else "INFO"
+            _dispatch_log_callback(self._callback, lvl, msg)
+        except Exception:
+            pass
+
+
+def _data_dir() -> Path:
+    with _STATE_LOCK:
+        if _files_dir is not None:
+            return (_files_dir / "data").resolve()
+        if _charts_dir is not None:
+            return _charts_dir.parent.resolve()
+    return Path("data").resolve()
+
+
+def _board_plan_path() -> Path:
+    return _data_dir() / "board_plans" / "latest_plan.json"
+
+
+def _board_report_path() -> Path:
+    return _data_dir() / "board_audit_report.json"
 
 
 def _try_activate_core_override(files_dir: Path) -> dict[str, Any]:
@@ -271,6 +364,17 @@ def init_runtime(files_dir: str, host: Any) -> str:
     charts_dir = root / "data" / "charts"
     config_path = root / "config.yaml"
     charts_dir.mkdir(parents=True, exist_ok=True)
+    (root / "data" / "board_plans").mkdir(parents=True, exist_ok=True)
+
+    # Android 真机默认 cwd 为只读 "/"，自动切换至应用可写根目录；可写环境（如桌面测试）不改变 cwd
+    try:
+        if not os.access(os.getcwd(), os.W_OK):
+            os.chdir(root)
+    except OSError:
+        try:
+            os.chdir(root)
+        except OSError:
+            pass
 
     override = _try_activate_core_override(root)
     adapted_host = _wrap_host_if_needed(host)
@@ -430,12 +534,14 @@ def update_offset(offset_ms: float) -> str:
 
 
 def get_status() -> str:
-    """返回当前单机打歌运行状态 JSON。"""
+    """返回当前移动端任务运行状态 JSON。"""
     with _STATE_LOCK:
         alive = bool(_worker_thread is not None and _worker_thread.is_alive())
+        running_now = bool(_running and alive)
         return json.dumps(
             {
-                "running": bool(_running and alive),
+                "running": running_now,
+                "mode": _current_mode if running_now else "",
                 "song": _current_song,
                 "difficulty": _current_difficulty,
                 "offset_ms": _current_offset_ms,
@@ -468,7 +574,7 @@ def start_standalone_play(
     auto_detect: bool = False,
 ) -> str:
     """在后台守护线程启动单机 10 指看谱打歌（支持连打循环与离线 OCR 自动识曲），返回 JSON。"""
-    global _worker_thread, _running, _current_song, _current_difficulty
+    global _worker_thread, _running, _current_mode, _current_song, _current_difficulty
     global _current_offset_ms, _current_note_speed, _active_touch
 
     query = str(song_query or "").strip()
@@ -486,10 +592,11 @@ def start_standalone_play(
 
     with _STATE_LOCK:
         if _running and _worker_thread is not None and _worker_thread.is_alive():
-            return json.dumps({"ok": False, "error": "已有打歌任务正在运行，请先停止"}, ensure_ascii=False)
+            return json.dumps({"ok": False, "error": "已有任务正在运行，请先停止"}, ensure_ascii=False)
 
         _stop_event.clear()
         _running = True
+        _current_mode = "standalone"
         _current_song = query
         _current_difficulty = diff
         _current_offset_ms = off_val
@@ -504,7 +611,7 @@ def start_standalone_play(
         stop_ev = _stop_event
 
         def _worker() -> None:
-            global _running, _active_touch, _current_song, _current_difficulty
+            global _running, _current_mode, _active_touch, _current_song, _current_difficulty
             touch_ref: Any | None = None
             try:
                 current_chart: Chart | None = None
@@ -763,6 +870,7 @@ def start_standalone_play(
                 with _STATE_LOCK:
                     _active_touch = None
                     _running = False
+                    _current_mode = ""
                 _emit_log(log_callback, "INFO", "单机打歌已停止")
 
         t = threading.Thread(target=_worker, name="AndroidStandalonePlay", daemon=True)
@@ -772,6 +880,7 @@ def start_standalone_play(
     return json.dumps(
         {
             "ok": True,
+            "mode": "standalone",
             "song": query,
             "difficulty": diff,
             "offset_ms": off_val,
@@ -783,9 +892,384 @@ def start_standalone_play(
     )
 
 
+def start_auto_task(task_json: str, log_callback: Any = None) -> str:
+    """在后台守护线程启动 M2-A2 全自动挂机任务（target_score / clear_boost / ap_s），返回 JSON。"""
+    global _worker_thread, _running, _current_mode, _current_song, _current_difficulty
+    global _current_offset_ms, _current_note_speed, _active_touch
+
+    if get_android_local_host() is None:
+        return json.dumps({"ok": False, "error": "Android 本机宿主未注册，请先调用 init_runtime()"}, ensure_ascii=False)
+
+    if isinstance(task_json, dict):
+        data = dict(task_json)
+    else:
+        try:
+            data = json.loads(str(task_json or "{}"))
+        except (TypeError, json.JSONDecodeError) as exc:
+            return json.dumps({"ok": False, "error": f"任务参数 JSON 解析失败：{exc}"}, ensure_ascii=False)
+    if not isinstance(data, dict):
+        return json.dumps({"ok": False, "error": "任务参数必须为 JSON 对象"}, ensure_ascii=False)
+
+    mode = str(data.get("mode", "") or "").strip().lower()
+    if mode not in _VALID_AUTO_MODES:
+        return json.dumps({"ok": False, "error": f"不支持的自动任务模式：{mode!r}"}, ensure_ascii=False)
+
+    with _STATE_LOCK:
+        base_offset = _current_offset_ms
+        base_speed = _current_note_speed
+        base_diff = _current_difficulty
+
+    try:
+        off_val = float(data["offset_ms"]) if data.get("offset_ms") is not None else float(base_offset)
+        spd_val = max(
+            1.0,
+            min(15.0, float(data["note_speed"]) if data.get("note_speed") is not None else float(base_speed)),
+        )
+        runs_val = max(0, int(data.get("runs", 0) or 0))
+    except (TypeError, ValueError) as exc:
+        return json.dumps({"ok": False, "error": f"数值参数格式错误：{exc}"}, ensure_ascii=False)
+
+    song_val = str(data.get("song", "") or "").strip() or None
+    diff_val = str(data.get("difficulty", base_diff) or base_diff).strip().lower()
+    if mode in ("target_score", "clear_boost") and diff_val not in _VALID_DIFFICULTIES:
+        return json.dumps({"ok": False, "error": f"不支持的难度：{diff_val!r}"}, ensure_ascii=False)
+
+    target_score_val = 0
+    if mode == "target_score":
+        try:
+            target_score_val = parse_int_number(data.get("target_score", 0))
+        except (TypeError, ValueError) as exc:
+            return json.dumps({"ok": False, "error": f"目标分数格式错误：{exc}"}, ensure_ascii=False)
+        if target_score_val <= 0:
+            return json.dumps({"ok": False, "error": "目标刷分模式必须设置大于 0 的 target_score"}, ensure_ascii=False)
+
+    ap_s_target = ""
+    ap_s_diffs = "expert"
+    ap_s_max_retries = 2
+    ap_s_use_filter = True
+    if mode == "ap_s":
+        ap_s_target = str(data.get("ap_s_target", "both") or "both").strip().lower()
+        if ap_s_target not in _VALID_AP_S_TARGETS:
+            return json.dumps({"ok": False, "error": f"不支持的补 AP/S 目标：{ap_s_target!r}"}, ensure_ascii=False)
+        ap_s_diffs = str(data.get("ap_s_difficulties", "expert") or "expert").strip().lower()
+        try:
+            parsed_diffs = parse_ap_s_difficulties(ap_s_diffs)
+            if not parsed_diffs:
+                raise ValueError("难度列表为空")
+            diff_val = parsed_diffs[0]
+            ap_s_max_retries = max(1, int(data.get("ap_s_max_retries", 2) or 2))
+        except (TypeError, ValueError) as exc:
+            return json.dumps({"ok": False, "error": f"补 AP/S 参数无效：{exc}"}, ensure_ascii=False)
+        ap_s_use_filter = bool(data.get("ap_s_use_filter", True))
+
+    raw_lb_cost = data.get("lb_cost", None)
+    lb_auto = bool(data.get("lb_auto", False))
+    lb_cost: int | None = None
+    if lb_auto or (isinstance(raw_lb_cost, str) and raw_lb_cost.strip().lower() == "auto"):
+        lb_auto = True
+        lb_cost = None
+    elif raw_lb_cost is not None and str(raw_lb_cost).strip() != "":
+        try:
+            lb_cost = max(0, min(10, int(raw_lb_cost)))
+        except (TypeError, ValueError) as exc:
+            return json.dumps({"ok": False, "error": f"演出能量消耗参数无效：{exc}"}, ensure_ascii=False)
+    elif mode in ("ap_s", "target_score"):
+        lb_cost = 0
+
+    clear_boost_flag = True if mode == "clear_boost" else bool(data.get("clear_boost", False))
+
+    with _STATE_LOCK:
+        if _running and _worker_thread is not None and _worker_thread.is_alive():
+            return json.dumps({"ok": False, "error": "已有任务正在运行，请先停止"}, ensure_ascii=False)
+
+        _stop_event.clear()
+        _running = True
+        _current_mode = mode
+        _current_song = song_val or ""
+        _current_difficulty = diff_val
+        _current_offset_ms = off_val
+        _current_note_speed = spd_val
+        _cfg.play.chart_offset_ms = off_val
+        _cfg.game.note_speed = spd_val
+        _cfg.game.difficulty = diff_val
+        _persist_config_locked()
+
+        charts_dir = _charts_dir or Path(_cfg.play.chart_cache_dir)
+        data_dir = _data_dir()
+        run_cfg = copy.deepcopy(_cfg)
+        run_cfg.device.backend = "android_local"
+        run_cfg.play.mode = "chart"
+        run_cfg.play.chart_offset_ms = off_val
+        run_cfg.play.chart_cache_dir = str(charts_dir)
+        run_cfg.game.play_method = "chart"
+        run_cfg.game.note_speed = spd_val
+        run_cfg.game.difficulty = diff_val
+        run_cfg.game.live_mode = "solo"
+        run_cfg.game.lb_auto = lb_auto
+        run_cfg.game.lb_cost = lb_cost
+        run_cfg.loop.auto_live = False
+        run_cfg.loop.difficulty = diff_val
+        run_cfg.loop.runs = runs_val
+        run_cfg.loop.song = song_val
+        run_cfg.loop.song_mode = "current"
+        run_cfg.loop.clear_boost = clear_boost_flag
+        run_cfg.loop.target_score = target_score_val if mode == "target_score" else 0
+        run_cfg.loop.ap_s_target = ap_s_target if mode == "ap_s" else ""
+        run_cfg.loop.ap_s_difficulties = ap_s_diffs
+        run_cfg.loop.ap_s_max_retries = ap_s_max_retries
+        run_cfg.loop.ap_s_use_filter = ap_s_use_filter
+        sync_config_aliases(run_cfg)
+
+        stop_ev = _stop_event
+        mode_labels = {
+            "target_score": f"目标刷分（目标={target_score_val:,}）",
+            "clear_boost": "自动清体力",
+            "ap_s": f"自动补 AP/S（目标={ap_s_target}, 难度={ap_s_diffs}）",
+        }
+
+        def _worker() -> None:
+            global _running, _current_mode, _active_touch
+            touch_ref: Any | None = None
+            pkg_logger = logging.getLogger("holodreams_auto")
+            log_handler = _CallbackLogHandler(log_callback)
+            prev_level = pkg_logger.level
+            try:
+                if pkg_logger.getEffectiveLevel() > logging.INFO:
+                    pkg_logger.setLevel(logging.INFO)
+                pkg_logger.addHandler(log_handler)
+                _emit_log(log_callback, "INFO", f"启动全自动任务：{mode_labels.get(mode, mode)}")
+                ocr = open_android_local_ocr(run_cfg)
+                with open_android_local_device(run_cfg.device) as (src, touch):
+                    touch_ref = touch
+                    with _STATE_LOCK:
+                        _active_touch = touch
+                    store = RecordStore(data_dir)
+                    nav = make_navigator(run_cfg, src, touch, ocr=ocr, stop=stop_ev, store=store)
+                    session = PlaySession(
+                        run_cfg,
+                        src,
+                        touch,
+                        learned_offset_ms=store.learned_offset_ms,
+                        humanizer=nav.humanizer,
+                    )
+                    runner = Runner(run_cfg, nav, session, store, stop=stop_ev)
+                    completed = runner.run()
+                    extra = f" | {runner.last_ap_s_summary}" if getattr(runner, "last_ap_s_summary", "") else ""
+                    _emit_log(
+                        log_callback,
+                        "INFO",
+                        f"全自动任务已完成（{mode}）：共完成 {completed} 局{extra}",
+                    )
+            except Exception as exc:
+                _emit_log(log_callback, "ERROR", f"全自动任务异常中断（{mode}）：{exc}")
+            finally:
+                pkg_logger.removeHandler(log_handler)
+                pkg_logger.setLevel(prev_level)
+                if touch_ref is not None:
+                    try:
+                        touch_ref.release_all()
+                    except Exception:
+                        pass
+                with _STATE_LOCK:
+                    _active_touch = None
+                    _running = False
+                    _current_mode = ""
+                _emit_log(log_callback, "INFO", "自动任务已停止")
+
+        t = threading.Thread(target=_worker, name=f"AndroidAutoTask-{mode}", daemon=True)
+        _worker_thread = t
+        t.start()
+
+    return json.dumps(
+        {
+            "ok": True,
+            "mode": mode,
+            "difficulty": diff_val,
+            "offset_ms": off_val,
+            "note_speed": spd_val,
+            "target_score": target_score_val,
+            "clear_boost": clear_boost_flag,
+        },
+        ensure_ascii=False,
+    )
+
+
+def _summarize_board_plan(plan: Any) -> dict[str, Any]:
+    members_info = [
+        {
+            "member": str(m.member),
+            "resets": len(m.reset_nodes),
+            "unlocks": len(m.unlock_nodes),
+            "connect_cards": len(m.connect_cards),
+        }
+        for m in plan.members
+    ]
+    return {
+        "member_count": len(plan.members),
+        "total_resets": sum(item["resets"] for item in members_info),
+        "total_unlocks": sum(item["unlocks"] for item in members_info),
+        "total_connect_cards": sum(item["connect_cards"] for item in members_info),
+        "members": members_info,
+    }
+
+
+def get_board_extractor_js() -> str:
+    """返回 ``holodori.best`` 官方一键面板方案提取 JS 脚本。"""
+    from .board_optimizer import HOLODORI_BROWSER_EXTRACTOR_JS
+
+    return HOLODORI_BROWSER_EXTRACTOR_JS
+
+
+def save_board_plan_json_str(raw_json: str) -> str:
+    """校验面板 JSON 方案并原子落盘至 ``<files_dir>/data/board_plans/latest_plan.json``，返回摘要 JSON。"""
+    from .board_optimizer import load_board_plan_json_text, save_board_plan_json
+
+    try:
+        plan = load_board_plan_json_text(str(raw_json or ""))
+        if not plan.members:
+            return json.dumps({"ok": False, "error": "面板方案至少需要包含 1 名成员"}, ensure_ascii=False)
+        plan_path = _board_plan_path()
+        plan_path.parent.mkdir(parents=True, exist_ok=True)
+        save_board_plan_json(plan, plan_path)
+        summary = _summarize_board_plan(plan)
+        return json.dumps({"ok": True, "path": str(plan_path), **summary}, ensure_ascii=False)
+    except Exception as exc:
+        return json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False)
+
+
+def get_saved_board_plan_summary() -> str:
+    """读取已保存的 ``latest_plan.json`` 并返回摘要 JSON；未保存时返回 ``{"ok": true, "exists": false}``。"""
+    from .board_optimizer import load_board_plan_json
+
+    plan_path = _board_plan_path()
+    if not plan_path.is_file():
+        return json.dumps({"ok": True, "exists": False}, ensure_ascii=False)
+    try:
+        plan = load_board_plan_json(plan_path)
+        summary = _summarize_board_plan(plan)
+        return json.dumps({"ok": True, "exists": True, "path": str(plan_path), **summary}, ensure_ascii=False)
+    except Exception as exc:
+        return json.dumps({"ok": False, "exists": False, "error": str(exc)}, ensure_ascii=False)
+
+
+def start_board_optimize(options_json: str = "{}", log_callback: Any = None) -> str:
+    """在后台守护线程执行 0 钻石安全自动点面板（复用 ``board_optimizer.run_board_plan``），返回 JSON。"""
+    global _worker_thread, _running, _current_mode, _active_touch
+
+    if get_android_local_host() is None:
+        return json.dumps({"ok": False, "error": "Android 本机宿主未注册，请先调用 init_runtime()"}, ensure_ascii=False)
+
+    if isinstance(options_json, dict):
+        opts = dict(options_json)
+    else:
+        try:
+            opts = json.loads(str(options_json or "{}"))
+        except (TypeError, json.JSONDecodeError) as exc:
+            return json.dumps({"ok": False, "error": f"面板参数 JSON 解析失败：{exc}"}, ensure_ascii=False)
+    if not isinstance(opts, dict):
+        return json.dumps({"ok": False, "error": "面板参数必须为 JSON 对象"}, ensure_ascii=False)
+
+    from .board_optimizer import load_board_plan_json, run_board_plan
+
+    plan_path = _board_plan_path()
+    if not plan_path.is_file():
+        return json.dumps(
+            {"ok": False, "error": "尚未保存面板方案，请先通过内置浏览器抓取或从剪贴板导入 JSON"},
+            ensure_ascii=False,
+        )
+    try:
+        plan = load_board_plan_json(plan_path)
+        if not plan.members:
+            return json.dumps({"ok": False, "error": "已保存的面板方案为空"}, ensure_ascii=False)
+    except Exception as exc:
+        return json.dumps({"ok": False, "error": f"读取面板方案失败：{exc}"}, ensure_ascii=False)
+
+    fast_path = bool(opts.get("fast_path", True))
+    dry_run = bool(opts.get("dry_run", False))
+    reconcile = bool(opts.get("reconcile", False))
+    equip_connect_cards = bool(opts.get("equip_connect_cards", True))
+    skip_if_matched = bool(opts.get("skip_if_matched", True))
+
+    with _STATE_LOCK:
+        if _running and _worker_thread is not None and _worker_thread.is_alive():
+            return json.dumps({"ok": False, "error": "已有任务正在运行，请先停止"}, ensure_ascii=False)
+
+        _stop_event.clear()
+        _running = True
+        _current_mode = "board"
+
+        run_cfg = copy.deepcopy(_cfg)
+        run_cfg.device.backend = "android_local"
+        report_path = _board_report_path()
+        report_path.parent.mkdir(parents=True, exist_ok=True)
+        stop_ev = _stop_event
+        summary_in = _summarize_board_plan(plan)
+
+        def _worker() -> None:
+            global _running, _current_mode, _active_touch
+            pkg_logger = logging.getLogger("holodreams_auto")
+            log_handler = _CallbackLogHandler(log_callback)
+            prev_level = pkg_logger.level
+            try:
+                if pkg_logger.getEffectiveLevel() > logging.INFO:
+                    pkg_logger.setLevel(logging.INFO)
+                pkg_logger.addHandler(log_handler)
+                _emit_log(
+                    log_callback,
+                    "INFO",
+                    f"启动自动点面板（0 钻石保护）：共 {summary_in['member_count']} 名成员 "
+                    f"(重置={summary_in['total_resets']}, 解锁={summary_in['total_unlocks']}, "
+                    f"连结卡={summary_in['total_connect_cards']}, dry_run={dry_run}, reconcile={reconcile})",
+                )
+                result = run_board_plan(
+                    run_cfg,
+                    plan,
+                    fast_path=fast_path,
+                    dry_run=dry_run,
+                    reconcile=reconcile,
+                    equip_connect_cards=equip_connect_cards,
+                    skip_if_matched=skip_if_matched,
+                    report_path=report_path,
+                    stop=stop_ev,
+                )
+                res_summary = result.get("summary", result) if isinstance(result, dict) else {}
+                resets_done = res_summary.get("resets_clicked", res_summary.get("resets", 0))
+                unlocks_done = res_summary.get("unlocks_clicked", res_summary.get("unlocks", 0))
+                _emit_log(
+                    log_callback,
+                    "INFO",
+                    f"自动点面板已完成：执行重置={resets_done}，解锁={unlocks_done}（报告={report_path.name}）",
+                )
+            except Exception as exc:
+                _emit_log(log_callback, "ERROR", f"自动点面板异常中断：{exc}")
+            finally:
+                pkg_logger.removeHandler(log_handler)
+                pkg_logger.setLevel(prev_level)
+                with _STATE_LOCK:
+                    _active_touch = None
+                    _running = False
+                    _current_mode = ""
+                _emit_log(log_callback, "INFO", "自动点面板已停止")
+
+        t = threading.Thread(target=_worker, name="AndroidBoardOptimize", daemon=True)
+        _worker_thread = t
+        t.start()
+
+    return json.dumps(
+        {
+            "ok": True,
+            "mode": "board",
+            "member_count": summary_in["member_count"],
+            "dry_run": dry_run,
+            "reconcile": reconcile,
+        },
+        ensure_ascii=False,
+    )
+
+
 def stop_play(timeout_s: float = 5.0) -> str:
-    """停止正在运行的单机打歌线程并兜底释放所有活跃手指，返回 JSON。"""
-    global _running, _active_touch
+    """停止正在运行的任意移动端任务线程并兜底释放所有活跃手指，返回 JSON。"""
+    global _running, _current_mode, _active_touch
     _stop_event.set()
     with _STATE_LOCK:
         worker = _worker_thread
@@ -800,6 +1284,7 @@ def stop_play(timeout_s: float = 5.0) -> str:
     with _STATE_LOCK:
         if _worker_thread is None or not _worker_thread.is_alive():
             _running = False
+            _current_mode = ""
             _active_touch = None
         _set_last_message("已停止")
         stopped = not _running

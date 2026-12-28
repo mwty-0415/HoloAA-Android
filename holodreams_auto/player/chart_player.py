@@ -10,6 +10,8 @@
 from __future__ import annotations
 
 from collections import deque
+import contextlib
+import gc
 import heapq
 import json
 import logging
@@ -61,10 +63,12 @@ class ChartPlayStats:
     frames: int = 0
     fps: float = 0.0
     actions_sent: int = 0
+    actions_total: int = 0
     actions_skipped_late: int = 0
     max_late_ms: float = 0.0
     mean_late_ms: float = 0.0
     first_action_late_ms: float = 0.0
+    exit_reason: str = ""
     sync_summary: dict[str, Any] = field(default_factory=dict)
     plan_stats: dict[str, int] = field(default_factory=dict)
 
@@ -316,13 +320,13 @@ class _TouchDispatchWorker:
         if prev_op == "down" and cur_op == "up" and cur_reason == "tap_up":
             return 0.026
         if cur_reason in ("flick_move", "slide_flick_move"):
-            return 0.010
+            return 0.006
         if cur_reason in ("flick_up", "slide_flick_up"):
-            return 0.010
+            return 0.002
         if prev_op == "up" and cur_op == "down":
             return 0.012
         if cur_reason == "slide_move" and (prev_op == "down" or prev_reason == "slide_move"):
-            return 0.006
+            return 0.0025
         if prev_op == "down" and cur_op == "up":
             return 0.012
         return 0.004
@@ -870,6 +874,9 @@ class ChartPlayer:
         pause_template: np.ndarray | None = None,
         guard_lost_s: float = 2.0,
         check_life_zero: bool = True,
+        raise_visual_priority: bool = True,
+        post_lock_yield_s: float = 0.0,
+        disable_gc: bool = False,
     ) -> ChartPlayStats:
         """实机运行看谱打歌，直到歌曲结束、暂停守卫触发或收到停止事件。"""
         self.sensor.reset()
@@ -894,7 +901,8 @@ class ChartPlayer:
                     h_info["slow"],
                     h_info["candidates"],
                 )
-        stats = ChartPlayStats(plan_stats=dict(run_plan.stats))
+        total_actions = len(run_plan.events) if isinstance(run_plan, TouchChartPlan) else len(run_plan.actions)
+        stats = ChartPlayStats(actions_total=total_actions, plan_stats=dict(run_plan.stats))
 
         worker: _ChartDispatchWorker | _TouchDispatchWorker
         if isinstance(run_plan, TouchChartPlan):
@@ -1004,6 +1012,9 @@ class ChartPlayer:
         idle_prev_sub_t: float = t_start
         last_reseed_t: float = t_start
 
+        gc_was_enabled = False
+        gc_disabled_by_run = False
+
         try:
             # Phase 1: 若提供暂停按钮模板，先等待演奏 HUD 出现再启动高速对拍（防止选曲页/黑屏误触发）
             if not armed:
@@ -1011,10 +1022,12 @@ class ChartPlayer:
                 pause_streak = 0
                 while True:
                     if stop is not None and stop.is_set():
+                        stats.exit_reason = "hud_wait_stop"
                         logger.info("ChartPlayer 等待 HUD 期间收到停止信号")
                         return stats
                     t_cur = now()
                     if t_cur - t_start >= max_duration_s:
+                        stats.exit_reason = "hud_wait_timeout"
                         return stats
                     full, t_f = _unpack_frame(grab_fg_fn() if has_fg_grab else source.grab())
                     score, shift_d = (
@@ -1050,13 +1063,21 @@ class ChartPlayer:
                     time.sleep(0.04)
 
             # Phase 2: 高速抓帧 -> VisualSync 自动首拍锁定与 PLL -> ChartDispatchWorker 精确按键
-            with high_resolution_timer(1), raised_thread_priority():
+            if disable_gc:
+                gc_was_enabled = gc.isenabled()
+                gc.collect()
+                gc.disable()
+                gc_disabled_by_run = True
+            priority_ctx = raised_thread_priority() if raise_visual_priority else contextlib.nullcontext()
+            with high_resolution_timer(1), priority_ctx:
                 while True:
                     if stop is not None and stop.is_set():
+                        stats.exit_reason = "stop_signal"
                         logger.info("ChartPlayer 收到停止信号，退出演奏")
                         break
                     t_cur = now()
                     if t_cur - t_start >= max_duration_s:
+                        stats.exit_reason = "max_duration"
                         logger.info("ChartPlayer 达到最大演奏时长 %.1fs，退出", max_duration_s)
                         break
 
@@ -1069,13 +1090,16 @@ class ChartPlayer:
                     if use_async_guard:
                         if guard_state["ended"]:
                             if guard_state.get("life_zero"):
+                                stats.exit_reason = "life_zero"
                                 logger.warning("ChartPlayer 检测到生命值归零（No Life），安全停止演奏")
                             else:
+                                stats.exit_reason = "pause_lost"
                                 logger.info("ChartPlayer 检测到演奏画面已结束/切出，结束演奏")
                             break
                         if guard_state["lost_since"] is not None:
                             # 暂停或即将切出时停止继续调度按键
                             if worker.finished:
+                                stats.exit_reason = "completed"
                                 logger.info("ChartPlayer 谱面已执行完毕且暂停键消失，正常退出")
                                 break
                             time.sleep(0.015)
@@ -1089,6 +1113,7 @@ class ChartPlayer:
                                 if pause_visible(full, pause_template):
                                     pause_seen_at = t_g
                                 elif pause_seen_at is not None and (t_g - pause_seen_at) >= guard_lost_s:
+                                    stats.exit_reason = "pause_lost"
                                     logger.info("ChartPlayer 检测到演奏画面已结束/切出 (%.1fs)，结束演奏", t_g - pause_seen_at)
                                     break
                         if has_region:
@@ -1125,8 +1150,11 @@ class ChartPlayer:
                     if self.sync.state.locked:
                         worker.update_clock(locked=True, t0=self.sync.state.t0)
                         if worker.finished and t_frame >= self.sync.state.t0 + self.chart.duration_s + 1.5:
+                            stats.exit_reason = "completed"
                             logger.info("ChartPlayer 谱面全部执行完成，正常退出")
                             break
+                        if post_lock_yield_s > 0.0 and self.sync.state.confirmed:
+                            time.sleep(post_lock_yield_s)
                     else:
                         worker.update_clock(locked=False, t0=0.0)
                         # 空等期基线防污染：尚未出现任何有效观测且无下落轨迹时，若开场暗场/淡入遮罩导致基线偏离稳定空轨，显式重采样基线
@@ -1192,6 +1220,7 @@ class ChartPlayer:
                                 else:
                                     idle_still_since = None
                         if ever_saw_obs and (t_frame - last_activity >= idle_timeout_s):
+                            stats.exit_reason = "idle_timeout"
                             logger.info("ChartPlayer 超过 %.1fs 未检测到音符，结束等待", idle_timeout_s)
                             break
         finally:
@@ -1199,6 +1228,8 @@ class ChartPlayer:
             if guard_thread is not None and guard_thread.is_alive():
                 guard_thread.join(timeout=1.0)
             worker.stop_and_join()
+            if gc_disabled_by_run and gc_was_enabled:
+                gc.enable()
 
         elapsed = max(1e-6, now() - t_start)
         stats.fps = stats.frames / elapsed

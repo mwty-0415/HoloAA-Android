@@ -204,8 +204,10 @@ class TestAndroidM1EntryAndProject(unittest.TestCase):
 
         logs: list[tuple[str, str]] = []
         entered_run = threading.Event()
+        captured_run_kwargs: list[dict[str, object]] = []
 
-        def _fake_player_run(self_player, source, *, stop=None, **_kwargs):
+        def _fake_player_run(self_player, source, *, stop=None, **kwargs):
+            captured_run_kwargs.append(dict(kwargs))
             # 模拟按下 1 根手指后等待停止信号，验证退出时 release_all() 干净释放
             self_player.backend.down(0, 400, 580)
             self_player.backend.flush()
@@ -218,9 +220,11 @@ class TestAndroidM1EntryAndProject(unittest.TestCase):
                 frames=30,
                 fps=120.0,
                 actions_sent=4,
+                actions_total=10,
                 actions_skipped_late=0,
                 max_late_ms=1.2,
                 mean_late_ms=0.3,
+                exit_reason="completed",
                 sync_summary={
                     "locked": True,
                     "abs_err_p50_ms": 0.85,
@@ -260,10 +264,19 @@ class TestAndroidM1EntryAndProject(unittest.TestCase):
             st = json.loads(android_entry.get_status())
             self.assertFalse(st["running"])
             self.assertAlmostEqual(st["offset_ms"], -22.0, places=5)
-            # 校验关键日志均已实时回调
+            # 校验向 player.run() 透传 M1.7 低抖动调优参数
+            self.assertEqual(len(captured_run_kwargs), 1)
+            run_kw = captured_run_kwargs[0]
+            self.assertAlmostEqual(float(run_kw["guard_lost_s"]), 3.5, places=6)
+            self.assertIs(run_kw["raise_visual_priority"], False)
+            self.assertAlmostEqual(float(run_kw["post_lock_yield_s"]), 0.012, places=6)
+            self.assertIs(run_kw["disable_gc"], True)
+
+            # 校验关键日志均已实时回调（含退出原因与 4/10 总动作进度）
             joined_logs = "\n".join(msg for _, msg in logs)
             self.assertIn("谱面就绪：m_m1_test", joined_logs)
-            self.assertIn("第 1 局结束：锁拍=是", joined_logs)
+            self.assertIn("第 1 局结束（completed）：锁拍=是", joined_logs)
+            self.assertIn("动作=4/10（跳过=0）", joined_logs)
             self.assertIn("硬件截帧=119.5FPS", joined_logs)
             self.assertIn("对拍p50=0.85ms / 中位=-0.15ms", joined_logs)
             self.assertIn("单机打歌已停止", joined_logs)

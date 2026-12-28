@@ -42,9 +42,33 @@ jobs:
         with:
           gradle-version: 8.11.1
 
+      - name: Decode fixed APK signing keystore (if configured)
+        env:
+          HOLOAA_KEYSTORE_BASE64: ${{ secrets.HOLOAA_KEYSTORE_BASE64 }}
+          HOLOAA_KEYSTORE_PASSWORD: ${{ secrets.HOLOAA_KEYSTORE_PASSWORD }}
+          HOLOAA_KEY_ALIAS: ${{ secrets.HOLOAA_KEY_ALIAS }}
+        run: |
+          if [ -n "$HOLOAA_KEYSTORE_BASE64" ]; then
+            printf '%s' "$HOLOAA_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/holoaa-signing.p12"
+            chmod 600 "$RUNNER_TEMP/holoaa-signing.p12"
+            echo "HOLOAA_KEYSTORE_FILE=$RUNNER_TEMP/holoaa-signing.p12" >> "$GITHUB_ENV"
+            keytool -list -keystore "$RUNNER_TEMP/holoaa-signing.p12" -storetype PKCS12 -storepass "$HOLOAA_KEYSTORE_PASSWORD" -alias "$HOLOAA_KEY_ALIAS"
+          else
+            echo "No fixed keystore secret configured; falling back to ephemeral debug keystore."
+          fi
+
       - name: Build arm64-v8a Debug APK
+        env:
+          HOLOAA_KEYSTORE_PASSWORD: ${{ secrets.HOLOAA_KEYSTORE_PASSWORD }}
+          HOLOAA_KEY_ALIAS: ${{ secrets.HOLOAA_KEY_ALIAS }}
+          HOLOAA_KEY_PASSWORD: ${{ secrets.HOLOAA_KEY_PASSWORD }}
+          HOLOAA_VERSION_CODE: ${{ github.run_number }}
         run: |
           gradle -p android assembleDebug -Pchaquopy.buildPython="$(which python)" --stacktrace
+
+      - name: Clean up temporary signing keystore
+        if: always()
+        run: rm -f "$RUNNER_TEMP/holoaa-signing.p12"
 
       - name: Upload APK and Core Hot-Update Bundle
         uses: actions/upload-artifact@v4

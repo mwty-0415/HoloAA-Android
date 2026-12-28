@@ -24,6 +24,19 @@ val syncCorePython by tasks.registering(Sync::class) {
     into(generatedPythonDir.map { it.dir("holodreams_auto") })
 }
 
+val stableKeystoreFile = System.getenv("HOLOAA_KEYSTORE_FILE")
+    ?.takeIf { it.isNotBlank() }
+    ?.let { file(it) }
+    ?.takeIf { it.isFile }
+val stableKeystorePass = System.getenv("HOLOAA_KEYSTORE_PASSWORD")?.takeIf { it.isNotBlank() }
+val stableKeyAlias = System.getenv("HOLOAA_KEY_ALIAS")?.takeIf { it.isNotBlank() }
+val stableKeyPass = System.getenv("HOLOAA_KEY_PASSWORD")?.takeIf { it.isNotBlank() }
+val hasStableSigning = stableKeystoreFile != null &&
+    stableKeystorePass != null &&
+    stableKeyAlias != null &&
+    stableKeyPass != null
+val envVersionCode = System.getenv("HOLOAA_VERSION_CODE")?.toIntOrNull()?.coerceAtLeast(1) ?: 1
+
 android {
     namespace = "dev.holoaa.app"
     compileSdk = 35
@@ -32,7 +45,7 @@ android {
         applicationId = "dev.holoaa.app"
         minSdk = 30
         targetSdk = 34
-        versionCode = 1
+        versionCode = envVersionCode
         versionName = "0.1.0-m1"
 
         ndk {
@@ -40,9 +53,24 @@ android {
         }
     }
 
+    signingConfigs {
+        if (hasStableSigning) {
+            create("stable") {
+                storeFile = stableKeystoreFile
+                storePassword = stableKeystorePass
+                keyAlias = stableKeyAlias
+                keyPassword = stableKeyPass
+                storeType = "PKCS12"
+            }
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = false
+            if (hasStableSigning) {
+                signingConfig = signingConfigs.getByName("stable")
+            }
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro",
@@ -50,6 +78,9 @@ android {
         }
         debug {
             isMinifyEnabled = false
+            if (hasStableSigning) {
+                signingConfig = signingConfigs.getByName("stable")
+            }
         }
     }
 

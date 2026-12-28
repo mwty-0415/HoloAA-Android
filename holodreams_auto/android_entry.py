@@ -498,12 +498,19 @@ def start_standalone_play(
                             source,
                             stop=stop_ev,
                             pause_template=pause_tpl,
+                            guard_lost_s=3.5,
                             check_life_zero=True,
+                            raise_visual_priority=False,
+                            post_lock_yield_s=0.012,
+                            disable_gc=True,
                         )
                         sync_locked = bool(stats.sync_summary.get("locked", False))
                         p50_ms = float(stats.sync_summary.get("abs_err_p50_ms", 0.0))
                         med_ms = float(stats.sync_summary.get("signed_median_ms", 0.0))
                         lead_ms = float(stats.sync_summary.get("first_lock_lead_ms", 0.0))
+                        reason_tag = stats.exit_reason or "unknown"
+                        total_act = int(getattr(stats, "actions_total", 0) or 0)
+                        act_str = f"{stats.actions_sent}/{total_act}" if total_act > 0 else f"{stats.actions_sent}"
                         cap_fps_part = ""
                         host_now = get_android_local_host()
                         get_cap_fps = getattr(host_now, "get_capture_fps", None) if host_now is not None else None
@@ -517,8 +524,8 @@ def start_standalone_play(
                         _emit_log(
                             log_callback,
                             "INFO",
-                            f"第 {round_idx} 局结束：锁拍={'是' if sync_locked else '否'}（预锁={lead_ms:.1f}ms），"
-                            f"FPS={stats.fps:.1f}{cap_fps_part}，动作={stats.actions_sent}（跳过={stats.actions_skipped_late}），"
+                            f"第 {round_idx} 局结束（{reason_tag}）：锁拍={'是' if sync_locked else '否'}（预锁={lead_ms:.1f}ms），"
+                            f"FPS={stats.fps:.1f}{cap_fps_part}，动作={act_str}（跳过={stats.actions_skipped_late}），"
                             f"对拍p50={p50_ms:.2f}ms / 中位={med_ms:+.2f}ms，"
                             f"均值延迟={stats.mean_late_ms:+.2f}ms / 最大={stats.max_late_ms:.1f}ms",
                         )

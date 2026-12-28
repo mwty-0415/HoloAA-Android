@@ -58,17 +58,29 @@ class ScreenCaptureService : Service() {
         @Volatile
         private var instance: ScreenCaptureService? = null
 
+        @Volatile
+        var onProjectionStoppedListener: (() -> Unit)? = null
+
         private val frameLock = Any()
         private var frontBuffer: ByteArray? = null
         private var backBuffer: ByteArray? = null
         private var latestTimestampSec: Double = 0.0
         private var frameSeq: Long = 0L
+        private var fpsWindowStartNs: Long = 0L
+        private var fpsWindowFrames: Int = 0
+        private var currentCaptureFps: Double = 0.0
         private var captureWidth: Int = 1280
         private var captureHeight: Int = TARGET_HEIGHT
         private var displayWidth: Int = 1280
         private var displayHeight: Int = TARGET_HEIGHT
 
         fun isRunning(): Boolean = instance != null
+
+        fun getCaptureFps(): Double {
+            synchronized(frameLock) {
+                return currentCaptureFps
+            }
+        }
 
         fun getFrameSize(): Pair<Int, Int> {
             synchronized(frameLock) {
@@ -187,8 +199,12 @@ class ScreenCaptureService : Service() {
 
     private val projectionCallback = object : MediaProjection.Callback() {
         override fun onStop() {
-            Log.i(TAG, "收到系统 MediaProjection.Callback.onStop，安全停止截帧服务")
+            Log.w(TAG, "收到系统 MediaProjection.Callback.onStop，安全停止截帧服务")
             teardownProjection()
+            try {
+                onProjectionStoppedListener?.invoke()
+            } catch (_: Throwable) {
+            }
             stopSelf()
         }
     }
@@ -280,6 +296,9 @@ class ScreenCaptureService : Service() {
             backBuffer = ByteArray(totalBytes)
             latestTimestampSec = 0.0
             frameSeq = 0L
+            fpsWindowStartNs = System.nanoTime()
+            fpsWindowFrames = 0
+            currentCaptureFps = 0.0
         }
 
         val thread = HandlerThread("HoloAACaptureThread", Process.THREAD_PRIORITY_DISPLAY).apply { start() }
@@ -321,7 +340,8 @@ class ScreenCaptureService : Service() {
                         buffer.get(writeBuf, row * rowBytes, rowBytes)
                     }
                 }
-                val tsSec = System.nanoTime() / 1_000_000_000.0
+                val nowNs = System.nanoTime()
+                val tsSec = nowNs / 1_000_000_000.0
                 synchronized(frameLock) {
                     if (captureWidth == capW && captureHeight == capH) {
                         val prevFront = frontBuffer
@@ -329,6 +349,19 @@ class ScreenCaptureService : Service() {
                         backBuffer = if (prevFront != null && prevFront.size == totalBytes) prevFront else null
                         latestTimestampSec = tsSec
                         frameSeq += 1L
+                        if (fpsWindowStartNs == 0L) {
+                            fpsWindowStartNs = nowNs
+                            fpsWindowFrames = 0
+                        }
+                        fpsWindowFrames += 1
+                        val elapsedNs = nowNs - fpsWindowStartNs
+                        if (elapsedNs >= 1_000_000_000L) {
+                            currentCaptureFps = fpsWindowFrames * 1_000_000_000.0 / elapsedNs.toDouble()
+                            fpsWindowStartNs = nowNs
+                            fpsWindowFrames = 0
+                        } else if (currentCaptureFps <= 0.0 && elapsedNs >= 200_000_000L) {
+                            currentCaptureFps = fpsWindowFrames * 1_000_000_000.0 / elapsedNs.toDouble()
+                        }
                         (frameLock as Object).notifyAll()
                     }
                 }
@@ -358,6 +391,9 @@ class ScreenCaptureService : Service() {
     private fun teardownProjection() {
         instance = null
         synchronized(frameLock) {
+            currentCaptureFps = 0.0
+            fpsWindowFrames = 0
+            fpsWindowStartNs = 0L
             (frameLock as Object).notifyAll()
         }
         try {

@@ -220,6 +220,7 @@ class TouchInjectorService : ITouchInjectorService.Stub() {
 
         val props = arrayOfNulls<MotionEvent.PointerProperties>(n)
         val coords = arrayOfNulls<MotionEvent.PointerCoords>(n)
+        val isUpAction = baseAction == MotionEvent.ACTION_UP || baseAction == MotionEvent.ACTION_POINTER_UP
         var targetIndex = 0
         var idx = 0
         for ((fid, pos) in activePointers) {
@@ -231,7 +232,7 @@ class TouchInjectorService : ITouchInjectorService.Stub() {
             val c = MotionEvent.PointerCoords()
             c.x = pos.first
             c.y = pos.second
-            c.pressure = 1.0f
+            c.pressure = if (isUpAction && fid == targetFinger) 0.0f else 1.0f
             c.size = 1.0f
             coords[idx] = c
 

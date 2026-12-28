@@ -2,6 +2,8 @@ package dev.holoaa.app.ui
 
 import android.Manifest
 import android.app.Activity
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -10,6 +12,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
+import android.view.View
 import android.widget.ArrayAdapter
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
@@ -27,8 +30,6 @@ import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import rikka.shizuku.Shizuku
-import java.text.SimpleDateFormat
-import java.util.Date
 import java.util.Locale
 
 /**
@@ -49,8 +50,17 @@ class MainActivity : AppCompatActivity() {
 
     private val songLabels = mutableListOf<String>()
     private val songLabelToQuery = linkedMapOf<String, String>()
-    private val logLines = ArrayDeque<String>(250)
-    private val timeFmt = SimpleDateFormat("HH:mm:ss", Locale.US)
+
+    private val bridgeLogListener = object : AndroidHostBridge.LogListener {
+        override fun onLog(level: String, message: String) {
+            runOnUiThread {
+                syncLogsFromBridge()
+                if (message.contains("截屏权限被系统录屏")) {
+                    refreshPermissionBadges()
+                }
+            }
+        }
+    }
 
     private val shizukuPermissionListener = Shizuku.OnRequestPermissionResultListener { requestCode, grantResult ->
         if (requestCode == ShizukuTouchClient.REQUEST_CODE_SHIZUKU) {
@@ -89,6 +99,7 @@ class MainActivity : AppCompatActivity() {
     ) { result ->
         val data = result.data
         if (result.resultCode == Activity.RESULT_OK && data != null) {
+            bridge.clearCapturePreempted()
             ScreenCaptureService.startCapture(this, result.resultCode, data)
             appendLog("INFO", "屏幕共享截帧前台服务已启动")
         } else {
@@ -113,9 +124,22 @@ class MainActivity : AppCompatActivity() {
         initPythonAndSongs(refreshSongs = false)
     }
 
+    override fun onStart() {
+        super.onStart()
+        bridge.addLogListener(bridgeLogListener)
+        syncLogsFromBridge()
+        refreshPermissionBadges()
+    }
+
     override fun onResume() {
         super.onResume()
+        syncLogsFromBridge()
         refreshPermissionBadges()
+    }
+
+    override fun onStop() {
+        bridge.removeLogListener(bridgeLogListener)
+        super.onStop()
     }
 
     override fun onDestroy() {
@@ -231,6 +255,23 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         }
+
+        binding.btnCopyLogs.setOnClickListener {
+            val text = bridge.getRecentLogsText()
+            if (text.isBlank()) {
+                Toast.makeText(this, "暂无可复制日志", Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
+            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            cm.setPrimaryClip(ClipData.newPlainText("HoloAA Logs", text))
+            Toast.makeText(this, "已复制日志到剪贴板", Toast.LENGTH_SHORT).show()
+        }
+
+        binding.btnClearLogs.setOnClickListener {
+            bridge.clearLogs()
+            syncLogsFromBridge()
+            Toast.makeText(this, "日志已清空", Toast.LENGTH_SHORT).show()
+        }
     }
 
     private fun openOrDownloadShizuku() {
@@ -334,6 +375,7 @@ class MainActivity : AppCompatActivity() {
         }
         val captureOk = ScreenCaptureService.isRunning()
         val (cw, ch) = ScreenCaptureService.getFrameSize()
+        val capFps = ScreenCaptureService.getCaptureFps()
 
         binding.txtPermSummary.text = buildString {
             append("1. Shizuku 触控：")
@@ -348,19 +390,35 @@ class MainActivity : AppCompatActivity() {
             append("\n2. 悬浮窗权限：").append(if (overlayOk) "已授予" else "未授予")
             append("\n3. 通知权限：").append(if (notifOk) "已授予" else "未授予")
             append("\n4. 屏幕共享截帧：")
-            append(if (captureOk) "运行中 (${cw}x${ch})" else "未启动")
+            append(
+                if (captureOk) {
+                    if (capFps > 0.0) {
+                        String.format(Locale.US, "运行中 (%dx%d, %.1f FPS)", cw, ch, capFps)
+                    } else {
+                        "运行中 (${cw}x${ch})"
+                    }
+                } else {
+                    "未启动"
+                },
+            )
+        }
+
+        val preempted = bridge.isCapturePreempted() && !captureOk
+        binding.txtCaptureWarning.visibility = if (preempted) View.VISIBLE else View.GONE
+        if (preempted) {
+            binding.txtCaptureWarning.text = AndroidHostBridge.CAPTURE_PREEMPTED_MSG
+        }
+    }
+
+    private fun syncLogsFromBridge() {
+        val text = bridge.getRecentLogsText()
+        binding.txtLogs.text = if (text.isBlank()) getString(R.string.log_placeholder) else text
+        binding.scrollLogs.post {
+            binding.scrollLogs.fullScroll(View.FOCUS_DOWN)
         }
     }
 
     private fun appendLog(level: String, message: String) {
-        val line = "${timeFmt.format(Date())} [$level] $message"
-        if (logLines.size >= 200) {
-            logLines.removeFirst()
-        }
-        logLines.addLast(line)
-        binding.txtLogs.text = logLines.joinToString("\n")
-        binding.scrollLogs.post {
-            binding.scrollLogs.fullScroll(android.view.View.FOCUS_DOWN)
-        }
+        bridge.recordLog(level, message)
     }
 }

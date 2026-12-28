@@ -141,7 +141,7 @@ class ShizukuTouchClient(private val appContext: Context) {
         displayHeight: Int,
     ): Boolean {
         var svc = service
-        if (svc == null || !isConnected()) {
+        if (svc == null) {
             if (!ensureBound(1500L)) {
                 return false
             }

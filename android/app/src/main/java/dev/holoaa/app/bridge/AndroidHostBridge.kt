@@ -7,6 +7,10 @@ import com.chaquo.python.Python
 import com.chaquo.python.android.AndroidPlatform
 import dev.holoaa.app.capture.ScreenCaptureService
 import dev.holoaa.app.shizuku.ShizukuTouchClient
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.concurrent.CopyOnWriteArraySet
 
 /**
  * Kotlin ↔ Python (`holodreams_auto/device/android_local.py` & `android_entry.py`) 本机宿主桥接器。
@@ -28,6 +32,9 @@ class AndroidHostBridge(
     companion object {
         private const val TAG = "HoloAAHostBridge"
         private const val ENTRY_MODULE = "holodreams_auto.android_entry"
+        private const val MAX_LOG_LINES = 300
+        const val CAPTURE_PREEMPTED_MSG =
+            "截屏权限被系统录屏或其他应用抢占，请回主界面重新点「授权截屏」"
 
         @Volatile
         private var sharedBridge: AndroidHostBridge? = null
@@ -49,6 +56,81 @@ class AndroidHostBridge(
 
     @Volatile
     private var lastRegionSeq: Long = -1L
+
+    @Volatile
+    private var capturePreempted: Boolean = false
+
+    @Volatile
+    private var activePlayListener: LogListener? = null
+
+    private val logLock = Any()
+    private val logRing = ArrayDeque<String>(MAX_LOG_LINES)
+    private val timeFmt = SimpleDateFormat("HH:mm:ss", Locale.US)
+    private val logListeners = CopyOnWriteArraySet<LogListener>()
+
+    private val pythonLogSink = object : LogListener {
+        override fun onLog(level: String, message: String) {
+            recordLog(level, message)
+        }
+    }
+
+    init {
+        ScreenCaptureService.onProjectionStoppedListener = {
+            capturePreempted = true
+            recordLog("WARNING", CAPTURE_PREEMPTED_MSG)
+        }
+    }
+
+    fun isCapturePreempted(): Boolean = capturePreempted
+
+    fun clearCapturePreempted() {
+        capturePreempted = false
+    }
+
+    fun addLogListener(listener: LogListener) {
+        logListeners.add(listener)
+    }
+
+    fun removeLogListener(listener: LogListener) {
+        logListeners.remove(listener)
+    }
+
+    fun clearLogs() {
+        synchronized(logLock) {
+            logRing.clear()
+        }
+    }
+
+    fun getRecentLogsText(): String {
+        synchronized(logLock) {
+            return logRing.joinToString("\n")
+        }
+    }
+
+    fun recordLog(level: String, message: String) {
+        val lvl = level.trim().ifEmpty { "INFO" }.uppercase(Locale.US)
+        synchronized(logLock) {
+            val ts = timeFmt.format(Date())
+            val line = "$ts [$lvl] $message"
+            while (logRing.size >= MAX_LOG_LINES) {
+                logRing.removeFirst()
+            }
+            logRing.addLast(line)
+        }
+        for (l in logListeners) {
+            try {
+                l.onLog(lvl, message)
+            } catch (_: Throwable) {
+            }
+        }
+        val playListener = activePlayListener
+        if (playListener != null && !logListeners.contains(playListener)) {
+            try {
+                playListener.onLog(lvl, message)
+            } catch (_: Throwable) {
+            }
+        }
+    }
 
     fun ensurePythonStarted(): Python {
         if (!Python.isStarted()) {
@@ -81,6 +163,7 @@ class AndroidHostBridge(
     ): String {
         if (!runtimeInitialized) ensureRuntimeInitialized()
         lastRegionSeq = -1L
+        activePlayListener = listener
         touchClient.ensureBound(2500L)
         val py = ensurePythonStarted()
         val entry = py.getModule(ENTRY_MODULE)
@@ -91,7 +174,7 @@ class AndroidHostBridge(
             offsetMs,
             noteSpeed,
             loopMode,
-            listener,
+            pythonLogSink,
         ).toString()
     }
 
@@ -181,6 +264,9 @@ class AndroidHostBridge(
         val ts = System.nanoTime() / 1_000_000_000.0
         return arrayOf(blank, outW, outH, "RGBA", ts)
     }
+
+    @Suppress("FunctionName")
+    fun get_capture_fps(): Double = ScreenCaptureService.getCaptureFps()
 
     @Suppress("FunctionName")
     fun set_current_thread_high_priority(): Boolean {

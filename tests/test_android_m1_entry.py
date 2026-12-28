@@ -57,6 +57,9 @@ class _MockAndroidHost:
     def app_in_front(self, _pkg: str) -> bool:
         return True
 
+    def get_capture_fps(self) -> float:
+        return 119.5
+
 
 class TestAndroidM1EntryAndProject(unittest.TestCase):
     def setUp(self) -> None:
@@ -218,7 +221,12 @@ class TestAndroidM1EntryAndProject(unittest.TestCase):
                 actions_skipped_late=0,
                 max_late_ms=1.2,
                 mean_late_ms=0.3,
-                sync_summary={"locked": True},
+                sync_summary={
+                    "locked": True,
+                    "abs_err_p50_ms": 0.85,
+                    "signed_median_ms": -0.15,
+                    "first_lock_lead_ms": 88.0,
+                },
             )
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -256,6 +264,8 @@ class TestAndroidM1EntryAndProject(unittest.TestCase):
             joined_logs = "\n".join(msg for _, msg in logs)
             self.assertIn("谱面就绪：m_m1_test", joined_logs)
             self.assertIn("第 1 局结束：锁拍=是", joined_logs)
+            self.assertIn("硬件截帧=119.5FPS", joined_logs)
+            self.assertIn("对拍p50=0.85ms / 中位=-0.15ms", joined_logs)
             self.assertIn("单机打歌已停止", joined_logs)
             # 校验手指 0 既有 DOWN 也有退出 release_all() 补发的 UP
             all_evs = [ev for b in host.batches for ev in decode_touch_batch(b)]
@@ -363,11 +373,34 @@ class TestAndroidM1EntryAndProject(unittest.TestCase):
             "ByteOrder.LITTLE_ENDIAN",
             "ACTION_POINTER_DOWN",
             "ACTION_POINTER_UP",
+            "MotionEvent.ACTION_UP",
+            "0.0f",
+            "c.pressure =",
             "SOURCE_TOUCHSCREEN",
             "event.recycle()",
             "override fun releaseAll()",
         ):
             self.assertIn(token, injector_txt, f"TouchInjectorService.kt 缺少关键逻辑: {token}")
+
+        # ShizukuTouchClient：dispatchBatch 热路径绝不再调用 isConnected()（避免 3x Binder IPC 抖动）
+        client_txt = (
+            android_root
+            / "app"
+            / "src"
+            / "main"
+            / "java"
+            / "dev"
+            / "holoaa"
+            / "app"
+            / "shizuku"
+            / "ShizukuTouchClient.kt"
+        ).read_text(encoding="utf-8")
+        self.assertIn("fun isConnected(): Boolean", client_txt)
+        disp_start = client_txt.index("fun dispatchBatch(")
+        disp_end = client_txt.index("fun releaseAll()", disp_start)
+        dispatch_body = client_txt[disp_start:disp_end]
+        self.assertNotIn("isConnected()", dispatch_body, "dispatchBatch 热路径不得调用 isConnected()")
+        self.assertIn("if (svc == null)", dispatch_body)
 
         # ScreenCaptureService 与 AndroidHostBridge：必须使用 System.nanoTime()（CLOCK_MONOTONIC）而非 elapsedRealtimeNanos()
         cap_txt = (
@@ -394,6 +427,8 @@ class TestAndroidM1EntryAndProject(unittest.TestCase):
             "notifyAll()",
             "fun grabRegion(",
             "fun grabRect(",
+            "fun getCaptureFps()",
+            "onProjectionStoppedListener",
             "rowStride",
             "image.close()",
             "System.nanoTime()",
@@ -423,6 +458,13 @@ class TestAndroidM1EntryAndProject(unittest.TestCase):
             "ScreenCaptureService.grabRect(",
             "fun set_current_thread_high_priority(",
             "THREAD_PRIORITY_URGENT_AUDIO",
+            "fun get_capture_fps()",
+            "fun addLogListener(",
+            "fun removeLogListener(",
+            "fun getRecentLogsText()",
+            "fun recordLog(",
+            "fun clearLogs()",
+            "截屏权限被系统录屏或其他应用抢占",
         ):
             self.assertIn(token, bridge_txt, f"AndroidHostBridge.kt 缺少 M1.5 低延迟逻辑: {token}")
         self.assertNotIn("elapsedRealtimeNanos", bridge_txt)
@@ -449,6 +491,13 @@ class TestAndroidM1EntryAndProject(unittest.TestCase):
             "getLaunchIntentForPackage",
             "btnOpenOrDownloadShizuku",
             "Intent.ACTION_VIEW",
+            "ClipboardManager",
+            "btnCopyLogs",
+            "btnClearLogs",
+            "getRecentLogsText",
+            "addLogListener",
+            "removeLogListener",
+            "txtCaptureWarning",
         ):
             self.assertIn(token, main_act_txt, f"MainActivity.kt 缺少 Shizuku 引导逻辑: {token}")
 
@@ -456,9 +505,23 @@ class TestAndroidM1EntryAndProject(unittest.TestCase):
             encoding="utf-8"
         )
         ET.fromstring(layout_txt)
-        for token in ("btn_open_or_download_shizuku", "@string/label_offset_ms", "@string/label_note_speed"):
+        for token in (
+            "btn_open_or_download_shizuku",
+            "@string/label_offset_ms",
+            "@string/label_note_speed",
+            "txt_capture_warning",
+            "btn_copy_logs",
+            "btn_clear_logs",
+        ):
             self.assertIn(token, layout_txt, f"activity_main.xml 缺少界面元素: {token}")
-        for token in ("偏移(ms):", "流速:", "下载 / 打开 Shizuku", "https://shizuku.rikka.app/zh-hans/download/"):
+        for token in (
+            "偏移(ms):",
+            "流速:",
+            "下载 / 打开 Shizuku",
+            "https://shizuku.rikka.app/zh-hans/download/",
+            "复制日志",
+            "清空日志",
+        ):
             self.assertIn(token, strings_txt, f"strings.xml 缺少引导文案: {token}")
 
         # GitHub Actions workflow YAML 语法与步骤校验

@@ -22,5 +22,8 @@
     <string name="label_loop_mode">连打循环模式（每局结束后自动等待下一局）</string>
     <string name="btn_start_floating">开启悬浮控制条</string>
     <string name="btn_stop_all">停止</string>
+    <string name="label_logs">实时运行日志</string>
+    <string name="btn_copy_logs">复制日志</string>
+    <string name="btn_clear_logs">清空日志</string>
     <string name="log_placeholder">等待初始化…</string>
 </resources>

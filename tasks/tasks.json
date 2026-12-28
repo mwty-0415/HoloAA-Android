@@ -1,0 +1,152 @@
+{
+    "task": [
+        {
+            "name": "启动游戏",
+            "label": "$task.start",
+            "entry": "HoloDreams_Start",
+            "default_check": true,
+            "group": [
+                "daily",
+                "play"
+            ]
+        },
+        {
+            "name": "领取奖励",
+            "label": "$task.daily",
+            "entry": "HoloDreams_Daily",
+            "default_check": true,
+            "group": [
+                "daily"
+            ],
+            "option": [
+                "DailyPark",
+                "DailyCapsule",
+                "DailyMissions",
+                "DailyPass",
+                "DailyEvent",
+                "DailyShop",
+                "DailyGifts"
+            ]
+        },
+        {
+            "name": "清体力",
+            "label": "$task.clear_boost",
+            "entry": "HoloDreams_ClearBoost",
+            "default_check": false,
+            "group": [
+                "daily",
+                "play"
+            ],
+            "option": [
+                "LiveMode",
+                "PlayMethod",
+                "Difficulty",
+                "SongMode",
+                "ClearLbCost",
+                "LbRefill",
+                "TargetEventPt",
+                "TargetEventBadges"
+            ]
+        },
+        {
+            "name": "重复刷歌",
+            "label": "$task.repeat",
+            "entry": "HoloDreams_Repeat",
+            "default_check": false,
+            "group": [
+                "play"
+            ],
+            "option": [
+                "LiveMode",
+                "PlayMethod",
+                "Difficulty",
+                "SongMode",
+                "LbCost",
+                "MaxPlays",
+                "LbRefill",
+                "TargetEventPt",
+                "TargetEventBadges",
+                "TargetScore"
+            ]
+        },
+        {
+            "name": "目标刷分",
+            "label": "$task.score_farm",
+            "entry": "HoloDreams_ScoreFarm",
+            "default_check": false,
+            "group": [
+                "play"
+            ],
+            "option": [
+                "LiveMode",
+                "PlayMethod",
+                "Difficulty",
+                "SongMode",
+                "ScoreLbCost",
+                "TargetScore",
+                "MaxPlays"
+            ]
+        },
+        {
+            "name": "补 AP/S",
+            "label": "$task.ap_s",
+            "entry": "HoloDreams_ApS",
+            "default_check": false,
+            "group": [
+                "play"
+            ],
+            "option": [
+                "ApSTarget",
+                "ApSDifficulty",
+                "ApSPlayMethod",
+                "ApSLbCost",
+                "ApSRetries",
+                "ApSMaxPlays",
+                "ApSUseFilter"
+            ]
+        },
+        {
+            "name": "猜高低",
+            "label": "$task.high_low",
+            "entry": "HoloDreams_HighLow",
+            "default_check": false,
+            "group": [
+                "tools"
+            ],
+            "option": [
+                "HighLowStrategy",
+                "HighLowMaxCoins"
+            ]
+        },
+        {
+            "name": "自动钓鱼",
+            "label": "$task.fishing",
+            "entry": "HoloDreams_Fishing",
+            "default_check": false,
+            "group": [
+                "tools"
+            ],
+            "option": [
+                "FishingCatches"
+            ]
+        },
+        {
+            "name": "查看统计记录",
+            "label": "$task.records",
+            "entry": "HoloDreams_Records",
+            "default_check": false,
+            "group": [
+                "tools"
+            ]
+        },
+        {
+            "name": "推送测试",
+            "label": "$task.notify_test",
+            "entry": "HoloDreams_NotifyTest",
+            "default_check": false,
+            "group": [
+                "tools"
+            ]
+        }
+    ]
+}

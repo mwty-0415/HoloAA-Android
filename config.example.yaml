@@ -1,0 +1,87 @@
+# 复制为 config.yaml 后按需修改；未写出的项使用默认值
+# 也可以通过命令行参数覆盖，例如：holodreams-auto --set device.backend=pc daily
+
+device:
+  # 设备后端：
+  # - mumu：MuMu 模拟器 12 / 15（Android 12/15），通过 external_renderer_ipc.dll 高速截图与触控
+  # - pc：Steam PC 桌面版（窗口句柄截图 + 键鼠/触控注入，自动将窗口客户区缩放到 1280x720）
+  # - adb：通用 ADB 模拟器（雷电、蓝叠等）
+  backend: mumu
+  mumu_path: D:\MuMuPlayer   # MuMu 模拟器安装目录（支持 MuMu 12 / MuMu 5 / Android 15）
+  instance: 0                # MuMu 多开器里的实例编号（第 n 个实例 ADB 端口为 16384+32n）
+  touch: mumu                # 模拟器触控方式：mumu（MuMu IPC，推荐）/ minitouch
+  # 游戏包名（MuMu/ADB 模式）：留空或写 auto 时自动检测国际服 (game.qualiarts.hololive.dreams.com) 或日服 (.jp)
+  package: auto
+  # PC 端配置（backend: pc 时生效）：
+  window_title: "hololive"   # 窗口标题关键字（匹配 "hololive Dreams" / "hololive ドリームス"）
+  steam_app_id: "4282500"    # Steam App ID（游戏未运行时可通过 steam://rungameid/4282500 启动）
+  pc_exe_path: ""            # 或直接指定 PC 版游戏可执行文件路径
+  pc_input_mode: "sendinput" # PC 点击模式：前台键鼠模拟（Unity 窗口必需）
+  stop_hotkey: "F9"          # 全局停止快捷键（F9 / F10 / F11 / F12 / Pause / End / none）
+
+game:
+  difficulty: expert         # easy / normal / hard / expert
+  live_mode: solo            # solo：个人演出；multi_grade：共同演出（GRADE MODE 与得分接近的玩家，匹到后选 Pickup）
+  note_speed: 10.0           # 游戏内流速（看谱/视觉默认按 10.0 标定）
+  # 每局消耗的演出能量：0~10（上限 10，每 45 分钟恢复 1 点），null 为不改游戏内设置
+  lb_cost: null
+  lb_auto: false             # true：每局按当前持有数自动选最大消耗
+  # true：能量不足时自动使用「用道具」页下的恢复饮料补充（绝不触碰「用钻石」分页或消耗红色钻石/蓝色钻石）
+  lb_refill: false
+  lb_refill_limit: 0         # 本次运行最多补充多少点能量，0 为不限（直到饮料用完）
+  # 打歌/清体力方式：
+  # - vision：实时视觉检测下落音符自动打歌（默认）
+  # - chart：看谱打歌（优先匹配公开 .sus 谱面冲刺 AP，无谱或未命中自动无缝回退视觉）
+  # - auto_ticket：开启编队确认页的「AUTO」开关（消耗自动券）
+  play_method: vision
+
+play:
+  offset_ms: 0.0             # 视觉模式全局时间偏移（毫秒），正值整体更晚按下
+  chart_offset_ms: 0.0       # 看谱模式专用时间偏移（天然 0.0ms 居中，与视觉 AutoTune 隔离）
+  chart_humanize_enabled: false  # 看谱拟人化随机偏移总开关（默认关闭；每局随机挑 N 颗安全单键加偏移）
+  chart_humanize_count: 8        # 每局随机偏移的安全单键数 N（0~500）
+  chart_humanize_min_ms: 28.0    # 额外偏移下限（ms，0~120；PERFECT+ 约 ±25ms，28~42ms 稳落普通 PERFECT 保 AP）
+  chart_humanize_max_ms: 42.0    # 额外偏移上限（ms，0~120；68~85ms 可随机出 GREAT 保 FC）
+  chart_cache_dir: data/charts  # 公开 .sus 谱面与曲目索引本地缓存目录
+  chart_auto_download: true  # 本地无缓存时自动从官方白名单 CDN 拉取谱面
+  guard_life_zero_s: 1.5     # 演奏中生命值归零这么久就暂停重试；0 为不检查
+  vision:
+    lanes: 6                 # 轨道数量（可在校准工具中核对）
+    lookahead_top: 0.24      # 检测窗口上沿相对判定线的比例
+    scan_y_offset: -0.055    # 视觉检测采样线相对判定线的高度偏移（负值表示在判定线上方提前检测）
+    lead_ms: 22.0            # 视觉检测触发提前量（毫秒）
+    brightness_diff: 38.0    # 音符经过采样线时的颜色/亮度变化阈值
+    hold_release_diff: 22.0  # 长条持续按住的阈值
+    min_gap_ms: 35.0         # 同一轨道两次点击的最短间隔（毫秒）
+  humanize:
+    enabled: false           # 自然操作：随机化点击位置、时机微漂移与局间短休息
+    rest_every_plays: 8
+    rest_min_s: 30
+    rest_max_s: 90
+  touch:
+    jitter_ms: 0.0           # 时机漂移幅度（0~20ms）
+    position_jitter: 0.0     # 触点位置随机比例（0~1）
+    great_ratio: 0.0         # 故意打 GREAT 的比例（0~0.2）
+
+autotune:
+  enabled: true
+  step_ms: 1.0               # 根据结算页 FAST/SLOW 自动修正 offset_ms 的步长
+
+loop:
+  song_mode: current         # current：一直打当前曲目；random：每局随机选曲；list：按歌单依次打
+  song_list: ""              # 指定曲名或逗号分隔歌单（留空则按 song_mode 选曲）
+  multi_pickup: true         # true：共同演出选曲时点击 Pickup 加成曲；false：共同演出也按 song_mode / song_list 选曲
+  runs: 0                    # 0 为不限局数
+  clear_boost: false         # true：打到演出能量用完为止
+  auto_live: false           # true：开启编队确认页 AUTO（消耗自动券）
+  target_event_pt: 0         # >0 时：每局读取「获得的活动奖励」，累计活动Pt 达到该值后停止
+  target_event_badges: 0     # >0 时：每局读取「获得的活动奖励」，持有活动徽章 达到该值后停止
+  target_score: 0            # >0 时：每局结算读取本局得分 SCORE，未达到该值则继续，达到及以上后停止（刷分）
+  max_errors: 5
+  play_retries: 2
+  ocr_model: ""              # 留空使用默认 PP-OCRv6（支持简中/繁中/日文/英文），韩文可填 ko_kr
+
+notify:
+  channel: ""                # 留空不推送；支持 ntfy / serverchan / bark / webhook
+  target: ""                 # 推送目标（主题名 / SendKey / Bark URL / Webhook URL）
+  events: done,error,maintenance

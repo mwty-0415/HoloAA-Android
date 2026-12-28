@@ -1,0 +1,584 @@
+"""里程碑 M1 单元测试：android_entry.py 运行时入口 + android/ 工程与 CI 静态体检。"""
+
+from __future__ import annotations
+
+import array
+import hashlib
+import json
+import sys
+import tempfile
+import threading
+import time
+import unittest
+import xml.etree.ElementTree as ET
+from pathlib import Path
+from unittest import mock
+
+import cv2
+import numpy as np
+import yaml
+
+from holodreams_auto import android_entry
+from holodreams_auto.config import load_config
+from holodreams_auto.device.android_local import (
+    ANDROID_TOUCH_OP_DOWN,
+    ANDROID_TOUCH_OP_UP,
+    AndroidLocalSource,
+    decode_touch_batch,
+    get_android_local_host,
+    unregister_android_local_host,
+)
+from holodreams_auto.player.chart import BpmPoint, Chart, SlideNote, SlidePoint, SpeedPoint, TapNote
+from holodreams_auto.player.guard import DESIGN_W, PAUSE_POS, life_bar_roi_rect, load_template
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+class _MockAndroidHost:
+    def __init__(self, width: int = 1600, height: int = 720) -> None:
+        self.width = width
+        self.height = height
+        self.batches: list[bytes] = []
+        self._rgba = np.zeros((height, width, 4), dtype=np.uint8).tobytes()
+
+    def get_frame_size(self) -> tuple[int, int]:
+        return (self.width, self.height)
+
+    def grab_frame(self):
+        time.sleep(0.008)
+        return (self._rgba, self.width, self.height, "RGBA", time.perf_counter())
+
+    def touch_flush_batch(self, payload: bytes) -> None:
+        self.batches.append(bytes(payload))
+
+    def app_running(self, _pkg: str) -> bool:
+        return True
+
+    def app_in_front(self, _pkg: str) -> bool:
+        return True
+
+
+class TestAndroidM1EntryAndProject(unittest.TestCase):
+    def setUp(self) -> None:
+        self._orig_sys_path = list(sys.path)
+        android_entry.stop_play(timeout_s=2.0)
+        unregister_android_local_host()
+
+    def tearDown(self) -> None:
+        android_entry.stop_play(timeout_s=2.0)
+        unregister_android_local_host()
+        sys.path[:] = self._orig_sys_path
+
+    def test_init_runtime_config_persistence_and_core_override_validation(self) -> None:
+        host = _MockAndroidHost()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # 1) 无热更目录时正常初始化，创建 data/charts 与默认 android_local config.yaml
+            res = json.loads(android_entry.init_runtime(str(root), host))
+            self.assertTrue(res["ok"])
+            self.assertIs(get_android_local_host(), host)
+            self.assertFalse(res["override"]["active"])
+            self.assertTrue((root / "data" / "charts").is_dir())
+            cfg_path = root / "config.yaml"
+            self.assertTrue(cfg_path.is_file())
+            cfg = load_config(cfg_path)
+            self.assertEqual(cfg.device.backend, "android_local")
+            self.assertAlmostEqual(cfg.play.chart_offset_ms, -20.0, places=5)
+
+            # 2) update_offset 持久化到 config.yaml 并同步 get_status
+            up = json.loads(android_entry.update_offset(-26.5))
+            self.assertTrue(up["ok"])
+            self.assertAlmostEqual(up["offset_ms"], -26.5, places=5)
+            self.assertAlmostEqual(load_config(cfg_path).play.chart_offset_ms, -26.5, places=5)
+            st = json.loads(android_entry.get_status())
+            self.assertFalse(st["running"])
+            self.assertAlmostEqual(st["offset_ms"], -26.5, places=5)
+
+            # 3) 合法 core_override 热更包校验通过并置入 sys.path[0]
+            ov_root = root / "core_override"
+            ov_pkg = ov_root / "holodreams_auto"
+            ov_pkg.mkdir(parents=True, exist_ok=True)
+            init_bytes = b'__version__ = "0.1.0-hotfix"\n'
+            (ov_pkg / "__init__.py").write_bytes(init_bytes)
+            manifest = {
+                "version": "0.1.0-hotfix",
+                "min_apk_api_version": 1,
+                "file_count": 1,
+                "files_sha256": {
+                    "holodreams_auto/__init__.py": hashlib.sha256(init_bytes).hexdigest(),
+                },
+            }
+            (ov_root / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+            res_ov = json.loads(android_entry.init_runtime(str(root), host))
+            self.assertTrue(res_ov["ok"])
+            self.assertTrue(res_ov["override"]["active"])
+            self.assertEqual(sys.path[0], str(ov_root.resolve()))
+
+            # 4) SHA-256 篡改时拒绝激活热更目录
+            sys.path[:] = self._orig_sys_path
+            (ov_pkg / "__init__.py").write_bytes(b"tampered = True\n")
+            res_bad = json.loads(android_entry.init_runtime(str(root), host))
+            self.assertTrue(res_bad["ok"])
+            self.assertFalse(res_bad["override"]["active"])
+            self.assertIn("sha256_mismatch", res_bad["override"]["reason"])
+            self.assertNotIn(str(ov_root.resolve()), sys.path)
+
+            # 5) 路径穿越 manifest 拒绝激活
+            bad_manifest = {
+                "version": "0.1.0-evil",
+                "min_apk_api_version": 1,
+                "file_count": 1,
+                "files_sha256": {
+                    "../config.yaml": hashlib.sha256(cfg_path.read_bytes()).hexdigest(),
+                },
+            }
+            (ov_root / "manifest.json").write_text(json.dumps(bad_manifest), encoding="utf-8")
+            res_trav = json.loads(android_entry.init_runtime(str(root), host))
+            self.assertFalse(res_trav["override"]["active"])
+            self.assertIn("path_traversal", res_trav["override"]["reason"])
+
+    def test_list_songs_cached_and_offline_refresh_fallback(self) -> None:
+        host = _MockAndroidHost()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            android_entry.init_runtime(str(root), host)
+            idx_file = root / "data" / "charts" / "song_index.json"
+            sample_idx = {
+                "version": 1,
+                "count": 2,
+                "songs": {
+                    "m0075": {
+                        "music_id": "m0075",
+                        "titles": {"chs": "BIBBIDIBA", "eng": "BIBBIDIBA", "jpn": "ビビデバ"},
+                        "difficulties": {"easy": {}, "hard": {}, "expert": {}},
+                    },
+                    "m0369": {
+                        "music_id": "m0369",
+                        "titles": {"chs": "怪宴奇观", "eng": "KaienSpectacle", "jpn": "怪宴スペクタクル"},
+                        "difficulties": {"normal": {}, "expert": {}},
+                    },
+                },
+            }
+            idx_file.write_text(json.dumps(sample_idx, ensure_ascii=False), encoding="utf-8")
+
+            songs = json.loads(android_entry.list_songs(refresh=False))
+            self.assertEqual([s["music_id"] for s in songs], ["m0075", "m0369"])
+            self.assertEqual(songs[0]["title"], "BIBBIDIBA")
+            self.assertIn("ビビデバ", songs[0]["aliases"])
+            self.assertEqual(songs[0]["difficulties"], ["easy", "hard", "expert"])
+
+            # 无网刷新失败时优雅回退本地缓存
+            with mock.patch("holodreams_auto.android_entry.refresh_song_index", side_effect=OSError("offline")):
+                songs_fb = json.loads(android_entry.list_songs(refresh=True))
+                self.assertEqual(len(songs_fb), 2)
+
+    def test_start_standalone_play_and_stop_play_with_logs_and_release_all(self) -> None:
+        host = _MockAndroidHost(width=1600, height=720)
+        synth_chart = Chart(
+            music_id="m_m1_test",
+            difficulty="expert",
+            score_level=25,
+            measure_count=4,
+            wave_offset_s=0.0,
+            base_bpm=120.0,
+            bpms=[BpmPoint(beat=0.0, bpm=120.0, time_s=0.0)],
+            speeds=[SpeedPoint(beat=0.0, multiplier=1.0, time_s=0.0)],
+            taps=[TapNote(beat=1.0, time_s=0.5, lane=2, width=2, is_flick=False)],
+            slides=[
+                SlideNote(
+                    channel=0,
+                    is_critical=False,
+                    points=[
+                        SlidePoint(beat=2.0, time_s=1.0, lane=6, width=2, kind="start"),
+                        SlidePoint(beat=3.0, time_s=1.5, lane=6, width=2, kind="end"),
+                    ],
+                )
+            ],
+        )
+
+        logs: list[tuple[str, str]] = []
+        entered_run = threading.Event()
+
+        def _fake_player_run(self_player, source, *, stop=None, **_kwargs):
+            # 模拟按下 1 根手指后等待停止信号，验证退出时 release_all() 干净释放
+            self_player.backend.down(0, 400, 580)
+            self_player.backend.flush()
+            entered_run.set()
+            if stop is not None:
+                stop.wait(2.0)
+            from holodreams_auto.player.chart_player import ChartPlayStats
+
+            return ChartPlayStats(
+                frames=30,
+                fps=120.0,
+                actions_sent=4,
+                actions_skipped_late=0,
+                max_late_ms=1.2,
+                mean_late_ms=0.3,
+                sync_summary={"locked": True},
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            android_entry.init_runtime(tmp, host)
+            with (
+                mock.patch("holodreams_auto.android_entry.load_chart", return_value=synth_chart),
+                mock.patch("holodreams_auto.android_entry.load_template", return_value=None),
+                mock.patch("holodreams_auto.android_entry.ChartPlayer.run", new=_fake_player_run),
+            ):
+                start_res = json.loads(
+                    android_entry.start_standalone_play(
+                        song_query="m_m1_test",
+                        difficulty="expert",
+                        offset_ms=-22.0,
+                        note_speed=10.5,
+                        loop_mode=True,
+                        log_callback=lambda lvl, msg: logs.append((lvl, msg)),
+                    )
+                )
+                self.assertTrue(start_res["ok"])
+                self.assertTrue(entered_run.wait(timeout=3.0))
+
+                # 运行中再次启动应被安全拒绝
+                dup_res = json.loads(android_entry.start_standalone_play("m_m1_test"))
+                self.assertFalse(dup_res["ok"])
+
+                stop_res = json.loads(android_entry.stop_play(timeout_s=3.0))
+                self.assertTrue(stop_res["ok"])
+                self.assertTrue(stop_res["stopped"])
+
+            st = json.loads(android_entry.get_status())
+            self.assertFalse(st["running"])
+            self.assertAlmostEqual(st["offset_ms"], -22.0, places=5)
+            # 校验关键日志均已实时回调
+            joined_logs = "\n".join(msg for _, msg in logs)
+            self.assertIn("谱面就绪：m_m1_test", joined_logs)
+            self.assertIn("第 1 局结束：锁拍=是", joined_logs)
+            self.assertIn("单机打歌已停止", joined_logs)
+            # 校验手指 0 既有 DOWN 也有退出 release_all() 补发的 UP
+            all_evs = [ev for b in host.batches for ev in decode_touch_batch(b)]
+            self.assertTrue(any(ev[0] == ANDROID_TOUCH_OP_DOWN and ev[1] == 0 for ev in all_evs))
+            self.assertTrue(any(ev[0] == ANDROID_TOUCH_OP_UP and ev[1] == 0 for ev in all_evs))
+
+    def test_android_project_static_audit_and_workflow_yaml(self) -> None:
+        android_root = REPO_ROOT / "android"
+        self.assertTrue((android_root / "settings.gradle.kts").is_file())
+        self.assertTrue((android_root / "build.gradle.kts").is_file())
+        self.assertTrue((android_root / "gradle.properties").is_file())
+
+        root_gradle = (android_root / "build.gradle.kts").read_text(encoding="utf-8")
+        self.assertIn('id("com.android.application") version "8.7.3"', root_gradle)
+        self.assertIn('id("org.jetbrains.kotlin.android") version "2.0.21"', root_gradle)
+        self.assertIn('id("com.chaquo.python") version "17.2.0"', root_gradle)
+
+        app_gradle = (android_root / "app" / "build.gradle.kts").read_text(encoding="utf-8")
+        for token in (
+            'namespace = "dev.holodreams.auto"',
+            'applicationId = "dev.holodreams.auto"',
+            "compileSdk = 35",
+            "minSdk = 30",
+            "targetSdk = 34",
+            '"arm64-v8a"',
+            "aidl = true",
+            "viewBinding = true",
+            'version = "3.11"',
+            "chaquopy.buildPython",
+            "syncCorePython",
+            "device/pc_win32.py",
+            "device/mumu_ipc.py",
+            "gui.py",
+            "corner_popup.py",
+            "play_pause.png",
+            'into("assets")',
+            'it.name != "syncCorePython"',
+            'it.name.contains("Python", ignoreCase = true)',
+            "dev.rikka.shizuku:api:13.1.5",
+            "dev.rikka.shizuku:provider:13.1.5",
+            "org.lsposed.hiddenapibypass:hiddenapibypass:4.3",
+            'install("numpy")',
+            'install("opencv-python-headless")',
+            'install("PyYAML")',
+            'install("requests")',
+        ):
+            self.assertIn(token, app_gradle, f"app/build.gradle.kts 缺少关键配置: {token}")
+
+        # AndroidManifest.xml 合法性 + mediaProjection 前台服务 + ShizukuProvider
+        manifest_path = android_root / "app" / "src" / "main" / "AndroidManifest.xml"
+        manifest_txt = manifest_path.read_text(encoding="utf-8")
+        ET.fromstring(manifest_txt)
+        for token in (
+            "FOREGROUND_SERVICE_MEDIA_PROJECTION",
+            "SYSTEM_ALERT_WINDOW",
+            "POST_NOTIFICATIONS",
+            'android:foregroundServiceType="mediaProjection"',
+            "rikka.shizuku.ShizukuProvider",
+            "${applicationId}.shizuku",
+            ".ui.MainActivity",
+            ".ui.FloatingControlService",
+            ".capture.ScreenCaptureService",
+        ):
+            self.assertIn(token, manifest_txt, f"AndroidManifest.xml 缺少声明: {token}")
+
+        # AIDL 协议完整性
+        aidl_txt = (
+            android_root / "app" / "src" / "main" / "aidl" / "dev" / "holodreams" / "auto" / "ITouchInjectorService.aidl"
+        ).read_text(encoding="utf-8")
+        for sig in ("dispatchBatch", "releaseAll", "isAlive", "destroy"):
+            self.assertIn(sig, aidl_txt)
+
+        # TouchInjectorService：HiddenApiBypass + 双路径反射 + 6 字节小端协议 + recycle()
+        injector_txt = (
+            android_root
+            / "app"
+            / "src"
+            / "main"
+            / "java"
+            / "dev"
+            / "holodreams"
+            / "auto"
+            / "shizuku"
+            / "TouchInjectorService.kt"
+        ).read_text(encoding="utf-8")
+        for token in (
+            "HiddenApiBypass.addHiddenApiExemptions",
+            "android.hardware.input.InputManagerGlobal",
+            "InputManager::class.java",
+            "injectInputEvent",
+            "ByteOrder.LITTLE_ENDIAN",
+            "ACTION_POINTER_DOWN",
+            "ACTION_POINTER_UP",
+            "SOURCE_TOUCHSCREEN",
+            "event.recycle()",
+            "override fun releaseAll()",
+        ):
+            self.assertIn(token, injector_txt, f"TouchInjectorService.kt 缺少关键逻辑: {token}")
+
+        # ScreenCaptureService 与 AndroidHostBridge：必须使用 System.nanoTime()（CLOCK_MONOTONIC）而非 elapsedRealtimeNanos()
+        cap_txt = (
+            android_root
+            / "app"
+            / "src"
+            / "main"
+            / "java"
+            / "dev"
+            / "holodreams"
+            / "auto"
+            / "capture"
+            / "ScreenCaptureService.kt"
+        ).read_text(encoding="utf-8")
+        for token in (
+            "MediaProjection.Callback",
+            "FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION",
+            "ImageReader.newInstance",
+            "rowStride",
+            "image.close()",
+            "System.nanoTime()",
+        ):
+            self.assertIn(token, cap_txt, f"ScreenCaptureService.kt 缺少关键逻辑: {token}")
+        self.assertNotIn("elapsedRealtimeNanos", cap_txt)
+
+        bridge_txt = (
+            android_root
+            / "app"
+            / "src"
+            / "main"
+            / "java"
+            / "dev"
+            / "holodreams"
+            / "auto"
+            / "bridge"
+            / "AndroidHostBridge.kt"
+        ).read_text(encoding="utf-8")
+        self.assertIn("System.nanoTime()", bridge_txt)
+        self.assertNotIn("elapsedRealtimeNanos", bridge_txt)
+
+        # GitHub Actions workflow YAML 语法与步骤校验
+        wf_path = REPO_ROOT / ".github" / "workflows" / "android-apk.yml"
+        self.assertTrue(wf_path.is_file())
+        wf_txt = wf_path.read_text(encoding="utf-8")
+        wf_data = yaml.safe_load(wf_txt)
+        self.assertIsInstance(wf_data, dict)
+        self.assertIn("jobs", wf_data)
+        self.assertIn("8.11.1", wf_txt)
+        self.assertIn("build_core_bundle.py --verify-imports", wf_txt)
+        self.assertIn("assembleDebug", wf_txt)
+        self.assertIn("app-debug.apk", wf_txt)
+        self.assertIn("holodreams-core-bundle.zip", wf_txt)
+
+    def test_host_adapter_signed_java_byte_array_and_clock_domain_guard(self) -> None:
+        """校验 _HostAdapter 零拷贝解码有符号 int8 数组（含 -128..-1）与异常时钟戳自动拉回 perf_counter()。"""
+
+        class _NoBufferSignedSeq:
+            """模拟不实现 buffer 协议的有符号 Java byte[] 序列。"""
+
+            def __init__(self, vals: list[int]) -> None:
+                self._vals = vals
+
+            def __len__(self) -> int:
+                return len(self._vals)
+
+            def __getitem__(self, idx: int) -> int:
+                return self._vals[idx]
+
+            def __iter__(self):
+                return iter(self._vals)
+
+        # 2x2 RGBA 帧：像素值为 RGBA=(128, 255, 0, 255) -> 有符号 int8 为 (-128, -1, 0, -1)
+        signed_vals = [-128, -1, 0, -1] * 4
+        buf_jarray = array.array("b", signed_vals)
+        seq_jarray = _NoBufferSignedSeq(signed_vals)
+
+        for label, payload, bad_ts in (
+            ("buffer_protocol_signed_int8", buf_jarray, time.perf_counter() + 7200.0),
+            ("sequence_fallback_signed_int8", seq_jarray, -5.0),
+        ):
+            raw_host = type(
+                "_RawJavaHost",
+                (),
+                {
+                    "get_frame_size": lambda self: [2, 2],
+                    "grab_frame": lambda self, p=payload, t=bad_ts: [p, 2, 2, "RGBA", t],
+                },
+            )()
+            adapter = android_entry._HostAdapter(raw_host)
+            t_before = time.perf_counter()
+            out_buf, w, h, fmt, ts = adapter.grab_frame()
+            t_after = time.perf_counter()
+
+            self.assertEqual((w, h, fmt), (2, 2, "RGBA"), label)
+            self.assertIsInstance(out_buf, np.ndarray, label)
+            self.assertEqual(out_buf.dtype, np.uint8, label)
+            self.assertEqual(out_buf[:4].tolist(), [128, 255, 0, 255], label)
+            # 异常时钟域（+7200s 或 <=0）已被拉回当前 time.perf_counter()
+            self.assertGreaterEqual(ts, t_before - 1e-3, label)
+            self.assertLessEqual(ts, t_after + 1e-3, label)
+
+            # 进一步贯通 AndroidLocalSource.grab()：RGBA(128,255,0,255) -> BGR(0,255,128)
+            bgr, src_ts = AndroidLocalSource(adapter).grab()
+            self.assertEqual(bgr.shape, (2, 2, 3), label)
+            self.assertEqual(tuple(int(v) for v in bgr[0, 0]), (0, 255, 128), label)
+            self.assertGreaterEqual(src_ts, t_before - 1e-3, label)
+
+        # 合法时钟戳（与 perf_counter() 差值 <= 1.0s）保持原值不变
+        good_ts = time.perf_counter() - 0.05
+        raw_ok = type(
+            "_RawOkHost",
+            (),
+            {"grab_frame": lambda self: [buf_jarray, 2, 2, "RGBA", good_ts]},
+        )()
+        _, _, _, _, kept_ts = android_entry._HostAdapter(raw_ok).grab_frame()
+        self.assertAlmostEqual(kept_ts, good_ts, places=6)
+
+    def test_start_standalone_play_waits_for_hud_pause_and_life_bar(self) -> None:
+        """校验 wait_for_hud=True 时先等待暂停键+血条就绪，且连打一局结束后等暂停键消失再进入下局。"""
+        tpl = load_template()
+        self.assertIsNotNone(tpl, "仓库应存在 resource/image/play_pause.png 模板")
+        assert tpl is not None
+
+        w, h = 1600, 720
+        blank_bgr = np.full((h, w, 3), 20, dtype=np.uint8)
+        hud_bgr = blank_bgr.copy()
+        th, tw = tpl.shape[:2]
+        # 20:9 (1600x720, scale=1.0) 下暂停键右锚位置与满血亮血条
+        px = round(w - (DESIGN_W - PAUSE_POS[0]))
+        py = PAUSE_POS[1]
+        hud_bgr[py : py + th, px : px + tw] = tpl
+        lx, ly, lw, lh = life_bar_roi_rect(w, h)
+        hud_bgr[ly : ly + lh, lx : lx + lw] = (235, 235, 235)
+
+        blank_rgba = cv2.cvtColor(blank_bgr, cv2.COLOR_BGR2RGBA).tobytes()
+        hud_rgba = cv2.cvtColor(hud_bgr, cv2.COLOR_BGR2RGBA).tobytes()
+
+        frame_state = {"mode": "blank", "grabs": 0}
+
+        class _HudSeqHost(_MockAndroidHost):
+            def grab_frame(self):
+                frame_state["grabs"] += 1
+                buf = hud_rgba if frame_state["mode"] == "hud" else blank_rgba
+                return (buf, w, h, "RGBA", time.perf_counter())
+
+        host = _HudSeqHost(width=w, height=h)
+        synth_chart = Chart(
+            music_id="m_hud_wait",
+            difficulty="expert",
+            score_level=24,
+            measure_count=4,
+            wave_offset_s=0.0,
+            base_bpm=120.0,
+            bpms=[BpmPoint(beat=0.0, bpm=120.0, time_s=0.0)],
+            speeds=[SpeedPoint(beat=0.0, multiplier=1.0, time_s=0.0)],
+            taps=[TapNote(beat=1.0, time_s=0.5, lane=2, width=2, is_flick=False)],
+            slides=[],
+        )
+
+        logs: list[tuple[str, str]] = []
+        run_calls = {"count": 0}
+        first_run_started = threading.Event()
+        second_run_started = threading.Event()
+
+        def _fake_player_run(self_player, source, *, stop=None, **_kwargs):
+            run_calls["count"] += 1
+            if run_calls["count"] == 1:
+                first_run_started.set()
+            elif run_calls["count"] == 2:
+                second_run_started.set()
+                if stop is not None:
+                    stop.wait(1.0)
+            from holodreams_auto.player.chart_player import ChartPlayStats
+
+            return ChartPlayStats(
+                frames=10,
+                fps=60.0,
+                actions_sent=1,
+                actions_skipped_late=0,
+                max_late_ms=0.5,
+                mean_late_ms=0.1,
+                sync_summary={"locked": True},
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            android_entry.init_runtime(tmp, host)
+            with (
+                mock.patch("holodreams_auto.android_entry.load_chart", return_value=synth_chart),
+                mock.patch("holodreams_auto.android_entry.ChartPlayer.run", new=_fake_player_run),
+            ):
+                res = json.loads(
+                    android_entry.start_standalone_play(
+                        song_query="m_hud_wait",
+                        difficulty="expert",
+                        offset_ms=-20.0,
+                        note_speed=10.0,
+                        loop_mode=True,
+                        log_callback=lambda lvl, msg: logs.append((lvl, msg)),
+                        wait_for_hud=True,
+                    )
+                )
+                self.assertTrue(res["ok"])
+
+                # 1) 纯黑非打歌帧期间必须处于等待状态，不提前启动 ChartPlayer.run
+                time.sleep(0.25)
+                self.assertEqual(run_calls["count"], 0)
+                self.assertTrue(any("等待进入打歌界面" in msg for _, msg in logs))
+
+                # 2) 切到带暂停键 + 血条的打歌帧，立即进入第 1 局
+                frame_state["mode"] = "hud"
+                self.assertTrue(first_run_started.wait(timeout=2.0))
+
+                # 3) 第 1 局结束后若暂停键仍在（未离开本局），不应直接开第 2 局
+                time.sleep(0.35)
+                self.assertEqual(run_calls["count"], 1)
+
+                # 4) 切回非打歌帧（暂停键消失），随后再切回打歌帧 -> 进入第 2 局
+                frame_state["mode"] = "blank"
+                time.sleep(0.35)
+                frame_state["mode"] = "hud"
+                self.assertTrue(second_run_started.wait(timeout=2.5))
+                self.assertEqual(run_calls["count"], 2)
+
+                stop_res = json.loads(android_entry.stop_play(timeout_s=3.0))
+                self.assertTrue(stop_res["ok"])
+                self.assertTrue(stop_res["stopped"])
+
+
+if __name__ == "__main__":
+    unittest.main()

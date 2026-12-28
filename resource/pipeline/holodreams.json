@@ -1,0 +1,154 @@
+{
+    "HoloDreamsParam": {
+        "attach": {
+            "song_mode": "current",
+            "song_list": "",
+            "difficulty": "expert",
+            "live_mode": "solo",
+            "play_method": "vision",
+            "max_plays": 0,
+            "target_event_pt": 0,
+            "target_event_badges": 0,
+            "target_score": 0,
+            "high_low_strategy": "legacy",
+            "high_low_max_coins": 20000,
+            "fishing_target_catches": 0,
+            "lb_cost": "keep",
+            "clear_lb_cost": 3,
+            "score_lb_cost": 0,
+            "lb_refill": false,
+            "lb_refill_count": 0,
+            "auto_live": false,
+            "touch": "mumu",
+            "game_language": "default",
+            "debug_log": false,
+            "daily_park": true,
+            "daily_capsule": true,
+            "daily_missions": true,
+            "daily_pass": true,
+            "daily_event": true,
+            "daily_shop": true,
+            "daily_gifts": true,
+            "ap_s_target": "both",
+            "ap_s_difficulty": "expert",
+            "ap_s_retries": 2,
+            "ap_s_max_plays": 0,
+            "ap_s_play_method": "vision",
+            "ap_s_lb_cost": 0,
+            "ap_s_use_filter": true,
+            "notify_channel": "off",
+            "notify_target": "",
+            "notify_events": "all"
+        }
+    },
+    "HoloDreams_Start": {
+        "action": {
+            "type": "Custom",
+            "param": {
+                "custom_action": "HoloDreamsRun",
+                "custom_action_param": {
+                    "task": "start"
+                }
+            }
+        }
+    },
+    "HoloDreams_Daily": {
+        "action": {
+            "type": "Custom",
+            "param": {
+                "custom_action": "HoloDreamsRun",
+                "custom_action_param": {
+                    "task": "daily"
+                }
+            }
+        }
+    },
+    "HoloDreams_Repeat": {
+        "action": {
+            "type": "Custom",
+            "param": {
+                "custom_action": "HoloDreamsRun",
+                "custom_action_param": {
+                    "task": "repeat"
+                }
+            }
+        }
+    },
+    "HoloDreams_ClearBoost": {
+        "action": {
+            "type": "Custom",
+            "param": {
+                "custom_action": "HoloDreamsRun",
+                "custom_action_param": {
+                    "task": "clear_boost"
+                }
+            }
+        }
+    },
+    "HoloDreams_ScoreFarm": {
+        "action": {
+            "type": "Custom",
+            "param": {
+                "custom_action": "HoloDreamsRun",
+                "custom_action_param": {
+                    "task": "score_farm"
+                }
+            }
+        }
+    },
+    "HoloDreams_ApS": {
+        "action": {
+            "type": "Custom",
+            "param": {
+                "custom_action": "HoloDreamsRun",
+                "custom_action_param": {
+                    "task": "ap_s"
+                }
+            }
+        }
+    },
+    "HoloDreams_HighLow": {
+        "action": {
+            "type": "Custom",
+            "param": {
+                "custom_action": "HoloDreamsRun",
+                "custom_action_param": {
+                    "task": "high_low"
+                }
+            }
+        }
+    },
+    "HoloDreams_Fishing": {
+        "action": {
+            "type": "Custom",
+            "param": {
+                "custom_action": "HoloDreamsRun",
+                "custom_action_param": {
+                    "task": "fishing"
+                }
+            }
+        }
+    },
+    "HoloDreams_Records": {
+        "action": {
+            "type": "Custom",
+            "param": {
+                "custom_action": "HoloDreamsRun",
+                "custom_action_param": {
+                    "task": "records"
+                }
+            }
+        }
+    },
+    "HoloDreams_NotifyTest": {
+        "action": {
+            "type": "Custom",
+            "param": {
+                "custom_action": "HoloDreamsRun",
+                "custom_action_param": {
+                    "task": "notify_test"
+                }
+            }
+        }
+    }
+}

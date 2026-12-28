@@ -1,0 +1,1193 @@
+{
+    "option": {
+        "LiveMode": {
+            "type": "select",
+            "label": "$opt.live_mode",
+            "default": "个人演出 (SOLO)",
+            "cases": [
+                {
+                    "name": "个人演出 (SOLO)",
+                    "pipeline_override": {
+                        "HoloDreamsParam": {
+                            "attach": {
+                                "live_mode": "solo"
+                            }
+                        }
+                    }
+                },
+                {
+                    "name": "共同演出 · 得分接近 (GRADE)",
+                    "pipeline_override": {
+                        "HoloDreamsParam": {
+                            "attach": {
+                                "live_mode": "multi_grade"
+                            }
+                        }
+                    }
+                },
+                {
+                    "name": "共同演出 · 组排房间 (PARTY)",
+                    "pipeline_override": {
+                        "HoloDreamsParam": {
+                            "attach": {
+                                "live_mode": "multi_party"
+                            }
+                        }
+                    }
+                }
+            ]
+        },
+        "PlayMethod": {
+            "type": "select",
+            "label": "$opt.play_method",
+            "default": "视觉实时打歌",
+            "cases": [
+                {
+                    "name": "视觉实时打歌",
+                    "label": "实时视觉自动打歌",
+                    "pipeline_override": {
+                        "HoloDreamsParam": {
+                            "attach": {
+                                "play_method": "vision"
+                            }
+                        }
+                    }
+                },
+                {
+                    "name": "看谱打歌",
+                    "label": "看谱打歌（优先公开谱面 AP，无谱自动回退视觉）",
+                    "pipeline_override": {
+                        "HoloDreamsParam": {
+                            "attach": {
+                                "play_method": "chart"
+                            }
+                        }
+                    }
+                },
+                {
+                    "name": "游戏内置AUTO",
+                    "label": "游戏内置 AUTO（消耗自动券）",
+                    "pipeline_override": {
+                        "HoloDreamsParam": {
+                            "attach": {
+                                "play_method": "auto_ticket",
+                                "auto_live": true
+                            }
+                        }
+                    }
+                }
+            ]
+        },
+        "Difficulty": {
+            "type": "select",
+            "label": "$opt.difficulty",
+            "default": "EXPERT",
+            "cases": [
+                {
+                    "name": "EASY",
+                    "pipeline_override": {
+                        "HoloDreamsParam": {
+                            "attach": {
+                                "difficulty": "easy"
+                            }
+                        }
+                    }
+                },
+                {
+                    "name": "NORMAL",
+                    "pipeline_override": {
+                        "HoloDreamsParam": {
+                            "attach": {
+                                "difficulty": "normal"
+                            }
+                        }
+                    }
+                },
+                {
+                    "name": "HARD",
+                    "pipeline_override": {
+                        "HoloDreamsParam": {
+                            "attach": {
+                                "difficulty": "hard"
+                            }
+                        }
+                    }
+                },
+                {
+                    "name": "EXPERT",
+                    "pipeline_override": {
+                        "HoloDreamsParam": {
+                            "attach": {
+                                "difficulty": "expert"
+                            }
+                        }
+                    }
+                }
+            ]
+        },
+        "SongMode": {
+            "type": "select",
+            "label": "$opt.song_mode",
+            "default": "当前曲目",
+            "cases": [
+                {
+                    "name": "当前曲目",
+                    "pipeline_override": {
+                        "HoloDreamsParam": {
+                            "attach": {
+                                "song_mode": "current"
+                            }
+                        }
+                    }
+                },
+                {
+                    "name": "随机选曲",
+                    "pipeline_override": {
+                        "HoloDreamsParam": {
+                            "attach": {
+                                "song_mode": "random"
+                            }
+                        }
+                    }
+                }
+            ]
+        },
+        "LbCost": {
+            "type": "select",
+            "label": "$opt.lb_cost",
+            "default": "保持游戏内设置",
+            "cases": [
+                {
+                    "name": "保持游戏内设置",
+                    "pipeline_override": {
+                        "HoloDreamsParam": {
+                            "attach": {
+                                "lb_cost": "keep"
+                            }
+                        }
+                    }
+                },
+                {
+                    "name": "自动（按持有体力）",
+                    "pipeline_override": {
+                        "HoloDreamsParam": {
+                            "attach": {
+                                "lb_cost": "auto"
+                            }
+                        }
+                    }
+                },
+                {
+                    "name": "0",
+                    "pipeline_override": {
+                        "HoloDreamsParam": {
+                            "attach": {
+                                "lb_cost": 0
+                            }
+                        }
+                    }
+                },
+                {
+                    "name": "1",
+                    "pipeline_override": {
+                        "HoloDreamsParam": {
+                            "attach": {
+                                "lb_cost": 1
+                            }
+                        }
+                    }
+                },
+                {
+                    "name": "3",
+                    "pipeline_override": {
+                        "HoloDreamsParam": {
+                            "attach": {
+                                "lb_cost": 3
+                            }
+                        }
+                    }
+                },
+                {
+                    "name": "5",
+                    "pipeline_override": {
+                        "HoloDreamsParam": {
+                            "attach": {
+                                "lb_cost": 5
+                            }
+                        }
+                    }
+                },
+                {
+                    "name": "10",
+                    "pipeline_override": {
+                        "HoloDreamsParam": {
+                            "attach": {
+                                "lb_cost": 10
+                            }
+                        }
+                    }
+                }
+            ]
+        },
+        "ScoreLbCost": {
+            "type": "select",
+            "label": "$opt.score_lb_cost",
+            "default": "0",
+            "cases": [
+                {
+                    "name": "0",
+                    "pipeline_override": {
+                        "HoloDreamsParam": {
+                            "attach": {
+                                "score_lb_cost": 0
+                            }
+                        }
+                    }
+                },
+                {
+                    "name": "保持游戏内设置",
+                    "pipeline_override": {
+                        "HoloDreamsParam": {
+                            "attach": {
+                                "score_lb_cost": "keep"
+                            }
+                        }
+                    }
+                },
+                {
+                    "name": "自动（按持有体力）",
+                    "pipeline_override": {
+                        "HoloDreamsParam": {
+                            "attach": {
+                                "score_lb_cost": "auto"
+                            }
+                        }
+                    }
+                },
+                {
+                    "name": "1",
+                    "pipeline_override": {
+                        "HoloDreamsParam": {
+                            "attach": {
+                                "score_lb_cost": 1
+                            }
+                        }
+                    }
+                },
+                {
+                    "name": "3",
+                    "pipeline_override": {
+                        "HoloDreamsParam": {
+                            "attach": {
+                                "score_lb_cost": 3
+                            }
+                        }
+                    }
+                },
+                {
+                    "name": "5",
+                    "pipeline_override": {
+                        "HoloDreamsParam": {
+                            "attach": {
+                                "score_lb_cost": 5
+                            }
+                        }
+                    }
+                },
+                {
+                    "name": "10",
+                    "pipeline_override": {
+                        "HoloDreamsParam": {
+                            "attach": {
+                                "score_lb_cost": 10
+                            }
+                        }
+                    }
+                }
+            ]
+        },
+        "ClearLbCost": {
+            "type": "select",
+            "label": "$opt.clear_lb_cost",
+            "default": "3",
+            "cases": [
+                {
+                    "name": "自动（按持有体力）",
+                    "pipeline_override": {
+                        "HoloDreamsParam": {
+                            "attach": {
+                                "clear_lb_cost": "auto"
+                            }
+                        }
+                    }
+                },
+                {
+                    "name": "1",
+                    "pipeline_override": {
+                        "HoloDreamsParam": {
+                            "attach": {
+                                "clear_lb_cost": 1
+                            }
+                        }
+                    }
+                },
+                {
+                    "name": "3",
+                    "pipeline_override": {
+                        "HoloDreamsParam": {
+                            "attach": {
+                                "clear_lb_cost": 3
+                            }
+                        }
+                    }
+                },
+                {
+                    "name": "5",
+                    "pipeline_override": {
+                        "HoloDreamsParam": {
+                            "attach": {
+                                "clear_lb_cost": 5
+                            }
+                        }
+                    }
+                },
+                {
+                    "name": "10",
+                    "pipeline_override": {
+                        "HoloDreamsParam": {
+                            "attach": {
+                                "clear_lb_cost": 10
+                            }
+                        }
+                    }
+                }
+            ]
+        },
+        "MaxPlays": {
+            "type": "input",
+            "label": "$opt.max_plays",
+            "inputs": [
+                {
+                    "name": "max_plays",
+                    "label": "局数上限（0为不限）",
+                    "default": "0",
+                    "pipeline_type": "int"
+                }
+            ],
+            "pipeline_override": {
+                "HoloDreamsParam": {
+                    "attach": {
+                        "max_plays": "{max_plays}"
+                    }
+                }
+            }
+        },
+        "TargetEventPt": {
+            "type": "input",
+            "label": "$opt.target_event_pt",
+            "inputs": [
+                {
+                    "name": "target_event_pt",
+                    "label": "目标累计活动Pt（0为不限）",
+                    "default": "0",
+                    "pipeline_type": "int"
+                }
+            ],
+            "pipeline_override": {
+                "HoloDreamsParam": {
+                    "attach": {
+                        "target_event_pt": "{target_event_pt}"
+                    }
+                }
+            }
+        },
+        "TargetEventBadges": {
+            "type": "input",
+            "label": "$opt.target_event_badges",
+            "inputs": [
+                {
+                    "name": "target_event_badges",
+                    "label": "目标持有活动徽章（0为不限）",
+                    "default": "0",
+                    "pipeline_type": "int"
+                }
+            ],
+            "pipeline_override": {
+                "HoloDreamsParam": {
+                    "attach": {
+                        "target_event_badges": "{target_event_badges}"
+                    }
+                }
+            }
+        },
+        "TargetScore": {
+            "type": "input",
+            "label": "$opt.target_score",
+            "inputs": [
+                {
+                    "name": "target_score",
+                    "label": "目标单局分数（支持 2,963,619，0为不限）",
+                    "default": "0",
+                    "pipeline_type": "string"
+                }
+            ],
+            "pipeline_override": {
+                "HoloDreamsParam": {
+                    "attach": {
+                        "target_score": "{target_score}"
+                    }
+                }
+            }
+        },
+        "ApSTarget": {
+            "type": "select",
+            "label": "$opt.ap_s_target",
+            "default": "补 AP + S（全都要）",
+            "cases": [
+                {
+                    "name": "补 AP + S（全都要）",
+                    "pipeline_override": {
+                        "HoloDreamsParam": {
+                            "attach": {
+                                "ap_s_target": "both"
+                            }
+                        }
+                    }
+                },
+                {
+                    "name": "仅补 AP（ALL PERFECT）",
+                    "pipeline_override": {
+                        "HoloDreamsParam": {
+                            "attach": {
+                                "ap_s_target": "ap"
+                            }
+                        }
+                    }
+                },
+                {
+                    "name": "仅补 S 评级",
+                    "pipeline_override": {
+                        "HoloDreamsParam": {
+                            "attach": {
+                                "ap_s_target": "s"
+                            }
+                        }
+                    }
+                }
+            ]
+        },
+        "ApSDifficulty": {
+            "type": "select",
+            "label": "$opt.ap_s_difficulty",
+            "default": "EXPERT",
+            "cases": [
+                {
+                    "name": "EXPERT",
+                    "pipeline_override": {
+                        "HoloDreamsParam": {
+                            "attach": {
+                                "ap_s_difficulty": "expert"
+                            }
+                        }
+                    }
+                },
+                {
+                    "name": "HARD",
+                    "pipeline_override": {
+                        "HoloDreamsParam": {
+                            "attach": {
+                                "ap_s_difficulty": "hard"
+                            }
+                        }
+                    }
+                },
+                {
+                    "name": "NORMAL",
+                    "pipeline_override": {
+                        "HoloDreamsParam": {
+                            "attach": {
+                                "ap_s_difficulty": "normal"
+                            }
+                        }
+                    }
+                },
+                {
+                    "name": "EASY",
+                    "pipeline_override": {
+                        "HoloDreamsParam": {
+                            "attach": {
+                                "ap_s_difficulty": "easy"
+                            }
+                        }
+                    }
+                },
+                {
+                    "name": "全部难度 (all)",
+                    "pipeline_override": {
+                        "HoloDreamsParam": {
+                            "attach": {
+                                "ap_s_difficulty": "all"
+                            }
+                        }
+                    }
+                }
+            ]
+        },
+        "ApSPlayMethod": {
+            "type": "select",
+            "label": "$opt.ap_s_play_method",
+            "default": "视觉实时打歌",
+            "cases": [
+                {
+                    "name": "视觉实时打歌",
+                    "pipeline_override": {
+                        "HoloDreamsParam": {
+                            "attach": {
+                                "ap_s_play_method": "vision"
+                            }
+                        }
+                    }
+                },
+                {
+                    "name": "看谱打歌",
+                    "label": "看谱打歌（优先公开谱面 AP，无谱自动回退视觉）",
+                    "pipeline_override": {
+                        "HoloDreamsParam": {
+                            "attach": {
+                                "ap_s_play_method": "chart"
+                            }
+                        }
+                    }
+                },
+                {
+                    "name": "游戏内置AUTO",
+                    "pipeline_override": {
+                        "HoloDreamsParam": {
+                            "attach": {
+                                "ap_s_play_method": "auto_ticket"
+                            }
+                        }
+                    }
+                }
+            ]
+        },
+        "ApSLbCost": {
+            "type": "select",
+            "label": "$opt.ap_s_lb_cost",
+            "default": "0",
+            "cases": [
+                {
+                    "name": "0",
+                    "pipeline_override": {
+                        "HoloDreamsParam": {
+                            "attach": {
+                                "ap_s_lb_cost": 0
+                            }
+                        }
+                    }
+                },
+                {
+                    "name": "保持游戏内设置",
+                    "pipeline_override": {
+                        "HoloDreamsParam": {
+                            "attach": {
+                                "ap_s_lb_cost": "keep"
+                            }
+                        }
+                    }
+                },
+                {
+                    "name": "自动（按持有体力）",
+                    "pipeline_override": {
+                        "HoloDreamsParam": {
+                            "attach": {
+                                "ap_s_lb_cost": "auto"
+                            }
+                        }
+                    }
+                },
+                {
+                    "name": "1",
+                    "pipeline_override": {
+                        "HoloDreamsParam": {
+                            "attach": {
+                                "ap_s_lb_cost": 1
+                            }
+                        }
+                    }
+                },
+                {
+                    "name": "3",
+                    "pipeline_override": {
+                        "HoloDreamsParam": {
+                            "attach": {
+                                "ap_s_lb_cost": 3
+                            }
+                        }
+                    }
+                },
+                {
+                    "name": "5",
+                    "pipeline_override": {
+                        "HoloDreamsParam": {
+                            "attach": {
+                                "ap_s_lb_cost": 5
+                            }
+                        }
+                    }
+                },
+                {
+                    "name": "10",
+                    "pipeline_override": {
+                        "HoloDreamsParam": {
+                            "attach": {
+                                "ap_s_lb_cost": 10
+                            }
+                        }
+                    }
+                }
+            ]
+        },
+        "ApSRetries": {
+            "type": "input",
+            "label": "$opt.ap_s_retries",
+            "inputs": [
+                {
+                    "name": "ap_s_retries",
+                    "label": "单曲最多尝试次数（1~20）",
+                    "default": "2",
+                    "pipeline_type": "int"
+                }
+            ],
+            "pipeline_override": {
+                "HoloDreamsParam": {
+                    "attach": {
+                        "ap_s_retries": "{ap_s_retries}"
+                    }
+                }
+            }
+        },
+        "ApSMaxPlays": {
+            "type": "input",
+            "label": "$opt.ap_s_max_plays",
+            "inputs": [
+                {
+                    "name": "ap_s_max_plays",
+                    "label": "最多补打总局数（0为不限）",
+                    "default": "0",
+                    "pipeline_type": "int"
+                }
+            ],
+            "pipeline_override": {
+                "HoloDreamsParam": {
+                    "attach": {
+                        "ap_s_max_plays": "{ap_s_max_plays}"
+                    }
+                }
+            }
+        },
+        "ApSUseFilter": {
+            "type": "switch",
+            "label": "$opt.ap_s_use_filter",
+            "default": true,
+            "cases": [
+                {
+                    "name": "Yes",
+                    "pipeline_override": {
+                        "HoloDreamsParam": {
+                            "attach": {
+                                "ap_s_use_filter": true
+                            }
+                        }
+                    }
+                },
+                {
+                    "name": "No",
+                    "pipeline_override": {
+                        "HoloDreamsParam": {
+                            "attach": {
+                                "ap_s_use_filter": false
+                            }
+                        }
+                    }
+                }
+            ]
+        },
+        "HighLowStrategy": {
+            "type": "select",
+            "label": "$opt.high_low_strategy",
+            "default": "legacy",
+            "cases": [
+                {
+                    "name": "legacy",
+                    "label": "稳健普通策略 (legacy)",
+                    "pipeline_override": {
+                        "HoloDreamsParam": {
+                            "attach": {
+                                "high_low_strategy": "legacy"
+                            }
+                        }
+                    }
+                },
+                {
+                    "name": "phased",
+                    "label": "三阶段翻倍策略 (phased)",
+                    "pipeline_override": {
+                        "HoloDreamsParam": {
+                            "attach": {
+                                "high_low_strategy": "phased"
+                            }
+                        }
+                    }
+                }
+            ]
+        },
+        "HighLowMaxCoins": {
+            "type": "input",
+            "label": "$opt.high_low_max_coins",
+            "inputs": [
+                {
+                    "name": "high_low_max_coins",
+                    "label": "猜高低今日代币上限",
+                    "default": "20000",
+                    "pipeline_type": "int"
+                }
+            ],
+            "pipeline_override": {
+                "HoloDreamsParam": {
+                    "attach": {
+                        "high_low_max_coins": "{high_low_max_coins}"
+                    }
+                }
+            }
+        },
+        "FishingCatches": {
+            "type": "input",
+            "label": "$opt.fishing_target_catches",
+            "inputs": [
+                {
+                    "name": "fishing_target_catches",
+                    "label": "目标钓获数量（0为不限）",
+                    "default": "0",
+                    "pipeline_type": "int"
+                }
+            ],
+            "pipeline_override": {
+                "HoloDreamsParam": {
+                    "attach": {
+                        "fishing_target_catches": "{fishing_target_catches}"
+                    }
+                }
+            }
+        },
+        "LbRefill": {
+            "type": "switch",
+            "label": "$opt.lb_refill",
+            "default": false,
+            "cases": [
+                {
+                    "name": "Yes",
+                    "pipeline_override": {
+                        "HoloDreamsParam": {
+                            "attach": {
+                                "lb_refill": true
+                            }
+                        }
+                    }
+                },
+                {
+                    "name": "No",
+                    "pipeline_override": {
+                        "HoloDreamsParam": {
+                            "attach": {
+                                "lb_refill": false
+                            }
+                        }
+                    }
+                }
+            ]
+        },
+        "DailyPark": {
+            "type": "switch",
+            "label": "乐园「通知」（Holowork / 大转盘 / 成员礼物）",
+            "default": true,
+            "cases": [
+                {
+                    "name": "Yes",
+                    "pipeline_override": {
+                        "HoloDreamsParam": {
+                            "attach": {
+                                "daily_park": true
+                            }
+                        }
+                    }
+                },
+                {
+                    "name": "No",
+                    "pipeline_override": {
+                        "HoloDreamsParam": {
+                            "attach": {
+                                "daily_park": false
+                            }
+                        }
+                    }
+                }
+            ]
+        },
+        "DailyCapsule": {
+            "type": "switch",
+            "label": "电玩城扭蛋明猩（游戏币扭蛋，严格 0 钻石校验）",
+            "default": true,
+            "cases": [
+                {
+                    "name": "Yes",
+                    "pipeline_override": {
+                        "HoloDreamsParam": {
+                            "attach": {
+                                "daily_capsule": true
+                            }
+                        }
+                    }
+                },
+                {
+                    "name": "No",
+                    "pipeline_override": {
+                        "HoloDreamsParam": {
+                            "attach": {
+                                "daily_capsule": false
+                            }
+                        }
+                    }
+                }
+            ]
+        },
+        "DailyMissions": {
+            "type": "switch",
+            "label": "日常与成就任务（任务 / 成就）",
+            "default": true,
+            "cases": [
+                {
+                    "name": "Yes",
+                    "pipeline_override": {
+                        "HoloDreamsParam": {
+                            "attach": {
+                                "daily_missions": true
+                            }
+                        }
+                    }
+                },
+                {
+                    "name": "No",
+                    "pipeline_override": {
+                        "HoloDreamsParam": {
+                            "attach": {
+                                "daily_missions": false
+                            }
+                        }
+                    }
+                }
+            ]
+        },
+        "DailyPass": {
+            "type": "switch",
+            "label": "任务通行证奖励（免费通行证）",
+            "default": true,
+            "cases": [
+                {
+                    "name": "Yes",
+                    "pipeline_override": {
+                        "HoloDreamsParam": {
+                            "attach": {
+                                "daily_pass": true
+                            }
+                        }
+                    }
+                },
+                {
+                    "name": "No",
+                    "pipeline_override": {
+                        "HoloDreamsParam": {
+                            "attach": {
+                                "daily_pass": false
+                            }
+                        }
+                    }
+                }
+            ]
+        },
+        "DailyEvent": {
+            "type": "switch",
+            "label": "活动任务奖励（活动一览 → 任务）",
+            "default": true,
+            "cases": [
+                {
+                    "name": "Yes",
+                    "pipeline_override": {
+                        "HoloDreamsParam": {
+                            "attach": {
+                                "daily_event": true
+                            }
+                        }
+                    }
+                },
+                {
+                    "name": "No",
+                    "pipeline_override": {
+                        "HoloDreamsParam": {
+                            "attach": {
+                                "daily_event": false
+                            }
+                        }
+                    }
+                }
+            ]
+        },
+        "DailyShop": {
+            "type": "switch",
+            "label": "商店每周免费礼包（周一 03:00 刷新，严格 0 钻石校验）",
+            "default": true,
+            "cases": [
+                {
+                    "name": "Yes",
+                    "pipeline_override": {
+                        "HoloDreamsParam": {
+                            "attach": {
+                                "daily_shop": true
+                            }
+                        }
+                    }
+                },
+                {
+                    "name": "No",
+                    "pipeline_override": {
+                        "HoloDreamsParam": {
+                            "attach": {
+                                "daily_shop": false
+                            }
+                        }
+                    }
+                }
+            ]
+        },
+        "DailyGifts": {
+            "type": "switch",
+            "label": "礼物全部领取（Gift）",
+            "default": true,
+            "cases": [
+                {
+                    "name": "Yes",
+                    "pipeline_override": {
+                        "HoloDreamsParam": {
+                            "attach": {
+                                "daily_gifts": true
+                            }
+                        }
+                    }
+                },
+                {
+                    "name": "No",
+                    "pipeline_override": {
+                        "HoloDreamsParam": {
+                            "attach": {
+                                "daily_gifts": false
+                            }
+                        }
+                    }
+                }
+            ]
+        },
+        "GameLanguage": {
+            "type": "select",
+            "label": "$opt.game_language",
+            "default": "自动识别（简/繁/日/英）",
+            "cases": [
+                {
+                    "name": "自动识别（简/繁/日/英）",
+                    "pipeline_override": {
+                        "HoloDreamsParam": {
+                            "attach": {
+                                "game_language": "default"
+                            }
+                        }
+                    }
+                },
+                {
+                    "name": "日服（日本語）",
+                    "pipeline_override": {
+                        "HoloDreamsParam": {
+                            "attach": {
+                                "game_language": "ja"
+                            }
+                        }
+                    }
+                },
+                {
+                    "name": "韩文（한국어）",
+                    "pipeline_override": {
+                        "HoloDreamsParam": {
+                            "attach": {
+                                "game_language": "ko"
+                            }
+                        }
+                    }
+                }
+            ]
+        },
+        "Touch": {
+            "type": "select",
+            "label": "$opt.touch",
+            "default": "MuMu IPC",
+            "cases": [
+                {
+                    "name": "MuMu IPC",
+                    "pipeline_override": {
+                        "HoloDreamsParam": {
+                            "attach": {
+                                "touch": "mumu"
+                            }
+                        }
+                    }
+                },
+                {
+                    "name": "minitouch",
+                    "pipeline_override": {
+                        "HoloDreamsParam": {
+                            "attach": {
+                                "touch": "minitouch"
+                            }
+                        }
+                    }
+                }
+            ]
+        },
+        "DebugLog": {
+            "type": "switch",
+            "label": "$opt.debug_log",
+            "default": false,
+            "cases": [
+                {
+                    "name": "Yes",
+                    "pipeline_override": {
+                        "HoloDreamsParam": {
+                            "attach": {
+                                "debug_log": true
+                            }
+                        }
+                    }
+                },
+                {
+                    "name": "No",
+                    "pipeline_override": {
+                        "HoloDreamsParam": {
+                            "attach": {
+                                "debug_log": false
+                            }
+                        }
+                    }
+                }
+            ]
+        },
+        "NotifyChannel": {
+            "type": "select",
+            "label": "$opt.notify_channel",
+            "default": "关闭",
+            "cases": [
+                {
+                    "name": "关闭",
+                    "pipeline_override": {
+                        "HoloDreamsParam": {
+                            "attach": {
+                                "notify_channel": "off"
+                            }
+                        }
+                    }
+                },
+                {
+                    "name": "ntfy",
+                    "pipeline_override": {
+                        "HoloDreamsParam": {
+                            "attach": {
+                                "notify_channel": "ntfy"
+                            }
+                        }
+                    }
+                },
+                {
+                    "name": "Server酱",
+                    "pipeline_override": {
+                        "HoloDreamsParam": {
+                            "attach": {
+                                "notify_channel": "serverchan"
+                            }
+                        }
+                    }
+                },
+                {
+                    "name": "Bark",
+                    "pipeline_override": {
+                        "HoloDreamsParam": {
+                            "attach": {
+                                "notify_channel": "bark"
+                            }
+                        }
+                    }
+                },
+                {
+                    "name": "Webhook",
+                    "pipeline_override": {
+                        "HoloDreamsParam": {
+                            "attach": {
+                                "notify_channel": "webhook"
+                            }
+                        }
+                    }
+                }
+            ]
+        },
+        "NotifyTarget": {
+            "type": "input",
+            "label": "$opt.notify_target",
+            "inputs": [
+                {
+                    "name": "notify_target",
+                    "label": "推送地址 / Key",
+                    "default": ""
+                }
+            ],
+            "pipeline_override": {
+                "HoloDreamsParam": {
+                    "attach": {
+                        "notify_target": "{notify_target}"
+                    }
+                }
+            }
+        },
+        "NotifyEvents": {
+            "type": "select",
+            "label": "$opt.notify_events",
+            "default": "完成与异常均推送",
+            "cases": [
+                {
+                    "name": "完成与异常均推送",
+                    "pipeline_override": {
+                        "HoloDreamsParam": {
+                            "attach": {
+                                "notify_events": "all"
+                            }
+                        }
+                    }
+                },
+                {
+                    "name": "仅出错或维护时推送",
+                    "pipeline_override": {
+                        "HoloDreamsParam": {
+                            "attach": {
+                                "notify_events": "problems"
+                            }
+                        }
+                    }
+                }
+            ]
+        }
+    }
+}

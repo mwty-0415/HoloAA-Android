@@ -1,0 +1,430 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>HoloDreams-Auto</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="ambient-bg" aria-hidden="true">
+    <div class="aurora aurora-cyan"></div>
+    <div class="aurora aurora-pink"></div>
+    <div class="aurora aurora-violet"></div>
+  </div>
+
+  <div class="app-shell">
+    <!-- 顶栏：hololive Dreams 棱镜亮面 + Codex 极简导航 -->
+    <header class="topbar">
+      <div class="topbar-prism-line" aria-hidden="true"></div>
+      <div class="topbar-inner">
+        <div class="brand">
+          <div class="brand-logo" id="brandLogo">
+            <svg viewBox="0 0 28 28" width="22" height="22" fill="none" aria-hidden="true">
+              <path d="M14 2L16.9 10.6L26 14L16.9 17.4L14 26L11.1 17.4L2 14L11.1 10.6L14 2Z" fill="url(#sparkGrad)"/>
+              <defs>
+                <linearGradient id="sparkGrad" x1="2" y1="2" x2="26" y2="26" gradientUnits="userSpaceOnUse">
+                  <stop stop-color="#1CC8FF"/>
+                  <stop offset="0.55" stop-color="#4B8BFF"/>
+                  <stop offset="1" stop-color="#FF6EB4"/>
+                </linearGradient>
+              </defs>
+            </svg>
+          </div>
+          <div class="brand-text">
+            <span class="brand-title">HoloDreams</span>
+            <span class="brand-ver" id="appVersion">v0.1.0</span>
+          </div>
+        </div>
+
+        <nav class="nav-pill" id="topNav" aria-label="主导航">
+          <div class="nav-indicator" id="navIndicator" aria-hidden="true"></div>
+          <button type="button" class="nav-tab is-active" data-page="daily">一键日常</button>
+          <button type="button" class="nav-tab" data-page="board">自动调面板</button>
+          <button type="button" class="nav-tab" data-page="records">演出记录</button>
+          <button type="button" class="nav-tab" data-page="settings">设置</button>
+        </nav>
+
+        <div class="topbar-right">
+          <div class="profile-group">
+            <select id="selProfile" class="select-compact" aria-label="配置方案"></select>
+            <button type="button" class="btn-icon-text" id="btnProfileMgr" title="管理配置方案">管理</button>
+          </div>
+          <div class="status-pill" id="statusPill">
+            <span class="status-dot" id="statusDot"></span>
+            <span id="statusText">空闲就绪</span>
+          </div>
+          <select id="selTopBackend" class="select-compact select-platform" aria-label="运行平台"></select>
+        </div>
+      </div>
+    </header>
+
+    <!-- 主内容舞台 -->
+    <main class="stage">
+      <!-- ==================== 页面 1：一键日常（三栏 Codex 工作台） ==================== -->
+      <section class="page is-active" id="page-daily" data-page="daily">
+        <div class="daily-grid">
+          <!-- 左栏：任务队列 -->
+          <aside class="panel queue-col">
+            <div class="panel-card queue-card">
+              <div class="card-head compact-head">
+                <h2 class="card-title">任务队列</h2>
+                <div class="quick-links">
+                  <button type="button" class="link-btn" id="btnQueueRec">推荐</button>
+                  <button type="button" class="link-btn" id="btnQueueAll">全选</button>
+                  <button type="button" class="link-btn" id="btnQueueNone">清空</button>
+                </div>
+              </div>
+              <div class="task-list scroller" id="taskList" role="list"></div>
+              <div class="standalone-section">
+                <div class="standalone-head">独立工具 · 不入日常队列</div>
+                <button type="button" class="standalone-row" id="btnStandalonePlay" data-key="standalone_play">
+                  <span class="standalone-icon" aria-hidden="true">♪</span>
+                  <span class="task-name">独立打歌（仅打歌）</span>
+                  <span class="task-chevron">›</span>
+                </button>
+              </div>
+            </div>
+
+            <div class="post-action-box">
+              <label class="post-label" for="selPostAction">完成后动作</label>
+              <select id="selPostAction" class="select-control"></select>
+            </div>
+
+            <button type="button" class="btn-primary-cta" id="btnMainRun">
+              <span class="cta-spark" aria-hidden="true">✦</span>
+              <span id="btnMainRunText">开始运行</span>
+            </button>
+          </aside>
+
+          <!-- 中栏：当前任务详细参数 -->
+          <section class="panel config-col">
+            <div class="panel-card config-card">
+              <div class="card-head">
+                <h2 class="card-title" id="ctxTitle">领取奖励</h2>
+                <button type="button" class="btn-soft" id="btnRunSingle">单独运行此项</button>
+              </div>
+              <div class="ctx-body scroller" id="ctxBody"></div>
+            </div>
+          </section>
+
+          <!-- 右栏：Codex 风格实时日志流 -->
+          <section class="panel log-col">
+            <div class="panel-card log-card">
+              <div class="card-head">
+                <h2 class="card-title">运行日志</h2>
+                <div class="log-actions">
+                  <label class="mini-switch" title="输出详细调试日志 (-v)">
+                    <input type="checkbox" id="chkDebugLog" />
+                    <span class="mini-switch-track"></span>
+                    <span>调试</span>
+                  </label>
+                  <button type="button" class="link-btn" id="btnOpenDebug">截图目录</button>
+                  <button type="button" class="link-btn" id="btnCopyLog">复制</button>
+                  <button type="button" class="link-btn" id="btnClearLog">清空</button>
+                </div>
+              </div>
+              <div class="log-viewport-wrap">
+                <div class="log-viewport scroller" id="logViewport" role="log" aria-live="polite"></div>
+                <button type="button" class="scroll-bottom-pill" id="btnLogBottom" hidden>↓ 回到底部</button>
+              </div>
+            </div>
+          </section>
+        </div>
+      </section>
+
+      <!-- ==================== 页面 2：自动调面板（Holo 成员面板工作台） ==================== -->
+      <section class="page" id="page-board" data-page="board">
+        <div class="board-layout">
+          <aside class="panel-card board-sidebar">
+            <div class="card-head compact-head">
+              <h2 class="card-title">Holo 成员面板</h2>
+              <span class="count-pill" id="boardMemberCount">0 人</span>
+            </div>
+
+            <div class="board-actions-grid">
+              <button type="button" class="btn-soft-accent" id="btnBoardCopyJs">复制网页脚本</button>
+              <button type="button" class="btn-soft-accent" id="btnBoardPasteJson">粘贴网页 JSON</button>
+              <button type="button" class="btn-soft" id="btnBoardImportJson">导入 JSON</button>
+              <button type="button" class="btn-soft" id="btnBoardExportJson">导出 JSON</button>
+              <button type="button" class="btn-soft" id="btnBoardImportImg">导入截图</button>
+              <button type="button" class="btn-soft" id="btnBoardPasteImg">粘贴截图</button>
+            </div>
+
+            <div class="board-opts scroller">
+              <div class="section-divider"><span>执行选项</span></div>
+              <label class="toggle-row">
+                <span>最短路径快速解锁</span>
+                <input type="checkbox" id="chkBoardFast" class="switch-input" checked />
+              </label>
+              <label class="toggle-row">
+                <span>自动装备连结卡</span>
+                <input type="checkbox" id="chkBoardConnect" class="switch-input" checked />
+              </label>
+              <label class="toggle-row">
+                <span>点数一致自动跳过</span>
+                <input type="checkbox" id="chkBoardSkip" class="switch-input" checked />
+              </label>
+              <label class="toggle-row">
+                <span>全盘视觉扫描校对</span>
+                <input type="checkbox" id="chkBoardReconcile" class="switch-input" />
+              </label>
+              <label class="toggle-row">
+                <span>干跑校验（只查不改）</span>
+                <input type="checkbox" id="chkBoardDryRun" class="switch-input" />
+              </label>
+
+              <div class="field-block" style="margin-top: 10px;">
+                <label class="field-label" for="inpBoardOverride">单成员名覆盖（可选）</label>
+                <input type="text" id="inpBoardOverride" class="input-control" placeholder="仅单人方案生效，留空自动识别" />
+              </div>
+
+              <div class="board-materials" id="boardMaterials" hidden></div>
+
+              <div class="board-sec-actions">
+                <button type="button" class="btn-soft" id="btnBoardAudit">查看校对报告</button>
+                <button type="button" class="btn-soft btn-danger-ghost" id="btnBoardClear">清空方案</button>
+              </div>
+            </div>
+
+            <div class="board-footer">
+              <button type="button" class="btn-primary-cta" id="btnBoardApply">
+                <span class="cta-spark" aria-hidden="true">✦</span>
+                <span>开始自动调面板</span>
+              </button>
+            </div>
+          </aside>
+
+          <section class="panel-card board-stage">
+            <div class="board-toolbar">
+              <div class="board-member-nav">
+                <button type="button" class="btn-tool-icon" id="btnBoardPrev" title="上一位成员">◀</button>
+                <select id="selBoardMember" class="select-compact board-member-select" aria-label="选择成员"></select>
+                <button type="button" class="btn-tool-icon" id="btnBoardNext" title="下一位成员">▶</button>
+              </div>
+
+              <div class="board-canvas-tools">
+                <select id="selBoardBrush" class="select-compact" aria-label="画笔模式">
+                  <option value="cycle">左键：循环切换</option>
+                  <option value="unlock">设为：需解锁</option>
+                  <option value="reset">设为：需重置</option>
+                  <option value="kept">设为：保留已激活</option>
+                  <option value="locked">设为：未激活</option>
+                </select>
+                <button type="button" class="btn-soft btn-xs" id="btnBoardSwapLr" title="互换左右蓝黄臂">蓝⇄黄</button>
+                <button type="button" class="btn-soft btn-xs" id="btnBoardZoomOut">−</button>
+                <button type="button" class="btn-soft btn-xs" id="btnBoardZoomIn">+</button>
+                <button type="button" class="btn-soft btn-xs" id="btnBoardResetView">居中</button>
+              </div>
+
+              <div class="seg-mini" id="boardViewSeg">
+                <button type="button" class="seg-btn is-active" data-bview="canvas">画布编辑</button>
+                <button type="button" class="seg-btn" data-bview="summary">方案清单</button>
+              </div>
+            </div>
+
+            <div class="board-canvas-wrap" id="boardCanvasWrap">
+              <canvas id="boardCanvas"></canvas>
+              <div class="board-empty" id="boardEmpty">
+                <div class="empty-spark">✦</div>
+                <h3>导入 holodori.best 成员面板方案</h3>
+                <p>点击左侧「复制网页脚本」在浏览器控制台运行，再点「粘贴网页 JSON」即可一次导入全部成员并在 120fps 画布中自由缩放核对。</p>
+              </div>
+              <div class="board-status-bar" id="boardStatusBar">
+                实心色=真实象限(红/绿/蓝/黄) · 灰心=未激活 ｜ 外绿环=需解锁 · 外红环=需重置 · 金虚环=路径末端
+              </div>
+            </div>
+
+            <div class="board-summary-wrap scroller" id="boardSummaryWrap" hidden>
+              <pre class="board-summary-pre" id="boardSummaryPre">尚未导入面板方案。</pre>
+            </div>
+          </section>
+        </div>
+      </section>
+
+      <!-- ==================== 页面 3：演出统计记录 ==================== -->
+      <section class="page" id="page-records" data-page="records">
+        <div class="records-shell">
+          <div class="records-metrics">
+            <div class="metric-card">
+              <span class="metric-label">累计演出局数</span>
+              <strong class="metric-value" id="recTotal">0</strong>
+            </div>
+            <div class="metric-card">
+              <span class="metric-label">Full Combo</span>
+              <strong class="metric-value accent-cyan" id="recFc">0</strong>
+            </div>
+            <div class="metric-card">
+              <span class="metric-label">All Perfect</span>
+              <strong class="metric-value accent-prism" id="recAp">0</strong>
+            </div>
+            <div class="metric-card">
+              <span class="metric-label">视觉学习偏移</span>
+              <strong class="metric-value" id="recOffset">+0.0ms</strong>
+            </div>
+          </div>
+
+          <div class="panel-card records-card">
+            <div class="card-head">
+              <h2 class="card-title">最近演出记录</h2>
+              <div class="records-tools">
+                <input type="search" id="inpRecordSearch" class="input-control input-search" placeholder="筛选曲名或难度..." />
+                <button type="button" class="btn-soft" id="btnRefreshRecords">刷新</button>
+              </div>
+            </div>
+            <div class="records-list scroller" id="recordsList"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================== 页面 4：设置 ==================== -->
+      <section class="page" id="page-settings" data-page="settings">
+        <div class="settings-grid scroller">
+          <div class="panel-card settings-card">
+            <div class="card-head">
+              <h2 class="card-title">设备与模拟器连接</h2>
+            </div>
+            <div class="settings-body">
+              <div class="form-row">
+                <div class="form-meta">
+                  <label class="form-label" for="selSetBackend">当前运行平台</label>
+                  <span class="form-hint">支持 MuMu 12/15 后台、Steam PC 桌面版与通用 ADB</span>
+                </div>
+                <select id="selSetBackend" class="select-control w-220"></select>
+              </div>
+
+              <div class="field-block">
+                <label class="form-label" for="inpMumuPath">MuMu 安装根目录（含 nx_main 或 shell）</label>
+                <div class="path-input-row">
+                  <input type="text" id="inpMumuPath" class="input-control" placeholder="例如 D:\MuMuPlayer" />
+                  <button type="button" class="btn-soft" id="btnBrowseMumu">浏览</button>
+                  <button type="button" class="btn-soft" id="btnDetectMumu">自动检测</button>
+                </div>
+              </div>
+
+              <div class="form-row">
+                <div class="form-meta">
+                  <label class="form-label" for="inpInstance">MuMu 多开器实例编号</label>
+                  <span class="form-hint">默认单开实例为 0</span>
+                </div>
+                <input type="number" min="0" id="inpInstance" class="input-control w-100" />
+              </div>
+
+              <div class="form-row">
+                <div class="form-meta">
+                  <label class="form-label" for="selTouch">模拟器触控后端</label>
+                </div>
+                <select id="selTouch" class="select-control w-220"></select>
+              </div>
+
+              <div class="form-row">
+                <div class="form-meta">
+                  <label class="form-label" for="selPackage">游戏区服包名</label>
+                </div>
+                <select id="selPackage" class="select-control w-220"></select>
+              </div>
+
+              <div class="form-row">
+                <div class="form-meta">
+                  <label class="form-label" for="selLangModel">游戏内语言 OCR 增强</label>
+                </div>
+                <select id="selLangModel" class="select-control w-220"></select>
+              </div>
+            </div>
+          </div>
+
+          <div class="panel-card settings-card">
+            <div class="card-head">
+              <h2 class="card-title">Steam PC、快捷键与消息推送</h2>
+            </div>
+            <div class="settings-body">
+              <div class="form-row">
+                <div class="form-meta">
+                  <label class="form-label" for="inpWinTitle">PC 窗口标题关键字</label>
+                </div>
+                <input type="text" id="inpWinTitle" class="input-control w-220" placeholder="hololive" />
+              </div>
+
+              <div class="form-row">
+                <div class="form-meta">
+                  <label class="form-label" for="inpPcKeys">PC 音游 6 轨键盘按键</label>
+                  <span class="form-hint">逗号分隔，需与游戏内键位一致</span>
+                </div>
+                <input type="text" id="inpPcKeys" class="input-control w-220" placeholder="S,D,F,J,K,L" />
+              </div>
+
+              <div class="form-row">
+                <div class="form-meta">
+                  <label class="form-label">全局停止快捷键</label>
+                  <span class="form-hint">游戏前台运行中按下即可立即停止任务</span>
+                </div>
+                <div class="hotkey-ctrl">
+                  <button type="button" class="btn-soft hotkey-btn" id="btnHotkeyRecord">F9（点击录制）</button>
+                  <button type="button" class="btn-soft btn-danger-ghost" id="btnHotkeyClear">关闭</button>
+                </div>
+              </div>
+
+              <div class="section-divider"><span>消息推送</span></div>
+
+              <div class="form-row">
+                <div class="form-meta">
+                  <label class="form-label" for="selNotifyChannel">推送渠道</label>
+                </div>
+                <select id="selNotifyChannel" class="select-control w-220"></select>
+              </div>
+
+              <div class="form-row">
+                <div class="form-meta">
+                  <label class="form-label" for="inpNotifyTarget">推送目标 URL / Key</label>
+                </div>
+                <input type="text" id="inpNotifyTarget" class="input-control w-220" placeholder="URL 或 SendKey" />
+              </div>
+
+              <div class="settings-footer-actions">
+                <button type="button" class="btn-soft" id="btnTestConn">测试连接并截图</button>
+                <button type="button" class="btn-soft" id="btnNotifyTest">发送测试推送</button>
+                <button type="button" class="btn-primary-inline" id="btnSaveSettings">保存设置</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- 原生 <dialog>：多配置方案管理 -->
+  <dialog id="dlgProfiles" class="modal-dialog" closedby="any" aria-labelledby="dlgProfilesTitle">
+    <div class="modal-head">
+      <h1 id="dlgProfilesTitle">配置方案管理</h1>
+      <button type="button" class="btn-modal-close" data-close-dialog="dlgProfiles" aria-label="关闭">✕</button>
+    </div>
+    <div class="modal-body">
+      <div class="profile-create-row">
+        <input type="text" id="inpNewProfile" class="input-control" placeholder="输入新配置方案名称（例如：大号 / 活动刷分）" />
+        <button type="button" class="btn-primary-inline" id="btnCreateProfile">新建方案</button>
+      </div>
+      <div class="profile-modal-list scroller" id="profileModalList"></div>
+    </div>
+  </dialog>
+
+  <!-- 原生 <dialog>：连接测试截图预览 -->
+  <dialog id="dlgPreview" class="modal-dialog modal-wide" closedby="any" aria-labelledby="dlgPreviewTitle">
+    <div class="modal-head">
+      <h1 id="dlgPreviewTitle">连接测试画面</h1>
+      <button type="button" class="btn-modal-close" data-close-dialog="dlgPreview" aria-label="关闭">✕</button>
+    </div>
+    <div class="modal-body preview-modal-body">
+      <div class="preview-meta" id="previewMeta">正在连接设备并截取画面...</div>
+      <div class="preview-frame-box">
+        <img id="previewImg" alt="实时画面预览" hidden />
+        <div class="preview-spinner" id="previewSpinner">连接中...</div>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- 非阻塞式轻提示 Toast 容器 -->
+  <div class="toast-stack" id="toastStack" aria-live="polite"></div>
+
+  <script src="app.js"></script>
+</body>
+</html>

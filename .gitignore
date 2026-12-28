@@ -1,0 +1,16 @@
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+build/
+dist/
+*.egg-info/
+.pytest_cache/
+config.yaml
+data/
+debug/
+cache/
+resource/model/ocr/
+LocalLow/
+promo/*.mp4

@@ -1,0 +1,57 @@
+name: Build Android APK & Core Bundle
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "android/**"
+      - "holodreams_auto/**"
+      - "tools/build_core_bundle.py"
+      - ".github/workflows/android-apk.yml"
+
+jobs:
+  build-android-apk:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install mobile Python core dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install numpy opencv-python-headless PyYAML requests
+
+      - name: Run M0/M1 mobile core bundle & pure-import gates
+        run: |
+          python tools/build_core_bundle.py --verify-imports
+          python -m unittest -v tests.test_android_local tests.test_android_m1_entry
+
+      - name: Set up Gradle 8.11.1
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.11.1
+
+      - name: Build arm64-v8a Debug APK
+        run: |
+          gradle -p android assembleDebug -Pchaquopy.buildPython="$(which python)" --stacktrace
+
+      - name: Upload APK and Core Hot-Update Bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: holodreams-android-m1-artifacts
+          path: |
+            android/app/build/outputs/apk/debug/app-debug.apk
+            dist/holodreams-core-bundle.zip
+            dist/holodreams-core-bundle.zip.sha256
+          if-no-files-found: error

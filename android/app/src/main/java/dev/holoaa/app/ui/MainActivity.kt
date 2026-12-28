@@ -210,6 +210,10 @@ class MainActivity : AppCompatActivity() {
             initPythonAndSongs(refreshSongs = true)
         }
 
+        binding.btnTestOcr.setOnClickListener {
+            runTestOcrOnce()
+        }
+
         binding.btnSaveOffset.setOnClickListener {
             val off = parseOffsetMs()
             lifecycleScope.launch(Dispatchers.IO) {
@@ -233,6 +237,7 @@ class MainActivity : AppCompatActivity() {
             val offsetMs = parseOffsetMs()
             val noteSpeed = parseNoteSpeed()
             val loopMode = binding.switchLoop.isChecked
+            val autoDetect = binding.switchAutoDetect.isChecked
 
             val intent = Intent(this, FloatingControlService::class.java).apply {
                 action = FloatingControlService.ACTION_SHOW
@@ -241,9 +246,11 @@ class MainActivity : AppCompatActivity() {
                 putExtra(FloatingControlService.EXTRA_OFFSET_MS, offsetMs)
                 putExtra(FloatingControlService.EXTRA_NOTE_SPEED, noteSpeed)
                 putExtra(FloatingControlService.EXTRA_LOOP_MODE, loopMode)
+                putExtra(FloatingControlService.EXTRA_AUTO_DETECT, autoDetect)
             }
             startService(intent)
-            appendLog("INFO", "已开启悬浮控制条：曲目=${songQuery.ifBlank { "(未指定)" }} [$diff] offset=${offsetMs}ms")
+            val modeTag = if (autoDetect) "自动识曲" else "手动选曲"
+            appendLog("INFO", "已开启悬浮控制条（$modeTag）：曲目=${songQuery.ifBlank { "(未指定)" }} [$diff] offset=${offsetMs}ms")
         }
 
         binding.btnStopAll.setOnClickListener {
@@ -271,6 +278,59 @@ class MainActivity : AppCompatActivity() {
             bridge.clearLogs()
             syncLogsFromBridge()
             Toast.makeText(this, "日志已清空", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun runTestOcrOnce() {
+        binding.btnTestOcr.isEnabled = false
+        appendLog("INFO", "正在抓帧测试离线 OCR 识屏…")
+        lifecycleScope.launch(Dispatchers.IO) {
+            try {
+                val resJson = bridge.testOcrOnce()
+                val obj = JSONObject(resJson)
+                withContext(Dispatchers.Main) {
+                    if (!obj.optBoolean("ok", false)) {
+                        appendLog("ERROR", "识屏测试失败：${obj.optString("error", "未知错误")}")
+                    } else {
+                        val elapsedMs = obj.optDouble("elapsed_ms", 0.0)
+                        val count = obj.optInt("count", 0)
+                        val detected = obj.optJSONObject("detected")
+                        val songInfo = if (detected != null) {
+                            "命中《${detected.optString("title")}》[${detected.optString("difficulty").uppercase(Locale.US)}] (${detected.optString("music_id")})"
+                        } else {
+                            "未命中曲目"
+                        }
+                        val samplesArr = obj.optJSONArray("sample_texts")
+                        val sampleList = mutableListOf<String>()
+                        if (samplesArr != null) {
+                            for (i in 0 until samplesArr.length().coerceAtMost(8)) {
+                                sampleList.add(samplesArr.optString(i))
+                            }
+                        }
+                        val sampleStr = if (sampleList.isNotEmpty()) " | 样本=${sampleList.joinToString(" / ")}" else ""
+                        appendLog(
+                            "INFO",
+                            String.format(
+                                Locale.US,
+                                "识屏自检完成：耗时 %.1fms，识别 %d 条，%s%s",
+                                elapsedMs,
+                                count,
+                                songInfo,
+                                sampleStr,
+                            ),
+                        )
+                    }
+                    refreshPermissionBadges()
+                }
+            } catch (t: Throwable) {
+                withContext(Dispatchers.Main) {
+                    appendLog("ERROR", "识屏测试异常：${t.message}")
+                }
+            } finally {
+                withContext(Dispatchers.Main) {
+                    binding.btnTestOcr.isEnabled = true
+                }
+            }
         }
     }
 
@@ -339,6 +399,7 @@ class MainActivity : AppCompatActivity() {
                     )
                     binding.inputSong.setAdapter(adapter)
                     appendLog("INFO", "Python 核心就绪，已加载曲库 ${labels.size} 首")
+                    refreshPermissionBadges()
                 }
             } catch (t: Throwable) {
                 withContext(Dispatchers.Main) {
@@ -376,6 +437,7 @@ class MainActivity : AppCompatActivity() {
         val captureOk = ScreenCaptureService.isRunning()
         val (cw, ch) = ScreenCaptureService.getFrameSize()
         val capFps = ScreenCaptureService.getCaptureFps()
+        val ocrOk = bridge.isOcrReady()
 
         binding.txtPermSummary.text = buildString {
             append("1. Shizuku 触控：")
@@ -401,6 +463,7 @@ class MainActivity : AppCompatActivity() {
                     "未启动"
                 },
             )
+            append("\n5. OCR: ").append(if (ocrOk) "离线就绪" else "未就绪")
         }
 
         val preempted = bridge.isCapturePreempted() && !captureOk

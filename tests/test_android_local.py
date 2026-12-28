@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import array
 import hashlib
 import json
 import sys
@@ -816,11 +817,13 @@ class TestAndroidLocalMilestoneM0(unittest.TestCase):
             self.assertEqual(actual_sha, res1["sha256"])
             self.assertEqual(sha_path.read_text(encoding="utf-8").strip(), f"{actual_sha}  {BUNDLE_NAME}")
 
-            # 检查 zip 内容：含 manifest.json、android_local.py、ui_assets，且严格排除桌面纯 Windows 文件与 __pycache__
+            # 检查 zip 内容：含 manifest.json、android_local.py、ppocr_onnx.py、song_detect.py、ui_assets，且严格排除桌面纯 Windows 文件与 __pycache__
             with zipfile.ZipFile(zip_path, "r") as zf:
                 names = set(zf.namelist())
                 self.assertIn("manifest.json", names)
                 self.assertIn("holodreams_auto/device/android_local.py", names)
+                self.assertIn("holodreams_auto/device/ppocr_onnx.py", names)
+                self.assertIn("holodreams_auto/nav/song_detect.py", names)
                 self.assertIn("holodreams_auto/ui_assets/index.html", names)
                 for bad in EXCLUDED_FILENAMES:
                     self.assertFalse(any(n.endswith("/" + bad) or n == bad for n in names), f"不应打包 {bad}")
@@ -836,6 +839,167 @@ class TestAndroidLocalMilestoneM0(unittest.TestCase):
                     manifest["files_sha256"][sample_key],
                     hashlib.sha256(zf.read(sample_key)).hexdigest(),
                 )
+
+    # 8. M2-A1：PpOcrOnnxEngine + AndroidLocalOcr 端到端测试（有符号 int8、unclip、ROI 回加、CTC、空模型降级、rec_only 钩子）
+    def test_ppocr_onnx_engine_and_android_local_ocr_integration(self) -> None:
+        from holodreams_auto.device.ppocr_onnx import PpOcrOnnxEngine
+
+        with tempfile.TemporaryDirectory() as tmp:
+            keys_file = Path(tmp) / "keys.txt"
+            # charset = [""] + ["H", "I", "7", "確", "認"] + [" "] -> 1:'H', 2:'I', 3:'7', 4:'確', 5:'認', 6:' '
+            keys_file.write_text("H\nI\n7\n確\n認\n", encoding="utf-8")
+
+            det_calls: list[tuple[int, int, int]] = []
+            rec_calls: list[tuple[int, int, int]] = []
+
+            class _FakeOrtHost:
+                def __init__(self, *, ready: bool = True, rec_seq: list[int] | None = None, score: float = 0.92) -> None:
+                    self._ready = ready
+                    self._rec_seq = rec_seq or [0, 1, 1, 0, 2, 6, 4, 5, 0]  # -> "HI 確認"
+                    self._score = score
+
+                def get_frame_size(self) -> tuple[int, int]:
+                    return (1600, 720)
+
+                def ort_ocr_status(self) -> str:
+                    if not self._ready:
+                        return json.dumps({"ready": False, "keys_path": "", "error": "missing det.onnx"})
+                    return json.dumps({"ready": True, "keys_path": str(keys_file), "error": ""})
+
+                def ort_run_det(self, input_bytes: bytes, h: int, w: int):
+                    det_calls.append((len(input_bytes), h, w))
+                    self.assert_len = len(input_bytes)
+                    # 验证输入张量字节长度正确：[1, 3, h, w] float32
+                    assert len(input_bytes) == 3 * h * w * 4
+                    prob = np.zeros((h, w), dtype="<f4")
+                    # 在中心区域放置一个高置信度水平文本框（确保 minAreaRect + unclip 稳定检出）
+                    y0, y1 = max(2, h // 4), min(h - 2, h // 4 + max(12, h // 6))
+                    x0, x1 = max(2, w // 4), min(w - 2, w // 4 + max(40, w // 3))
+                    prob[y0:y1, x0:x1] = 0.92
+                    # 模拟 Chaquopy 有符号 jarray('b')（含负字节 -128..-1）
+                    return array.array("b", prob.tobytes())
+
+                def ort_run_rec_ctc(self, input_bytes: bytes, batch: int, h: int, w: int):
+                    rec_calls.append((batch, h, w))
+                    assert len(input_bytes) == batch * 3 * h * w * 4
+                    assert h == 48
+                    seq_len = len(self._rec_seq)
+                    idx_arr = np.tile(np.array(self._rec_seq, dtype="<i4"), (batch, 1))
+                    sc_arr = np.full((batch, seq_len), self._score, dtype="<f4")
+                    return (
+                        array.array("b", idx_arr.tobytes()),
+                        array.array("b", sc_arr.tobytes()),
+                        batch,
+                        seq_len,
+                    )
+
+            # (a) 正常 20:9 (1600x720) 含 ROI 偏置回加 + localize() 归一化 + 有符号 int8 零报错
+            host_ok = _FakeOrtHost(ready=True)
+            register_android_local_host(host_ok)
+            cfg = Config()
+            cfg.device.backend = "android_local"
+            ocr = open_android_local_ocr(cfg)
+            self.assertIsInstance(ocr, AndroidLocalOcr)
+            self.assertIsInstance(ocr, OcrEngine)
+            self.assertIsNotNone(ocr._ppocr)
+            self.assertIsNotNone(ocr._rapid)
+
+            frame_20 = np.full((720, 1600, 3), 40, dtype=np.uint8)
+            # 传设计坐标 ROI (200, 100, 800, 400) -> 像素 ROI (250, 100, 1000, 400)
+            items = ocr.read(frame_20, roi=(200, 100, 800, 400))
+            self.assertEqual(len(items), 1)
+            self.assertEqual(len(det_calls), 1)
+            self.assertEqual(len(rec_calls), 1)
+            # 经 localize() 后繁體「確認」应被归一化，且设计坐标必落在 ROI 内
+            self.assertIn("HI", items[0].text)
+            self.assertNotIn("確認", items[0].text)
+            self.assertGreaterEqual(items[0].x, 200.0)
+            self.assertLessEqual(items[0].x, 1000.0)
+            self.assertGreaterEqual(items[0].y, 100.0)
+            self.assertLessEqual(items[0].y, 500.0)
+
+            # (b) 低置信度 (<0.45) 结果应被 CTC 解码器过滤
+            host_low = _FakeOrtHost(ready=True, score=0.30)
+            ocr_low = AndroidLocalOcr(host_low)
+            self.assertEqual(ocr_low.read(frame_20), [])
+            self.assertEqual(ocr_low._ppocr.rec_only(frame_20[:48, :120]), "")
+
+            # (c) 未就绪/空模型时优雅降级返回空列表与空串，绝不崩溃
+            host_missing = _FakeOrtHost(ready=False)
+            eng_missing = PpOcrOnnxEngine(host_missing)
+            self.assertFalse(eng_missing.status()["ready"])
+            self.assertEqual(eng_missing.read_boxes(frame_20), [])
+            self.assertEqual(eng_missing.rec_only(frame_20[:48, :120]), "")
+
+            # (d) _rapid.text_recognizer 转发至 PpOcrOnnxEngine.rec_only 配合 BoardExecutor._read_digits_from_crop()
+            host_digit = _FakeOrtHost(ready=True, rec_seq=[0, 3, 3, 0], score=0.95)  # "7"
+            ocr_digit = AndroidLocalOcr(host_digit)
+            # 模拟 det 未检出孤立单数字，迫使走 _rapid.text_recognizer -> rec_only
+            ocr_digit._ppocr.read_boxes = lambda *_a, **_kw: []  # type: ignore[method-assign]
+            frm = np.full((720, 1600, 3), 25, dtype=np.uint8)
+            rx, ry, rw, rh = BOARD_POINTS_DIGIT_ROI
+            pad_x = 1600 - 1280
+            cv2.putText(
+                frm,
+                "7",
+                (int(rx + pad_x + 25), int(ry + rh - 8)),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.9,
+                (255, 255, 255),
+                2,
+                cv2.LINE_AA,
+            )
+            nav_stub = type(
+                "_NavOrt",
+                (),
+                {
+                    "cfg": cfg,
+                    "source": AndroidLocalSource(_FakeKotlinHost(width=1600, height=720)),
+                    "touch": AndroidLocalTouch(_FakeKotlinHost(width=1600, height=720)),
+                    "ocr": ocr_digit,
+                    "_frame": frm,
+                    "stop": threading.Event(),
+                },
+            )()
+            ex = BoardExecutor(nav_stub)  # type: ignore[arg-type]
+            self.assertEqual(
+                ex._read_digits_from_crop(BOARD_POINTS_DIGIT_ROI, max_digits=4, max_value=400, roi_anchor="right"),
+                7,
+            )
+
+            # (e) 可选真实 ONNX 模型烟雾测试（仅当本机安装 onnxruntime 且存在缓存模型时运行）
+            model_dir = Path("resource/model/ocr")
+            if all((model_dir / f).is_file() for f in ("det.onnx", "rec.onnx", "keys.txt")):
+                try:
+                    import onnxruntime as ort  # type: ignore[import-not-found]
+                except ImportError:
+                    ort = None
+                if ort is not None:
+                    det_s = ort.InferenceSession(str(model_dir / "det.onnx"), providers=["CPUExecutionProvider"])
+                    rec_s = ort.InferenceSession(str(model_dir / "rec.onnx"), providers=["CPUExecutionProvider"])
+                    det_in = det_s.get_inputs()[0].name
+                    rec_in = rec_s.get_inputs()[0].name
+
+                    class _RealOrtHost:
+                        def ort_ocr_status(self) -> str:
+                            return json.dumps({"ready": True, "keys_path": str(model_dir / "keys.txt"), "error": ""})
+
+                        def ort_run_det(self, inp: bytes, h: int, w: int) -> bytes:
+                            arr = np.frombuffer(inp, dtype="<f4").reshape((1, 3, h, w))
+                            out = det_s.run(None, {det_in: arr})[0]
+                            return np.ascontiguousarray(out, dtype="<f4").tobytes()
+
+                        def ort_run_rec_ctc(self, inp: bytes, b: int, h: int, w: int):
+                            arr = np.frombuffer(inp, dtype="<f4").reshape((b, 3, h, w))
+                            logits = rec_s.run(None, {rec_in: arr})[0]
+                            idx = np.argmax(logits, axis=2).astype("<i4")
+                            sc = np.max(logits, axis=2).astype("<f4")
+                            return (idx.tobytes(), sc.tobytes(), int(logits.shape[0]), int(logits.shape[1]))
+
+                    real_img = np.full((120, 320, 3), 255, dtype=np.uint8)
+                    cv2.putText(real_img, "EXPERT", (40, 80), cv2.FONT_HERSHEY_SIMPLEX, 1.5, (0, 0, 0), 3, cv2.LINE_AA)
+                    real_boxes = PpOcrOnnxEngine(_RealOrtHost()).read_boxes(real_img)
+                    self.assertTrue(any("EXPERT" in b["text"].upper() for b in real_boxes), f"真实模型未识出 EXPERT: {real_boxes}")
 
 
 if __name__ == "__main__":

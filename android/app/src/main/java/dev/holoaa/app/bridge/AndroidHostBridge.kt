@@ -6,7 +6,9 @@ import android.util.Log
 import com.chaquo.python.Python
 import com.chaquo.python.android.AndroidPlatform
 import dev.holoaa.app.capture.ScreenCaptureService
+import dev.holoaa.app.ocr.AndroidOnnxOcrRunner
 import dev.holoaa.app.shizuku.ShizukuTouchClient
+import org.json.JSONObject
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -24,6 +26,7 @@ import java.util.concurrent.CopyOnWriteArraySet
 class AndroidHostBridge(
     private val appContext: Context,
     val touchClient: ShizukuTouchClient,
+    val ocrRunner: AndroidOnnxOcrRunner = AndroidOnnxOcrRunner(appContext),
 ) {
     interface LogListener {
         fun onLog(level: String, message: String)
@@ -153,6 +156,20 @@ class AndroidHostBridge(
         return entry.callAttr("list_songs", refresh).toString()
     }
 
+    fun isOcrReady(): Boolean {
+        return try {
+            JSONObject(ocrRunner.ortOcrStatus()).optBoolean("ready", false)
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    fun testOcrOnce(): String {
+        if (!runtimeInitialized) ensureRuntimeInitialized()
+        val entry = ensurePythonStarted().getModule(ENTRY_MODULE)
+        return entry.callAttr("test_ocr_once").toString()
+    }
+
     fun startStandalonePlay(
         songQuery: String,
         difficulty: String,
@@ -160,6 +177,7 @@ class AndroidHostBridge(
         noteSpeed: Double,
         loopMode: Boolean,
         listener: LogListener?,
+        autoDetect: Boolean = false,
     ): String {
         if (!runtimeInitialized) ensureRuntimeInitialized()
         lastRegionSeq = -1L
@@ -175,6 +193,8 @@ class AndroidHostBridge(
             noteSpeed,
             loopMode,
             pythonLogSink,
+            true,
+            autoDetect,
         ).toString()
     }
 
@@ -264,6 +284,17 @@ class AndroidHostBridge(
         val ts = System.nanoTime() / 1_000_000_000.0
         return arrayOf(blank, outW, outH, "RGBA", ts)
     }
+
+    @Suppress("FunctionName")
+    fun ort_ocr_status(): String = ocrRunner.ortOcrStatus()
+
+    @Suppress("FunctionName")
+    fun ort_run_det(inputFloatBytes: ByteArray, height: Int, width: Int): ByteArray =
+        ocrRunner.ortRunDet(inputFloatBytes, height, width)
+
+    @Suppress("FunctionName")
+    fun ort_run_rec_ctc(inputFloatBytes: ByteArray, batch: Int, height: Int, width: Int): Array<Any> =
+        ocrRunner.ortRunRecCtc(inputFloatBytes, batch, height, width)
 
     @Suppress("FunctionName")
     fun get_capture_fps(): Double = ScreenCaptureService.getCaptureFps()

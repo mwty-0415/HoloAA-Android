@@ -403,15 +403,26 @@ def _ensure_bgr_u8(image: np.ndarray) -> np.ndarray:
 class _AndroidLocalRecOnlyShim:
     """兼容 ``board_optimizer._read_digits_from_crop()`` 的 ``ocr._rapid.text_recognizer`` 轻量钩子。"""
 
-    def __init__(self, host: Any) -> None:
+    def __init__(self, host: Any, rec_only_fn: Any = None) -> None:
         self._host = host
+        self._rec_only_fn = rec_only_fn
 
     def text_recognizer(self, images: list[np.ndarray] | np.ndarray) -> tuple[list[tuple[str, float]], float]:
+        img_list = [images] if isinstance(images, np.ndarray) else list(images)
+        if callable(self._rec_only_fn):
+            results: list[tuple[str, float]] = []
+            for img in img_list:
+                try:
+                    bgr = _ensure_bgr_u8(img)
+                    txt = self._rec_only_fn(bgr)
+                    results.append((str(txt or "").strip(), 1.0))
+                except Exception as exc:
+                    logger.debug("AndroidLocalOcr ORT rec-only 单图识别异常：%s", exc)
+            return results, 0.0
         rec_fn = getattr(self._host, "ocr_rec_only", None)
         if not callable(rec_fn):
             return [], 0.0
-        img_list = [images] if isinstance(images, np.ndarray) else list(images)
-        results: list[tuple[str, float]] = []
+        results = []
         for img in img_list:
             try:
                 bgr = _ensure_bgr_u8(img)
@@ -426,8 +437,21 @@ class _AndroidLocalRecOnlyShim:
         return self.text_recognizer([image])
 
 
+def _has_ort_ocr_callbacks(host: Any) -> bool:
+    return (
+        callable(getattr(host, "ort_run_det", None))
+        and callable(getattr(host, "ort_run_rec_ctc", None))
+        and callable(getattr(host, "ort_ocr_status", None))
+    )
+
+
 class AndroidLocalOcr:
-    """通过 Kotlin 原生 onnxruntime-android PP-OCR 回调实现的 :class:`OcrEngine`。"""
+    """通过 Kotlin 原生 onnxruntime-android PP-OCR 回调实现的 :class:`OcrEngine`。
+
+    支持两种宿主契约：
+    1. 高层回调 ``host.ocr_read(bgr_bytes, w, h, roi_px)``（向后兼容既有测试与宿主）；
+    2. 原生 ORT 低层回调 ``ort_ocr_status / ort_run_det / ort_run_rec_ctc``（自动挂载 :class:`PpOcrOnnxEngine`）。
+    """
 
     def __init__(
         self,
@@ -440,7 +464,16 @@ class AndroidLocalOcr:
         self._host = host
         self.design = (int(design[0]), int(design[1]))
         self._text = (lambda t: t) if raw else localize
-        self._rapid = _AndroidLocalRecOnlyShim(host) if callable(getattr(host, "ocr_rec_only", None)) else None
+        self._ppocr: Any | None = None
+        if callable(getattr(host, "ocr_read", None)):
+            self._rapid = _AndroidLocalRecOnlyShim(host) if callable(getattr(host, "ocr_rec_only", None)) else None
+        elif _has_ort_ocr_callbacks(host):
+            from .ppocr_onnx import PpOcrOnnxEngine
+
+            self._ppocr = PpOcrOnnxEngine(host)
+            self._rapid = _AndroidLocalRecOnlyShim(host, rec_only_fn=self._ppocr.rec_only)
+        else:
+            self._rapid = _AndroidLocalRecOnlyShim(host) if callable(getattr(host, "ocr_rec_only", None)) else None
 
     def read(
         self,
@@ -448,8 +481,15 @@ class AndroidLocalOcr:
         roi: tuple[float, float, float, float] | None = None,
     ) -> list[OcrItem]:
         fn = getattr(self._host, "ocr_read", None)
-        if not callable(fn):
-            raise RuntimeError("Android 本机宿主缺少 ocr_read() 方法")
+        use_legacy = callable(fn)
+        if not use_legacy and self._ppocr is None:
+            if _has_ort_ocr_callbacks(self._host):
+                from .ppocr_onnx import PpOcrOnnxEngine
+
+                self._ppocr = PpOcrOnnxEngine(self._host)
+                self._rapid = _AndroidLocalRecOnlyShim(self._host, rec_only_fn=self._ppocr.rec_only)
+            else:
+                raise RuntimeError("Android 本机宿主缺少 ocr_read() 或 ORT OCR 回调")
         bgr = _ensure_bgr_u8(image)
         h, w = bgr.shape[:2]
         sx = float(w) / float(self.design[0])
@@ -464,7 +504,10 @@ class AndroidLocalOcr:
             y2 = max(oy + 1, min(h, round((float(ry) + float(rh)) * sy)))
             roi_px = (ox, oy, x2 - ox, y2 - oy)
 
-        raw_res = fn(bgr.tobytes(), int(w), int(h), roi_px)
+        if use_legacy:
+            raw_res = fn(bgr.tobytes(), int(w), int(h), roi_px)
+        else:
+            raw_res = self._ppocr.read_boxes(bgr, roi_px=roi_px)
         if raw_res is None:
             return []
         if isinstance(raw_res, (str, bytes, bytearray)):
@@ -541,11 +584,11 @@ def open_android_local_device(cfg: DeviceConfig) -> Iterator[tuple[AndroidLocalS
 
 
 def open_android_local_ocr(cfg: Config) -> AndroidLocalOcr:
-    """打开 Android 本机宿主注入的原生 OCR 引擎。"""
+    """打开 Android 本机宿主注入的原生 OCR 引擎（支持 ocr_read 或 ORT 低层回调）。"""
     _ = cfg
     host = _require_host()
-    if not callable(getattr(host, "ocr_read", None)):
-        raise RuntimeError("Android 本机宿主未提供 ocr_read() 回调")
+    if not (callable(getattr(host, "ocr_read", None)) or _has_ort_ocr_callbacks(host)):
+        raise RuntimeError("Android 本机宿主未提供 ocr_read() 或 ORT OCR 回调")
     return AndroidLocalOcr(host)
 
 

@@ -57,6 +57,16 @@ jobs:
             echo "No fixed keystore secret configured; falling back to ephemeral debug keystore."
           fi
 
+      - name: Cache offline PP-OCRv6 models
+        uses: actions/cache@v4
+        with:
+          path: android/app/src/main/assets/ocr
+          key: holoaa-ppocr-v6-${{ hashFiles('holodreams_auto/ocr_models.py') }}
+
+      - name: Fetch offline PP-OCRv6 models into APK assets
+        run: |
+          python -c "from pathlib import Path; from holodreams_auto.ocr_models import fetch; fetch(Path('android/app/src/main/assets/ocr'))"
+
       - name: Build arm64-v8a Debug APK
         env:
           HOLOAA_KEYSTORE_PASSWORD: ${{ secrets.HOLOAA_KEYSTORE_PASSWORD }}

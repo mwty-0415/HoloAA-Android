@@ -81,9 +81,11 @@ MOBILE_CORE_MODULES: tuple[str, ...] = (
     "holodreams_auto.player.clock",
     "holodreams_auto.nav.ocr",
     "holodreams_auto.nav.screens",
+    "holodreams_auto.nav.song_detect",
     "holodreams_auto.nav.navigator",
     "holodreams_auto.nav.daily",
     "holodreams_auto.device.base",
+    "holodreams_auto.device.ppocr_onnx",
     "holodreams_auto.device.android_local",
 )
 

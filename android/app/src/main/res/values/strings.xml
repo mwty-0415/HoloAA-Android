@@ -13,6 +13,8 @@
     <string name="btn_capture">授权截屏</string>
     <string name="hint_song">输入曲名或 music_id（如 m0075 / BIBBIDIBA）</string>
     <string name="btn_refresh_songs">刷新曲库</string>
+    <string name="label_auto_detect">自动识曲（免手选曲）</string>
+    <string name="btn_test_ocr">测一次识屏</string>
     <string name="label_difficulty">难度：</string>
     <string name="label_offset_ms">偏移(ms):</string>
     <string name="label_note_speed">流速:</string>

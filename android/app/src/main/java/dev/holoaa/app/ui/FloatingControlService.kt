@@ -37,6 +37,7 @@ class FloatingControlService : Service() {
         const val EXTRA_OFFSET_MS = "extra_offset_ms"
         const val EXTRA_NOTE_SPEED = "extra_note_speed"
         const val EXTRA_LOOP_MODE = "extra_loop_mode"
+        const val EXTRA_AUTO_DETECT = "extra_auto_detect"
     }
 
     private lateinit var windowManager: WindowManager
@@ -56,6 +57,7 @@ class FloatingControlService : Service() {
     private var offsetMs: Double = -20.0
     private var noteSpeed: Double = 10.0
     private var loopMode: Boolean = true
+    private var autoDetect: Boolean = true
     private var isPlaying: Boolean = false
     private var isCollapsed: Boolean = false
 
@@ -93,6 +95,7 @@ class FloatingControlService : Service() {
                     offsetMs = intent.getDoubleExtra(EXTRA_OFFSET_MS, offsetMs)
                     noteSpeed = intent.getDoubleExtra(EXTRA_NOTE_SPEED, noteSpeed)
                     loopMode = intent.getBooleanExtra(EXTRA_LOOP_MODE, loopMode)
+                    autoDetect = intent.getBooleanExtra(EXTRA_AUTO_DETECT, autoDetect)
                 }
                 ensureOverlayAttached()
                 updateUiTexts()
@@ -222,13 +225,17 @@ class FloatingControlService : Service() {
     }
 
     private fun startPlayingAsync() {
-        if (songQuery.isBlank()) {
-            txtStatusLine?.text = "请先在主界面选择曲目"
+        if (!autoDetect && songQuery.isBlank()) {
+            txtStatusLine?.text = "请先在主界面选择曲目（或开启自动识曲）"
             return
         }
         isPlaying = true
         updateUiTexts()
-        txtStatusLine?.text = "启动中：$songQuery [$difficulty]..."
+        txtStatusLine?.text = if (autoDetect && songQuery.isBlank()) {
+            "自动识曲中…"
+        } else {
+            "启动中：$songQuery [$difficulty]..."
+        }
         Thread {
             try {
                 val res = bridge.startStandalonePlay(
@@ -238,6 +245,7 @@ class FloatingControlService : Service() {
                     noteSpeed = noteSpeed,
                     loopMode = loopMode,
                     listener = logListener,
+                    autoDetect = autoDetect,
                 )
                 val obj = JSONObject(res)
                 if (!obj.optBoolean("ok", false)) {

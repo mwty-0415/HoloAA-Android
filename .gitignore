@@ -12,5 +12,6 @@ data/
 debug/
 cache/
 resource/model/ocr/
+android/app/src/main/assets/ocr/
 LocalLow/
 promo/*.mp4

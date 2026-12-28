@@ -320,6 +320,7 @@ class TestAndroidM1EntryAndProject(unittest.TestCase):
             "dev.rikka.shizuku:api:13.1.5",
             "dev.rikka.shizuku:provider:13.1.5",
             "org.lsposed.hiddenapibypass:hiddenapibypass:4.3",
+            "com.microsoft.onnxruntime:onnxruntime-android:1.20.0",
             'install("numpy")',
             'install("opencv-python-headless")',
             'install("PyYAML")',
@@ -478,14 +479,47 @@ class TestAndroidM1EntryAndProject(unittest.TestCase):
             "fun recordLog(",
             "fun clearLogs()",
             "截屏权限被系统录屏或其他应用抢占",
+            "AndroidOnnxOcrRunner",
+            "fun isOcrReady()",
+            "fun testOcrOnce()",
+            "autoDetect: Boolean = false",
+            "fun ort_ocr_status()",
+            "fun ort_run_det(",
+            "fun ort_run_rec_ctc(",
         ):
-            self.assertIn(token, bridge_txt, f"AndroidHostBridge.kt 缺少 M1.5 低延迟逻辑: {token}")
+            self.assertIn(token, bridge_txt, f"AndroidHostBridge.kt 缺少 M1.5/M2-A1 逻辑: {token}")
         self.assertNotIn("elapsedRealtimeNanos", bridge_txt)
         self.assertNotIn('builtins.callAttr("eval"', bridge_txt)
         self.assertNotIn("eval(", bridge_txt)
         self.assertNotIn("import com.chaquo.python.PyObject", bridge_txt)
 
-        # MainActivity 与布局/文案：Shizuku 官方下载链接、一键打开逻辑与偏移/流速醒目标签
+        # AndroidOnnxOcrRunner：原生 ONNX Runtime 推理器静态体检
+        ocr_runner_txt = (
+            android_root
+            / "app"
+            / "src"
+            / "main"
+            / "java"
+            / "dev"
+            / "holoaa"
+            / "app"
+            / "ocr"
+            / "AndroidOnnxOcrRunner.kt"
+        ).read_text(encoding="utf-8")
+        for token in (
+            "package dev.holoaa.app.ocr",
+            "OrtEnvironment.getEnvironment()",
+            "OrtSession.SessionOptions()",
+            "setIntraOpNumThreads(2)",
+            "OptLevel.ALL_OPT",
+            "fun ortOcrStatus()",
+            "fun ortRunDet(",
+            "fun ortRunRecCtc(",
+            "fun close()",
+        ):
+            self.assertIn(token, ocr_runner_txt, f"AndroidOnnxOcrRunner.kt 缺少关键逻辑: {token}")
+
+        # MainActivity / FloatingControlService 与布局/文案：Shizuku 引导、日志复制、自动识曲开关与测一次识屏
         main_act_txt = (
             android_root
             / "app"
@@ -511,8 +545,29 @@ class TestAndroidM1EntryAndProject(unittest.TestCase):
             "addLogListener",
             "removeLogListener",
             "txtCaptureWarning",
+            "btnTestOcr",
+            "switchAutoDetect",
+            "EXTRA_AUTO_DETECT",
+            "bridge.isOcrReady()",
+            "bridge.testOcrOnce()",
+            "OCR: ",
         ):
-            self.assertIn(token, main_act_txt, f"MainActivity.kt 缺少 Shizuku 引导逻辑: {token}")
+            self.assertIn(token, main_act_txt, f"MainActivity.kt 缺少关键逻辑: {token}")
+
+        floating_txt = (
+            android_root
+            / "app"
+            / "src"
+            / "main"
+            / "java"
+            / "dev"
+            / "holoaa"
+            / "app"
+            / "ui"
+            / "FloatingControlService.kt"
+        ).read_text(encoding="utf-8")
+        for token in ("EXTRA_AUTO_DETECT", "autoDetect = autoDetect", "自动识曲中"):
+            self.assertIn(token, floating_txt, f"FloatingControlService.kt 缺少自动识曲逻辑: {token}")
 
         layout_txt = (android_root / "app" / "src" / "main" / "res" / "layout" / "activity_main.xml").read_text(
             encoding="utf-8"
@@ -525,6 +580,8 @@ class TestAndroidM1EntryAndProject(unittest.TestCase):
             "txt_capture_warning",
             "btn_copy_logs",
             "btn_clear_logs",
+            "switch_auto_detect",
+            "btn_test_ocr",
         ):
             self.assertIn(token, layout_txt, f"activity_main.xml 缺少界面元素: {token}")
         for token in (
@@ -534,10 +591,16 @@ class TestAndroidM1EntryAndProject(unittest.TestCase):
             "https://shizuku.rikka.app/zh-hans/download/",
             "复制日志",
             "清空日志",
+            "自动识曲（免手选曲）",
+            "测一次识屏",
         ):
             self.assertIn(token, strings_txt, f"strings.xml 缺少引导文案: {token}")
 
-        # GitHub Actions workflow YAML 语法与步骤校验
+        # .gitignore 排除 OCR 二进制模型目录
+        gitignore_txt = (REPO_ROOT / ".gitignore").read_text(encoding="utf-8")
+        self.assertIn("android/app/src/main/assets/ocr/", gitignore_txt)
+
+        # GitHub Actions workflow YAML 语法与步骤校验（含 OCR 模型缓存与拉取）
         wf_path = REPO_ROOT / ".github" / "workflows" / "android-apk.yml"
         self.assertTrue(wf_path.is_file())
         wf_txt = wf_path.read_text(encoding="utf-8")
@@ -546,6 +609,9 @@ class TestAndroidM1EntryAndProject(unittest.TestCase):
         self.assertIn("jobs", wf_data)
         self.assertIn("8.11.1", wf_txt)
         self.assertIn("build_core_bundle.py --verify-imports", wf_txt)
+        self.assertIn("actions/cache@v4", wf_txt)
+        self.assertIn("holodreams_auto/ocr_models.py", wf_txt)
+        self.assertIn("android/app/src/main/assets/ocr", wf_txt)
         self.assertIn("assembleDebug", wf_txt)
         self.assertIn("app-debug.apk", wf_txt)
         self.assertIn("holoaa-android-m1-artifacts", wf_txt)
@@ -832,6 +898,272 @@ class TestAndroidM1EntryAndProject(unittest.TestCase):
         self.assertEqual(tuple(int(v) for v in rect_bgr[0, 1]), (254, 129, 200))
         self.assertGreaterEqual(rect_ts, t0 - 1e-3)
         self.assertLessEqual(rect_ts, t1 + 1e-3)
+
+    def test_song_detect_wide_unit_confirm_and_song_select_active_difficulty(self) -> None:
+        """M2-A1：detect_song_and_difficulty_from_ocr 兼容 20:9 编队确认页与选曲页高亮难度。"""
+        from holodreams_auto.nav.screens import SONG_DIFF_PILL_CENTERS, wide_x, wide_x_scale
+        from holodreams_auto.nav.song_detect import detect_song_and_difficulty_from_ocr
+        from holodreams_auto.result_reader import OcrItem
+
+        with tempfile.TemporaryDirectory() as tmp:
+            charts_dir = Path(tmp)
+            idx = {
+                "version": 1,
+                "count": 2,
+                "songs": {
+                    "m0075": {
+                        "music_id": "m0075",
+                        "titles": {"chs": "BIBBIDIBA", "eng": "BIBBIDIBA", "jpn": "ビビデバ"},
+                        "difficulties": {"easy": {}, "normal": {}, "hard": {}, "expert": {}},
+                    },
+                    "m0369": {
+                        "music_id": "m0369",
+                        "titles": {"chs": "怪宴奇观", "eng": "KaienSpectacle", "jpn": "怪宴スペクタクル"},
+                        "difficulties": {"easy": {}, "normal": {}, "hard": {}, "expert": {}},
+                    },
+                },
+            }
+            (charts_dir / "song_index.json").write_text(json.dumps(idx, ensure_ascii=False), encoding="utf-8")
+
+            # 1) 20:9 UNIT_CONFIRM：仅出现单个难度 HARD + 曲名 BIBBIDIBA
+            uc_items = [
+                OcrItem(140.0, 28.0, 200.0, 32.0, "BIBBIDIBA"),
+                OcrItem(380.0, 28.0, 80.0, 28.0, "HARD"),
+                OcrItem(920.0, 620.0, 140.0, 40.0, "开始演出"),
+            ]
+            hit_uc = detect_song_and_difficulty_from_ocr(uc_items, cache_dir=charts_dir)
+            self.assertIsNotNone(hit_uc)
+            assert hit_uc is not None
+            self.assertEqual(hit_uc[0], "m0075")
+            self.assertEqual(hit_uc[2], "BIBBIDIBA")
+            self.assertEqual(hit_uc[3], "hard")
+
+            # 2) 20:9 (1600x720) SONG_SELECT：底部 4 个难度同时出现，亮白椭圆高亮落在 HARD
+            fw, fh = 1600, 720
+            frm = np.full((fh, fw, 3), 30, dtype=np.uint8)
+            sx = wide_x_scale(fw, fh)
+            hard_cx, hard_cy = wide_x(SONG_DIFF_PILL_CENTERS["hard"][0], fw, fh, anchor="right"), SONG_DIFF_PILL_CENTERS["hard"][1]
+            # 在 HARD 椭圆区涂满亮白像素（设计坐标 -> 像素坐标）
+            px_scale_x = fw / 1280.0
+            px0 = int(round((hard_cx - 32.0 * sx) * px_scale_x))
+            px1 = int(round((hard_cx + 32.0 * sx) * px_scale_x))
+            py0 = int(round(hard_cy - 18.0))
+            py1 = int(round(hard_cy + 26.0))
+            frm[py0:py1, px0:px1] = (255, 255, 255)
+
+            ss_items = [
+                OcrItem(220.0, 210.0, 240.0, 36.0, "KaienSpectacle"),
+                OcrItem(wide_x(SONG_DIFF_PILL_CENTERS["easy"][0], fw, fh, anchor="right") - 20.0, 648.0, 40.0, 20.0, "EASY"),
+                OcrItem(wide_x(SONG_DIFF_PILL_CENTERS["normal"][0], fw, fh, anchor="right") - 24.0, 648.0, 48.0, 20.0, "NORMAL"),
+                OcrItem(hard_cx - 20.0, 648.0, 40.0, 20.0, "HARD"),
+                OcrItem(wide_x(SONG_DIFF_PILL_CENTERS["expert"][0], fw, fh, anchor="right") - 24.0, 648.0, 48.0, 20.0, "EXPERT"),
+            ]
+            hit_ss = detect_song_and_difficulty_from_ocr(ss_items, cache_dir=charts_dir, frame=frm)
+            self.assertIsNotNone(hit_ss)
+            assert hit_ss is not None
+            self.assertEqual(hit_ss[0], "m0369")
+            self.assertEqual(hit_ss[3], "hard")
+
+    def test_auto_detect_standalone_play_retry_hot_switch_vision_fallback_and_test_ocr_once(self) -> None:
+        """M2-A1：auto_detect=True 支持空曲名自动识曲、重来续谱、切歌热切换、无谱回退视觉与 test_ocr_once()。"""
+        tpl = load_template()
+        self.assertIsNotNone(tpl)
+        assert tpl is not None
+
+        w, h = 1600, 720
+        blank_bgr = np.full((h, w, 3), 20, dtype=np.uint8)
+        hud_bgr = blank_bgr.copy()
+        th, tw = tpl.shape[:2]
+        px = round(w - (DESIGN_W - PAUSE_POS[0]))
+        py = PAUSE_POS[1]
+        hud_bgr[py : py + th, px : px + tw] = tpl
+        lx, ly, lw, lh = life_bar_roi_rect(w, h)
+        hud_bgr[ly : ly + lh, lx : lx + lw] = (235, 235, 235)
+
+        blank_rgba = cv2.cvtColor(blank_bgr, cv2.COLOR_BGR2RGBA).tobytes()
+        hud_rgba = cv2.cvtColor(hud_bgr, cv2.COLOR_BGR2RGBA).tobytes()
+
+        state = {"screen": "song_a", "ocr_items": []}
+
+        class _AutoDetectHost(_MockAndroidHost):
+            def grab_frame(self):
+                buf = hud_rgba if state["screen"] == "hud" else blank_rgba
+                return (buf, w, h, "RGBA", time.perf_counter())
+
+            def ocr_read(self, _bgr_bytes: bytes, fw: int, fh: int, _roi):
+                sx = fw / 1280.0
+                if state["screen"] == "song_a":
+                    return [
+                        {"x": 140 * sx, "y": 28, "w": 200 * sx, "h": 30, "text": "BIBBIDIBA"},
+                        {"x": 380 * sx, "y": 28, "w": 80 * sx, "h": 28, "text": "EXPERT"},
+                    ]
+                if state["screen"] == "song_b":
+                    return [
+                        {"x": 140 * sx, "y": 28, "w": 200 * sx, "h": 30, "text": "怪宴奇观"},
+                        {"x": 380 * sx, "y": 28, "w": 80 * sx, "h": 28, "text": "HARD"},
+                    ]
+                return []
+
+        def _make_chart(mid: str, diff: str) -> Chart:
+            return Chart(
+                music_id=mid,
+                difficulty=diff,
+                score_level=25,
+                measure_count=4,
+                wave_offset_s=0.0,
+                base_bpm=120.0,
+                bpms=[BpmPoint(0.0, 120.0, 0.0)],
+                speeds=[SpeedPoint(0.0, 1.0, 0.0)],
+                taps=[TapNote(1.0, 0.5, 2, 2, False)],
+                slides=[],
+            )
+
+        charts_by_key = {
+            ("m0075", "expert"): _make_chart("m0075", "expert"),
+            ("m0369", "hard"): _make_chart("m0369", "hard"),
+        }
+
+        host = _AutoDetectHost(width=w, height=h)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            init_res = json.loads(android_entry.init_runtime(str(root), host))
+            self.assertTrue(init_res["ok"])
+            self.assertTrue(init_res["ocr_ready"])
+
+            idx_file = root / "data" / "charts" / "song_index.json"
+            idx_file.write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "count": 2,
+                        "songs": {
+                            "m0075": {
+                                "music_id": "m0075",
+                                "titles": {"chs": "BIBBIDIBA", "eng": "BIBBIDIBA", "jpn": "ビビデバ"},
+                                "difficulties": {"expert": {}},
+                            },
+                            "m0369": {
+                                "music_id": "m0369",
+                                "titles": {"chs": "怪宴奇观", "eng": "KaienSpectacle", "jpn": "怪宴スペクタクル"},
+                                "difficulties": {"hard": {}},
+                            },
+                        },
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+
+            # 1) test_ocr_once() 正确返回识别数量、耗时与命中曲目
+            ocr_test = json.loads(android_entry.test_ocr_once())
+            self.assertTrue(ocr_test["ok"])
+            self.assertEqual(ocr_test["count"], 2)
+            self.assertGreaterEqual(ocr_test["elapsed_ms"], 0.0)
+            self.assertEqual(ocr_test["detected"], {"music_id": "m0075", "title": "BIBBIDIBA", "difficulty": "expert"})
+
+            # 2) auto_detect=False 时仍拒绝空曲名（100% 向后兼容）
+            reject_empty = json.loads(android_entry.start_standalone_play("", auto_detect=False))
+            self.assertFalse(reject_empty["ok"])
+
+            # 3) auto_detect=True：第 1 局自动锁定 m0075 -> 第 2 局「重来」续谱 m0075 -> 第 3 局切歌热切 m0369 [HARD]
+            played: list[tuple[str, str]] = []
+            round_events = [threading.Event(), threading.Event(), threading.Event()]
+            logs: list[tuple[str, str]] = []
+
+            def _fake_chart_run(self_player, source, *, stop=None, **_kwargs):
+                idx_r = len(played)
+                played.append((self_player.chart.music_id, self_player.chart.difficulty))
+                if idx_r < len(round_events):
+                    round_events[idx_r].set()
+                from holodreams_auto.player.chart_player import ChartPlayStats
+
+                return ChartPlayStats(
+                    frames=12,
+                    fps=60.0,
+                    actions_sent=2,
+                    actions_total=2,
+                    actions_skipped_late=0,
+                    exit_reason="completed",
+                    sync_summary={"locked": True},
+                )
+
+            with (
+                mock.patch(
+                    "holodreams_auto.android_entry.load_chart",
+                    side_effect=lambda mid, diff, **_kw: charts_by_key[(mid, diff)],
+                ),
+                mock.patch("holodreams_auto.android_entry.ChartPlayer.run", new=_fake_chart_run),
+            ):
+                res = json.loads(
+                    android_entry.start_standalone_play(
+                        song_query="",
+                        difficulty="expert",
+                        offset_ms=-20.0,
+                        note_speed=10.0,
+                        loop_mode=True,
+                        log_callback=lambda lvl, msg: logs.append((lvl, msg)),
+                        wait_for_hud=True,
+                        auto_detect=True,
+                    )
+                )
+                self.assertTrue(res["ok"])
+                self.assertTrue(res["auto_detect"])
+
+                # 等待自动识曲锁定 song_a (m0075) 后进第 1 局
+                deadline = time.monotonic() + 2.5
+                while time.monotonic() < deadline and not any("自动识曲锁定：《BIBBIDIBA》" in m for _, m in logs):
+                    time.sleep(0.05)
+                self.assertTrue(any("自动识曲锁定：《BIBBIDIBA》[EXPERT] (m0075)" in m for _, m in logs))
+
+                state["screen"] = "hud"
+                self.assertTrue(round_events[0].wait(timeout=2.5))
+
+                # 第 1 局结束 -> 模拟点「重来」（暂停键短暂消失，无识曲新曲）-> 自动保留 m0075 打第 2 局
+                state["screen"] = "blank"
+                time.sleep(0.35)
+                state["screen"] = "hud"
+                self.assertTrue(round_events[1].wait(timeout=3.0))
+
+                # 第 2 局结束 -> 退出到选曲页选中 song_b (m0369 HARD) -> 热切换打第 3 局
+                state["screen"] = "song_b"
+                deadline2 = time.monotonic() + 3.0
+                while time.monotonic() < deadline2 and not any("自动识曲锁定：《怪宴奇观》" in m for _, m in logs):
+                    time.sleep(0.05)
+                self.assertTrue(any("自动识曲锁定：《怪宴奇观》[HARD] (m0369)" in m for _, m in logs))
+                state["screen"] = "hud"
+                self.assertTrue(round_events[2].wait(timeout=2.5))
+
+                stop_res = json.loads(android_entry.stop_play(timeout_s=3.0))
+                self.assertTrue(stop_res["ok"])
+
+            self.assertEqual(played[:3], [("m0075", "expert"), ("m0075", "expert"), ("m0369", "hard")])
+
+            # 4) 无识别进歌 HUD 时优雅回退 VisionPlayer，不崩溃不卡死
+            state["screen"] = "hud"
+            vision_ran = threading.Event()
+            v_logs: list[tuple[str, str]] = []
+
+            def _fake_vision_run(self_vp, source, *, stop=None, **_kwargs):
+                vision_ran.set()
+                from holodreams_auto.player.vision import VisionStats
+
+                return VisionStats(frames=20, taps=3, flicks=1, holds=2, duration_s=0.333)
+
+            with mock.patch("holodreams_auto.android_entry.VisionPlayer.run", new=_fake_vision_run):
+                res_v = json.loads(
+                    android_entry.start_standalone_play(
+                        song_query="",
+                        difficulty="expert",
+                        loop_mode=False,
+                        log_callback=lambda lvl, msg: v_logs.append((lvl, msg)),
+                        wait_for_hud=True,
+                        auto_detect=True,
+                    )
+                )
+                self.assertTrue(res_v["ok"])
+                self.assertTrue(vision_ran.wait(timeout=2.5))
+                android_entry.stop_play(timeout_s=3.0)
+            self.assertTrue(any("vision_fallback" in m for _, m in v_logs))
 
 
 if __name__ == "__main__":

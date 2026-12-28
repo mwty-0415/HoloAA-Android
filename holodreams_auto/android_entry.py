@@ -24,12 +24,18 @@ import numpy as np
 
 from .config import Config, load_config, save_config
 from .device.android_local import (
+    AndroidLocalOcr,
+    AndroidLocalSource,
     get_android_local_host,
     open_android_local_device,
+    open_android_local_ocr,
     register_android_local_host,
 )
+from .device.ppocr_onnx import _as_uint8_array
 from .geometry import Geometry
+from .nav.song_detect import detect_song_and_difficulty_from_ocr
 from .player.chart import (
+    Chart,
     ChartError,
     load_chart,
     load_song_index,
@@ -37,6 +43,7 @@ from .player.chart import (
 )
 from .player.chart_player import ChartPlayer
 from .player.guard import MATCH_THRESHOLD, life_fill, load_template, pause_match
+from .player.vision import VisionPlayer
 
 logger = logging.getLogger(__name__)
 
@@ -108,6 +115,14 @@ class _HostAdapter:
             return (img, ts)
         return seq
 
+    @staticmethod
+    def _normalize_rec_ctc_tuple(res: Any) -> tuple[np.ndarray, np.ndarray, int, int]:
+        seq = res if isinstance(res, tuple) else tuple(res)
+        if len(seq) != 4:
+            raise RuntimeError(f"Android 本机宿主 ort_run_rec_ctc() 返回长度非法：{len(seq)}")
+        idx_buf, score_buf, out_b, seq_len = seq
+        return (_as_uint8_array(idx_buf), _as_uint8_array(score_buf), int(out_b), int(seq_len))
+
     def grab_frame(self) -> tuple[Any, ...]:
         fn = getattr(self._raw, "grab_frame", None)
         if not callable(fn):
@@ -120,6 +135,12 @@ class _HostAdapter:
             return lambda y0, y1: self._normalize_frame_tuple(attr(int(y0), int(y1)))
         if name == "grab_rect" and callable(attr):
             return lambda x, y, w, h: self._normalize_frame_tuple(attr(int(x), int(y), int(w), int(h)))
+        if name == "ort_ocr_status" and callable(attr):
+            return lambda: str(attr())
+        if name == "ort_run_det" and callable(attr):
+            return lambda inp, h, w: _as_uint8_array(attr(inp, int(h), int(w)))
+        if name == "ort_run_rec_ctc" and callable(attr):
+            return lambda inp, b, h, w: self._normalize_rec_ctc_tuple(attr(inp, int(b), int(h), int(w)))
         return attr
 
 
@@ -218,6 +239,23 @@ def _persist_config_locked() -> None:
         logger.warning("保存 Android 本机配置失败 (%s)：%s", _config_path, exc)
 
 
+def _query_host_ocr_ready(host: Any) -> bool:
+    """轻量检查本机宿主离线 OCR 是否就绪（不强制触发重型 OrtSession 冷加载）。"""
+    if host is None:
+        return False
+    if callable(getattr(host, "ocr_read", None)):
+        return True
+    status_fn = getattr(host, "ort_ocr_status", None)
+    if callable(status_fn):
+        try:
+            raw = status_fn()
+            data = json.loads(raw) if isinstance(raw, (str, bytes, bytearray)) else dict(raw)
+            return bool(data.get("ready", False))
+        except Exception:
+            return False
+    return False
+
+
 def init_runtime(files_dir: str, host: Any) -> str:
     """初始化独立 Android APK 的 Python 运行时，返回 JSON 状态字符串。"""
     global _files_dir, _config_path, _charts_dir, _cfg
@@ -264,6 +302,7 @@ def init_runtime(files_dir: str, host: Any) -> str:
         _persist_config_locked()
         _set_last_message("运行时已初始化")
 
+        ocr_ready = _query_host_ocr_ready(adapted_host)
         return json.dumps(
             {
                 "ok": True,
@@ -272,10 +311,56 @@ def init_runtime(files_dir: str, host: Any) -> str:
                 "config_path": str(config_path),
                 "offset_ms": _current_offset_ms,
                 "note_speed": _current_note_speed,
+                "ocr_ready": ocr_ready,
                 "override": override,
             },
             ensure_ascii=False,
         )
+
+
+def test_ocr_once() -> str:
+    """抓取当前 1 帧画面执行一次离线 OCR + 自动识曲诊断，返回 JSON。"""
+    host = get_android_local_host()
+    if host is None:
+        return json.dumps({"ok": False, "error": "Android 本机宿主未注册，请先调用 init_runtime()"}, ensure_ascii=False)
+    with _STATE_LOCK:
+        charts_dir = _charts_dir or Path(_cfg.play.chart_cache_dir)
+        default_diff = _current_difficulty
+        cfg_snapshot = _cfg
+
+    try:
+        src = AndroidLocalSource(host)
+        frame, _ = src.grab()
+        ocr = open_android_local_ocr(cfg_snapshot)
+        t0 = time.perf_counter()
+        items = ocr.read(frame)
+        hit = detect_song_and_difficulty_from_ocr(
+            items,
+            cache_dir=charts_dir,
+            frame=frame,
+            explicit_difficulty=None,
+            default_difficulty=default_diff,
+            auto_fetch=False,
+        )
+        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+        detected = (
+            {"music_id": hit[0], "title": hit[2], "difficulty": hit[3]}
+            if hit is not None
+            else None
+        )
+        sample_texts = [it.text for it in items[:20]]
+        return json.dumps(
+            {
+                "ok": True,
+                "elapsed_ms": elapsed_ms,
+                "count": len(items),
+                "detected": detected,
+                "sample_texts": sample_texts,
+            },
+            ensure_ascii=False,
+        )
+    except Exception as exc:
+        return json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False)
 
 
 def list_songs(refresh: bool = False) -> str:
@@ -380,14 +465,16 @@ def start_standalone_play(
     loop_mode: bool = True,
     log_callback: Any = None,
     wait_for_hud: bool = True,
+    auto_detect: bool = False,
 ) -> str:
-    """在后台守护线程启动单机 10 指看谱打歌（支持连打循环），返回 JSON。"""
+    """在后台守护线程启动单机 10 指看谱打歌（支持连打循环与离线 OCR 自动识曲），返回 JSON。"""
     global _worker_thread, _running, _current_song, _current_difficulty
     global _current_offset_ms, _current_note_speed, _active_touch
 
     query = str(song_query or "").strip()
     diff = str(difficulty or "expert").strip().lower()
-    if not query:
+    use_auto_detect = bool(auto_detect)
+    if not use_auto_detect and not query:
         return json.dumps({"ok": False, "error": "曲目名称或 ID 不能为空"}, ensure_ascii=False)
     if diff not in _VALID_DIFFICULTIES:
         return json.dumps({"ok": False, "error": f"不支持的难度：{difficulty!r}"}, ensure_ascii=False)
@@ -417,26 +504,96 @@ def start_standalone_play(
         stop_ev = _stop_event
 
         def _worker() -> None:
-            global _running, _active_touch
+            global _running, _active_touch, _current_song, _current_difficulty
             touch_ref: Any | None = None
             try:
-                _emit_log(log_callback, "INFO", f"正在解析并加载谱面：{query} [{diff.upper()}]")
-                chart = load_chart(
-                    query,
-                    diff,
-                    cache_dir=charts_dir,
-                    auto_fetch=bool(cfg_snapshot.play.chart_auto_download),
-                )
-                with _STATE_LOCK:
-                    global _current_song
-                    _current_song = chart.music_id
+                current_chart: Chart | None = None
+                current_diff: str = diff
+                detected_key: tuple[str, str] | None = None
+                ocr_engine: AndroidLocalOcr | None = None
 
-                _emit_log(
-                    log_callback,
-                    "INFO",
-                    f"谱面就绪：{chart.music_id} [{chart.difficulty.upper()}] Lv.{chart.score_level} "
-                    f"(Taps={len(chart.taps)}, Slides={len(chart.slides)})",
-                )
+                if query:
+                    _emit_log(log_callback, "INFO", f"正在解析并加载谱面：{query} [{diff.upper()}]")
+                    try:
+                        current_chart = load_chart(
+                            query,
+                            diff,
+                            cache_dir=charts_dir,
+                            auto_fetch=bool(cfg_snapshot.play.chart_auto_download),
+                        )
+                        detected_key = (current_chart.music_id, current_chart.difficulty)
+                        current_diff = current_chart.difficulty
+                        with _STATE_LOCK:
+                            _current_song = current_chart.music_id
+                            _current_difficulty = current_diff
+                        _emit_log(
+                            log_callback,
+                            "INFO",
+                            f"谱面就绪：{current_chart.music_id} [{current_chart.difficulty.upper()}] Lv.{current_chart.score_level} "
+                            f"(Taps={len(current_chart.taps)}, Slides={len(current_chart.slides)})",
+                        )
+                    except ChartError:
+                        if not use_auto_detect:
+                            raise
+                        _emit_log(log_callback, "WARNING", f"初始曲目 {query!r} 加载失败，切换为自动识曲")
+
+                if use_auto_detect:
+                    try:
+                        ocr_engine = open_android_local_ocr(cfg_snapshot)
+                        idx_now = load_song_index(cache_dir=charts_dir, auto_fetch=False)
+                        if not idx_now.get("songs"):
+                            try:
+                                load_song_index(cache_dir=charts_dir, auto_fetch=True)
+                            except Exception:
+                                pass
+                    except Exception as exc:
+                        ocr_engine = None
+                        _emit_log(log_callback, "WARNING", f"离线 OCR 初始化失败（自动识曲不可用）：{exc}")
+
+                def _try_auto_detect_and_preload(frm: np.ndarray) -> None:
+                    nonlocal current_chart, current_diff, detected_key
+                    if ocr_engine is None:
+                        return
+                    try:
+                        items = ocr_engine.read(frm)
+                        hit = detect_song_and_difficulty_from_ocr(
+                            items,
+                            cache_dir=charts_dir,
+                            frame=frm,
+                            explicit_difficulty=None,
+                            default_difficulty=current_diff,
+                            auto_fetch=False,
+                        )
+                    except Exception as exc:
+                        logger.debug("自动识曲 OCR 异常：%s", exc)
+                        return
+                    if hit is None:
+                        return
+                    mid, _info, title, det_diff = hit
+                    key = (mid, det_diff)
+                    if key == detected_key and current_chart is not None:
+                        return
+                    try:
+                        new_chart = load_chart(
+                            mid,
+                            det_diff,
+                            cache_dir=charts_dir,
+                            auto_fetch=bool(cfg_snapshot.play.chart_auto_download),
+                        )
+                    except ChartError as exc:
+                        _emit_log(log_callback, "WARNING", f"自动识曲命中《{title}》[{det_diff.upper()}] 但谱面加载失败：{exc}")
+                        return
+                    current_chart = new_chart
+                    current_diff = det_diff
+                    detected_key = key
+                    with _STATE_LOCK:
+                        _current_song = mid
+                        _current_difficulty = det_diff
+                    _emit_log(
+                        log_callback,
+                        "INFO",
+                        f"🎵 自动识曲锁定：《{title}》[{det_diff.upper()}] ({mid})",
+                    )
 
                 try:
                     pause_tpl = _load_pause_template()
@@ -452,6 +609,7 @@ def start_standalone_play(
                     while not stop_ev.is_set():
                         if wait_for_hud and pause_tpl is not None:
                             last_wait_log = 0.0
+                            last_ocr_t = 0.0
                             hud_ready = False
                             while not stop_ev.is_set():
                                 try:
@@ -461,78 +619,123 @@ def start_standalone_play(
                                         if score >= MATCH_THRESHOLD and life_fill(frm, x_shift_design=shift_d) > 0.05:
                                             hud_ready = True
                                             break
+                                        now_ocr = time.monotonic()
+                                        if use_auto_detect and ocr_engine is not None and (now_ocr - last_ocr_t) >= 0.75:
+                                            last_ocr_t = now_ocr
+                                            _try_auto_detect_and_preload(frm)
                                 except Exception as exc:
                                     logger.debug("等待打歌 HUD 抓帧异常：%s", exc)
                                 now_w = time.monotonic()
                                 if now_w - last_wait_log >= 2.0:
-                                    _emit_log(log_callback, "INFO", "等待进入打歌界面…")
+                                    wait_msg = (
+                                        "自动识曲中，等待进入打歌界面…"
+                                        if (use_auto_detect and current_chart is None)
+                                        else "等待进入打歌界面…"
+                                    )
+                                    _emit_log(log_callback, "INFO", wait_msg)
                                     last_wait_log = now_w
                                 stop_ev.wait(0.15)
                             if not hud_ready or stop_ev.is_set():
                                 break
+                        elif use_auto_detect and ocr_engine is not None and current_chart is None:
+                            try:
+                                frm0, _ = source.grab()
+                                if isinstance(frm0, np.ndarray) and frm0.size > 0:
+                                    _try_auto_detect_and_preload(frm0)
+                            except Exception as exc:
+                                logger.debug("自动识曲即时抓帧异常：%s", exc)
 
                         round_idx += 1
                         with _STATE_LOCK:
                             cur_offset = _current_offset_ms
                             cur_speed = _current_note_speed
-                        _emit_log(
-                            log_callback,
-                            "INFO",
-                            f"第 {round_idx} 局启动：{chart.music_id} [{diff.upper()}] "
-                            f"({geo.width}x{geo.height}, offset={cur_offset:+.1f}ms, speed={cur_speed:.1f})",
-                        )
-                        player = ChartPlayer(
-                            chart,
-                            geo,
-                            cfg_snapshot.play.vision,
-                            cfg_snapshot.play.touch,
-                            touch,
-                            offset_ms=cur_offset,
-                            note_speed=cur_speed,
-                            humanize_enabled=bool(cfg_snapshot.play.chart_humanize_enabled),
-                            humanize_count=int(cfg_snapshot.play.chart_humanize_count),
-                            humanize_min_ms=float(cfg_snapshot.play.chart_humanize_min_ms),
-                            humanize_max_ms=float(cfg_snapshot.play.chart_humanize_max_ms),
-                        )
-                        stats = player.run(
-                            source,
-                            stop=stop_ev,
-                            pause_template=pause_tpl,
-                            guard_lost_s=3.5,
-                            check_life_zero=True,
-                            raise_visual_priority=False,
-                            post_lock_yield_s=0.012,
-                            disable_gc=True,
-                        )
-                        sync_locked = bool(stats.sync_summary.get("locked", False))
-                        p50_ms = float(stats.sync_summary.get("abs_err_p50_ms", 0.0))
-                        med_ms = float(stats.sync_summary.get("signed_median_ms", 0.0))
-                        lead_ms = float(stats.sync_summary.get("first_lock_lead_ms", 0.0))
-                        reason_tag = stats.exit_reason or "unknown"
-                        total_act = int(getattr(stats, "actions_total", 0) or 0)
-                        act_str = f"{stats.actions_sent}/{total_act}" if total_act > 0 else f"{stats.actions_sent}"
-                        cap_fps_part = ""
-                        host_now = get_android_local_host()
-                        get_cap_fps = getattr(host_now, "get_capture_fps", None) if host_now is not None else None
-                        if callable(get_cap_fps):
-                            try:
-                                cap_fps = float(get_cap_fps())
-                                if cap_fps > 0.0:
-                                    cap_fps_part = f"（硬件截帧={cap_fps:.1f}FPS）"
-                            except Exception:
-                                pass
-                        _emit_log(
-                            log_callback,
-                            "INFO",
-                            f"第 {round_idx} 局结束（{reason_tag}）：锁拍={'是' if sync_locked else '否'}（预锁={lead_ms:.1f}ms），"
-                            f"FPS={stats.fps:.1f}{cap_fps_part}，动作={act_str}（跳过={stats.actions_skipped_late}），"
-                            f"对拍p50={p50_ms:.2f}ms / 中位={med_ms:+.2f}ms，"
-                            f"均值延迟={stats.mean_late_ms:+.2f}ms / 最大={stats.max_late_ms:.1f}ms",
-                        )
+
+                        if current_chart is not None:
+                            _emit_log(
+                                log_callback,
+                                "INFO",
+                                f"第 {round_idx} 局启动：{current_chart.music_id} [{current_diff.upper()}] "
+                                f"({geo.width}x{geo.height}, offset={cur_offset:+.1f}ms, speed={cur_speed:.1f})",
+                            )
+                            player = ChartPlayer(
+                                current_chart,
+                                geo,
+                                cfg_snapshot.play.vision,
+                                cfg_snapshot.play.touch,
+                                touch,
+                                offset_ms=cur_offset,
+                                note_speed=cur_speed,
+                                humanize_enabled=bool(cfg_snapshot.play.chart_humanize_enabled),
+                                humanize_count=int(cfg_snapshot.play.chart_humanize_count),
+                                humanize_min_ms=float(cfg_snapshot.play.chart_humanize_min_ms),
+                                humanize_max_ms=float(cfg_snapshot.play.chart_humanize_max_ms),
+                            )
+                            stats = player.run(
+                                source,
+                                stop=stop_ev,
+                                pause_template=pause_tpl,
+                                guard_lost_s=3.5,
+                                check_life_zero=True,
+                                raise_visual_priority=False,
+                                post_lock_yield_s=0.012,
+                                disable_gc=True,
+                            )
+                            sync_locked = bool(stats.sync_summary.get("locked", False))
+                            p50_ms = float(stats.sync_summary.get("abs_err_p50_ms", 0.0))
+                            med_ms = float(stats.sync_summary.get("signed_median_ms", 0.0))
+                            lead_ms = float(stats.sync_summary.get("first_lock_lead_ms", 0.0))
+                            reason_tag = stats.exit_reason or "unknown"
+                            total_act = int(getattr(stats, "actions_total", 0) or 0)
+                            act_str = f"{stats.actions_sent}/{total_act}" if total_act > 0 else f"{stats.actions_sent}"
+                            cap_fps_part = ""
+                            host_now = get_android_local_host()
+                            get_cap_fps = getattr(host_now, "get_capture_fps", None) if host_now is not None else None
+                            if callable(get_cap_fps):
+                                try:
+                                    cap_fps = float(get_cap_fps())
+                                    if cap_fps > 0.0:
+                                        cap_fps_part = f"（硬件截帧={cap_fps:.1f}FPS）"
+                                except Exception:
+                                    pass
+                            _emit_log(
+                                log_callback,
+                                "INFO",
+                                f"第 {round_idx} 局结束（{reason_tag}）：锁拍={'是' if sync_locked else '否'}（预锁={lead_ms:.1f}ms），"
+                                f"FPS={stats.fps:.1f}{cap_fps_part}，动作={act_str}（跳过={stats.actions_skipped_late}），"
+                                f"对拍p50={p50_ms:.2f}ms / 中位={med_ms:+.2f}ms，"
+                                f"均值延迟={stats.mean_late_ms:+.2f}ms / 最大={stats.max_late_ms:.1f}ms",
+                            )
+                        else:
+                            _emit_log(
+                                log_callback,
+                                "WARNING",
+                                f"第 {round_idx} 局未在进歌前识别到谱面，自动回退实时视觉打歌",
+                            )
+                            v_player = VisionPlayer(
+                                geo,
+                                cfg_snapshot.play.vision,
+                                cfg_snapshot.play.touch,
+                                backend=touch,
+                                offset_ms=float(cfg_snapshot.play.offset_ms),
+                                note_speed=cur_speed,
+                            )
+                            v_stats = v_player.run(
+                                source,
+                                stop=stop_ev,
+                                pause_template=pause_tpl,
+                                guard_lost_s=3.5,
+                            )
+                            _emit_log(
+                                log_callback,
+                                "INFO",
+                                f"第 {round_idx} 局结束（vision_fallback）：FPS={v_stats.fps:.1f}，"
+                                f"单点={v_stats.taps}，滑键={v_stats.flicks}，长条={v_stats.hold_ticks}",
+                            )
+
                         if not loop_mode or stop_ev.is_set():
                             break
                         if wait_for_hud and pause_tpl is not None:
-                            # 先等待本局暂停键消失（已离开演奏画面），再进入下一局 HUD 等待
+                            # 先等待本局暂停键消失（已离开演奏画面），再进入下一局 HUD 等待（若玩家点「重来」则自动保留上一局谱面）
                             while not stop_ev.is_set():
                                 try:
                                     frm_after, _ = source.grab()
@@ -574,6 +777,7 @@ def start_standalone_play(
             "offset_ms": off_val,
             "note_speed": spd_val,
             "loop_mode": bool(loop_mode),
+            "auto_detect": use_auto_detect,
         },
         ensure_ascii=False,
     )

@@ -1,4 +1,4 @@
-"""HoloDreams-Auto 命令行入口。"""
+"""HoloAA 命令行入口。"""
 
 from __future__ import annotations
 
@@ -59,7 +59,7 @@ def _masked(argv: list[str]) -> list[str]:
 
 def _log_environment(argv: list[str]) -> None:
     logger.debug(
-        "HoloDreams-Auto %s（Python %s，%s）：%s",
+        "HoloAA %s（Python %s，%s）：%s",
         __version__,
         platform.python_version(),
         platform.platform(),
@@ -106,7 +106,7 @@ def cmd_notify_test(cfg: Config, args) -> int:
         logger.error("没有设置推送方式：请在 config.yaml 的 notify.channel / notify.target 中配置")
         return 1
     try:
-        notify.send(cfg.notify, "test", "HoloDreams-Auto 推送测试", "收到这条消息，说明通知推送已配置成功")
+        notify.send(cfg.notify, "test", "HoloAA 推送测试", "收到这条消息，说明通知推送已配置成功")
     except notify.NotifyError as e:
         logger.error("推送失败：%s", e)
         return 1
@@ -156,7 +156,7 @@ def cmd_profiles(cfg: Config, args) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="holodreams-auto", description="hololive Dreams (ホロドリ) 全自动日常与打歌工具")
+    p = argparse.ArgumentParser(prog="holoaa", description="HoloAA — hololive Dreams (ホロドリ) 全自动日常与打歌工具")
     p.add_argument("-c", "--config", default="config.yaml", help="配置文件（默认 config.yaml）")
     p.add_argument("-p", "--profile", default=None, metavar="NAME", help="使用指定名称/ID 的配置方案（多配置切换）")
     p.add_argument(

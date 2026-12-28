@@ -1,4 +1,4 @@
-package dev.holodreams.auto.ui
+package dev.holoaa.app.ui
 
 import android.Manifest
 import android.app.Activity
@@ -16,11 +16,11 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
-import dev.holodreams.auto.R
-import dev.holodreams.auto.bridge.AndroidHostBridge
-import dev.holodreams.auto.capture.ScreenCaptureService
-import dev.holodreams.auto.databinding.ActivityMainBinding
-import dev.holodreams.auto.shizuku.ShizukuTouchClient
+import dev.holoaa.app.R
+import dev.holoaa.app.bridge.AndroidHostBridge
+import dev.holoaa.app.capture.ScreenCaptureService
+import dev.holoaa.app.databinding.ActivityMainBinding
+import dev.holoaa.app.shizuku.ShizukuTouchClient
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext

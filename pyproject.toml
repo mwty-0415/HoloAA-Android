@@ -3,9 +3,9 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "holodreams-auto"
+name = "holoaa"
 version = "0.1.0"
-description = "hololive Dreams (ホロドリ) 自动日常与自动演奏工具（支持 MuMu 模拟器 12/15 与 Steam PC 端 + MaaFramework）"
+description = "HoloAA — hololive Dreams (ホロドリ) 全自动日常、成员面板优化与打歌工具（支持 MuMu / Steam PC / 免 Root Android）"
 readme = "README.md"
 license = {text = "AGPL-3.0-only"}
 requires-python = ">=3.11"
@@ -35,6 +35,7 @@ dev = ["pytest>=8"]
 gui-tools = ["opencv-python>=4.10"]
 
 [project.scripts]
+holoaa = "holodreams_auto.cli:main"
 holodreams-auto = "holodreams_auto.cli:main"
 
 [tool.setuptools.packages.find]

@@ -25,11 +25,11 @@ val syncCorePython by tasks.registering(Sync::class) {
 }
 
 android {
-    namespace = "dev.holodreams.auto"
+    namespace = "dev.holoaa.app"
     compileSdk = 35
 
     defaultConfig {
-        applicationId = "dev.holodreams.auto"
+        applicationId = "dev.holoaa.app"
         minSdk = 30
         targetSdk = 34
         versionCode = 1

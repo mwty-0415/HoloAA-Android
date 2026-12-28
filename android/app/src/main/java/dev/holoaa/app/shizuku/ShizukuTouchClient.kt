@@ -1,4 +1,4 @@
-package dev.holodreams.auto.shizuku
+package dev.holoaa.app.shizuku
 
 import android.content.ComponentName
 import android.content.Context
@@ -6,7 +6,7 @@ import android.content.ServiceConnection
 import android.content.pm.PackageManager
 import android.os.IBinder
 import android.util.Log
-import dev.holodreams.auto.ITouchInjectorService
+import dev.holoaa.app.ITouchInjectorService
 import rikka.shizuku.Shizuku
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -18,7 +18,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 class ShizukuTouchClient(private val appContext: Context) {
 
     companion object {
-        private const val TAG = "ShizukuTouchClient"
+        private const val TAG = "HoloAAShizukuClient"
         const val REQUEST_CODE_SHIZUKU = 10042
     }
 

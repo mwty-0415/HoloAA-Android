@@ -604,7 +604,8 @@ class TestAndroidLocalMilestoneM0(unittest.TestCase):
             sha_path = Path(res1["sha256_path"])
             self.assertTrue(zip_path.is_file())
             self.assertTrue(sha_path.is_file())
-            self.assertEqual(zip_path.name, BUNDLE_NAME)
+            self.assertEqual(BUNDLE_NAME, "holoaa-core-bundle.zip")
+            self.assertEqual(zip_path.name, "holoaa-core-bundle.zip")
             self.assertLess(res1["size_bytes"], MAX_BUNDLE_BYTES)
             # 两次打包内容完全确定一致
             self.assertEqual(res1["sha256"], res2["sha256"])

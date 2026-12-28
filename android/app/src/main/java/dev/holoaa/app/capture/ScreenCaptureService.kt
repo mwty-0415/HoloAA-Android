@@ -1,4 +1,4 @@
-package dev.holodreams.auto.capture
+package dev.holoaa.app.capture
 
 import android.app.Activity
 import android.app.Notification
@@ -21,7 +21,7 @@ import android.os.IBinder
 import android.util.Log
 import android.view.WindowManager
 import androidx.core.app.NotificationCompat
-import dev.holodreams.auto.R
+import dev.holoaa.app.R
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -43,13 +43,13 @@ class ScreenCaptureService : Service() {
     )
 
     companion object {
-        private const val TAG = "ScreenCaptureService"
-        private const val CHANNEL_ID = "holodreams_capture"
+        private const val TAG = "HoloAACapture"
+        private const val CHANNEL_ID = "holoaa_capture"
         private const val NOTIF_ID = 2001
         private const val TARGET_HEIGHT = 720
 
-        const val ACTION_START = "dev.holodreams.auto.action.START_CAPTURE"
-        const val ACTION_STOP = "dev.holodreams.auto.action.STOP_CAPTURE"
+        const val ACTION_START = "dev.holoaa.app.action.START_CAPTURE"
+        const val ACTION_STOP = "dev.holoaa.app.action.STOP_CAPTURE"
         const val EXTRA_RESULT_CODE = "result_code"
         const val EXTRA_RESULT_DATA = "result_data"
 
@@ -209,7 +209,7 @@ class ScreenCaptureService : Service() {
         }
         scratchBuffer = ByteArray(capW * capH * 4)
 
-        val thread = HandlerThread("HoloCaptureThread").apply { start() }
+        val thread = HandlerThread("HoloAACaptureThread").apply { start() }
         val handler = Handler(thread.looper)
         captureThread = thread
         captureHandler = handler
@@ -265,7 +265,7 @@ class ScreenCaptureService : Service() {
         imageReader = reader
 
         virtualDisplay = mp.createVirtualDisplay(
-            "HoloDreamsCapture",
+            "HoloAACapture",
             capW,
             capH,
             densityDpi,

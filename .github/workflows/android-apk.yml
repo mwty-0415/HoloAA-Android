@@ -1,4 +1,4 @@
-name: Build Android APK & Core Bundle
+name: Build HoloAA Android APK & Core Bundle
 
 on:
   workflow_dispatch:
@@ -49,9 +49,9 @@ jobs:
       - name: Upload APK and Core Hot-Update Bundle
         uses: actions/upload-artifact@v4
         with:
-          name: holodreams-android-m1-artifacts
+          name: holoaa-android-m1-artifacts
           path: |
             android/app/build/outputs/apk/debug/app-debug.apk
-            dist/holodreams-core-bundle.zip
-            dist/holodreams-core-bundle.zip.sha256
+            dist/holoaa-core-bundle.zip
+            dist/holoaa-core-bundle.zip.sha256
           if-no-files-found: error

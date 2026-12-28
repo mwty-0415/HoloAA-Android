@@ -1,4 +1,4 @@
-package dev.holodreams.auto.shizuku
+package dev.holoaa.app.shizuku
 
 import android.hardware.input.InputManager
 import android.os.Build
@@ -7,7 +7,7 @@ import android.util.Log
 import android.view.InputDevice
 import android.view.InputEvent
 import android.view.MotionEvent
-import dev.holodreams.auto.ITouchInjectorService
+import dev.holoaa.app.ITouchInjectorService
 import org.lsposed.hiddenapibypass.HiddenApiBypass
 import java.lang.reflect.Method
 import java.nio.ByteBuffer
@@ -26,7 +26,7 @@ import kotlin.system.exitProcess
 class TouchInjectorService : ITouchInjectorService.Stub() {
 
     companion object {
-        private const val TAG = "HoloTouchInjector"
+        private const val TAG = "HoloAATouchInjector"
         private const val OP_DOWN = 0
         private const val OP_MOVE = 1
         private const val OP_UP = 2

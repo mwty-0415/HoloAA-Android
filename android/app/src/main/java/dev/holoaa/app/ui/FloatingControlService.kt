@@ -1,4 +1,4 @@
-package dev.holodreams.auto.ui
+package dev.holoaa.app.ui
 
 import android.app.Service
 import android.content.Context
@@ -15,8 +15,8 @@ import android.view.WindowManager
 import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.TextView
-import dev.holodreams.auto.R
-import dev.holodreams.auto.bridge.AndroidHostBridge
+import dev.holoaa.app.R
+import dev.holoaa.app.bridge.AndroidHostBridge
 import org.json.JSONObject
 import java.util.Locale
 import kotlin.math.abs
@@ -29,8 +29,8 @@ import kotlin.math.abs
 class FloatingControlService : Service() {
 
     companion object {
-        const val ACTION_SHOW = "dev.holodreams.auto.action.SHOW_FLOATING"
-        const val ACTION_HIDE = "dev.holodreams.auto.action.HIDE_FLOATING"
+        const val ACTION_SHOW = "dev.holoaa.app.action.SHOW_FLOATING"
+        const val ACTION_HIDE = "dev.holoaa.app.action.HIDE_FLOATING"
 
         const val EXTRA_SONG = "extra_song"
         const val EXTRA_DIFFICULTY = "extra_difficulty"
@@ -289,7 +289,7 @@ class FloatingControlService : Service() {
     private fun updateUiTexts() {
         btnTogglePlay?.text = if (isPlaying) "⏹ 停止" else "▶ 开始"
         txtOffsetBadge?.text = String.format(Locale.US, "%+.0fms", offsetMs)
-        collapsedBall?.text = if (isPlaying) "▶" else "HD"
+        collapsedBall?.text = if (isPlaying) "▶" else "AA"
     }
 
     override fun onDestroy() {

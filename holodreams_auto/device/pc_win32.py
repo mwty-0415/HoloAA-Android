@@ -75,7 +75,7 @@ _EXCLUDED_WINDOW_CLASSES = frozenset(
         "applicationframewindow",
     }
 )
-_EXCLUDED_TITLE_TOKENS = ("holodreams-auto", "全自动助手")
+_EXCLUDED_TITLE_TOKENS = ("holoaa", "holodreams-auto", "全自动助手")
 
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 TOKEN_QUERY = 0x0008
@@ -1826,6 +1826,27 @@ def _send_mouse_move(sx: int, sy: int, *, use_set_cursor_pos: bool = True) -> No
     user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(_INPUT))
 
 
+def _send_mouse_relative(dx: int, dy: int) -> None:
+    """发送相对鼠标位移（无 MOUSEEVENTF_ABSOLUTE），用于 Steam PC 3D 乐园锁鼠模式下旋转镜头。"""
+    if os.name != "nt" or (dx == 0 and dy == 0):
+        return
+    user32 = ctypes.windll.user32
+    inp = _INPUT(
+        type=INPUT_MOUSE,
+        u=_INPUT_UNION(
+            mi=_MOUSEINPUT(
+                dx=int(dx),
+                dy=int(dy),
+                mouseData=0,
+                dwFlags=MOUSEEVENTF_MOVE,
+                time=0,
+                dwExtraInfo=0,
+            )
+        ),
+    )
+    user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(_INPUT))
+
+
 def _send_mouse_button(down: bool) -> None:
     """发送 SendInput 鼠标左键按下/抬起事件。"""
     if os.name != "nt":
@@ -2092,6 +2113,73 @@ class Win32Touch:
         finally:
             for vk in reversed(pressed):
                 _send_vk(vk, is_up=True)
+
+    def move_mouse_relative(
+        self,
+        dx: int,
+        dy: int = 0,
+        *,
+        steps: int = 10,
+        interval_s: float = 0.012,
+        ensure_lock: bool = True,
+    ) -> None:
+        """分步发送相对鼠标位移，用于 3D 乐园平稳旋转视角（校验前台焦点、统一释放 Left Alt 并保护锁鼠状态）。"""
+        total_dx, total_dy = int(dx), int(dy)
+        if total_dx == 0 and total_dy == 0:
+            return
+        hwnd = self._hwnd()
+        _bring_window_to_front(hwnd)
+        if os.name == "nt":
+            fg = int(ctypes.windll.user32.GetForegroundWindow() or 0)
+            if hwnd > 1 and fg != hwnd:
+                _bring_window_to_front(hwnd)
+                time.sleep(0.05)
+                fg = int(ctypes.windll.user32.GetForegroundWindow() or 0)
+            if hwnd > 1 and fg != hwnd:
+                self.fg_miss_count += 1
+                logger.warning(
+                    "PC 3D 视角旋转：游戏窗口未获前台焦点（fg=%#x, game=%#x），跳过相对鼠标注入",
+                    fg,
+                    hwnd,
+                )
+                return
+        if self._alt_held:
+            self._release_alt()
+            time.sleep(0.06)
+        if ensure_lock and os.name == "nt" and not _is_cursor_hidden_or_locked():
+            logger.debug("PC 3D 视角旋转：检测到鼠标尚未进入锁鼠状态，轻点视口上方安全空白区重新锁定")
+            rect_fn = getattr(self.frame_source, "client_rect_screen", None)
+            if callable(rect_fn):
+                left, top, _, _ = rect_fn()
+                vx, vy = self._viewport_offset()
+                fw, fh = getattr(self.frame_source, "size", (1280, 720))
+                safe_x = int(round(left + vx + 640 * (fw / 1280.0)))
+                safe_y = int(round(top + vy + 120 * (fh / 720.0)))
+                _send_mouse_move(safe_x, safe_y)
+                time.sleep(0.02)
+                btn_down = False
+                try:
+                    _send_mouse_button(down=True)
+                    btn_down = True
+                    time.sleep(0.03)
+                finally:
+                    if btn_down:
+                        _send_mouse_button(down=False)
+                time.sleep(0.06)
+        n = max(1, int(steps))
+        sent_x = 0
+        sent_y = 0
+        for idx in range(1, n + 1):
+            cur_x = int(round(total_dx * idx / n))
+            cur_y = int(round(total_dy * idx / n))
+            step_x = cur_x - sent_x
+            step_y = cur_y - sent_y
+            if step_x != 0 or step_y != 0:
+                _send_mouse_relative(step_x, step_y)
+                sent_x = cur_x
+                sent_y = cur_y
+            if idx < n and interval_s > 0:
+                time.sleep(float(interval_s))
 
     def wheel(
         self,

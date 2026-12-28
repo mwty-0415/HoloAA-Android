@@ -1,6 +1,6 @@
-# HoloDreams-Auto
+# HoloAA
 
-**《hololive Dreams》（ホロドリ / hololive ドリームス）** 全自动日常领取、清体力挂机与实时视觉音游打歌工具。
+**HoloAA** 是面向 **《hololive Dreams》（ホロドリ / hololive ドリームス）** 的全自动日常领取、清体力挂机、成员面板优化与音游自动打歌工具（支持 Steam PC、MuMu 模拟器、USB/Wi-Fi 免 Root Android 真机及独立 Android APK）。
 
 ---
 

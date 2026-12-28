@@ -1,12 +1,12 @@
-package dev.holodreams.auto.bridge
+package dev.holoaa.app.bridge
 
 import android.content.Context
 import android.util.Log
 import com.chaquo.python.PyObject
 import com.chaquo.python.Python
 import com.chaquo.python.android.AndroidPlatform
-import dev.holodreams.auto.capture.ScreenCaptureService
-import dev.holodreams.auto.shizuku.ShizukuTouchClient
+import dev.holoaa.app.capture.ScreenCaptureService
+import dev.holoaa.app.shizuku.ShizukuTouchClient
 
 /**
  * Kotlin ↔ Python (`holodreams_auto/device/android_local.py` & `android_entry.py`) 本机宿主桥接器。
@@ -26,7 +26,7 @@ class AndroidHostBridge(
     }
 
     companion object {
-        private const val TAG = "AndroidHostBridge"
+        private const val TAG = "HoloAAHostBridge"
         private const val ENTRY_MODULE = "holodreams_auto.android_entry"
 
         @Volatile

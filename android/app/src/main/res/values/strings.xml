@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">HoloDreams Auto</string>
-    <string name="main_title">HoloDreams Auto (M1 独立单机版)</string>
+    <string name="app_name">HoloAA</string>
+    <string name="main_title">HoloAA (M1 独立单机版)</string>
     <string name="notif_channel_name">屏幕共享截帧保活</string>
     <string name="notif_capture_running">正在为看谱打歌提供低延迟屏幕共享…</string>
     <string name="miui_security_hint">小米 / 澎湃 OS 提示：使用 Shizuku 触控注入前，请务必在「开发者选项」中同时开启「USB 调试」与「USB 调试（安全设置）」。</string>

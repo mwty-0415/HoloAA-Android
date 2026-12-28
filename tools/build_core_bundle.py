@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-BUNDLE_NAME = "holodreams-core-bundle.zip"
+BUNDLE_NAME = "holoaa-core-bundle.zip"
 MAX_BUNDLE_BYTES = 1_048_576  # 严格 < 1 MB
 MIN_APK_API_VERSION = 1
 _ZIP_FIXED_TIME = (2025, 1, 1, 0, 0, 0)

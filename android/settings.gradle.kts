@@ -14,5 +14,5 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "HoloDreamsAutoAndroid"
+rootProject.name = "HoloAAAndroid"
 include(":app")

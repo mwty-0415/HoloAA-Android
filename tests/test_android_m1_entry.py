@@ -273,8 +273,8 @@ class TestAndroidM1EntryAndProject(unittest.TestCase):
 
         app_gradle = (android_root / "app" / "build.gradle.kts").read_text(encoding="utf-8")
         for token in (
-            'namespace = "dev.holodreams.auto"',
-            'applicationId = "dev.holodreams.auto"',
+            'namespace = "dev.holoaa.app"',
+            'applicationId = "dev.holoaa.app"',
             "compileSdk = 35",
             "minSdk = 30",
             "targetSdk = 34",
@@ -302,7 +302,7 @@ class TestAndroidM1EntryAndProject(unittest.TestCase):
         ):
             self.assertIn(token, app_gradle, f"app/build.gradle.kts 缺少关键配置: {token}")
 
-        # AndroidManifest.xml 合法性 + mediaProjection 前台服务 + ShizukuProvider
+        # AndroidManifest.xml 合法性 + mediaProjection 前台服务 + ShizukuProvider + Theme.HoloAA
         manifest_path = android_root / "app" / "src" / "main" / "AndroidManifest.xml"
         manifest_txt = manifest_path.read_text(encoding="utf-8")
         ET.fromstring(manifest_txt)
@@ -310,6 +310,7 @@ class TestAndroidM1EntryAndProject(unittest.TestCase):
             "FOREGROUND_SERVICE_MEDIA_PROJECTION",
             "SYSTEM_ALERT_WINDOW",
             "POST_NOTIFICATIONS",
+            'android:theme="@style/Theme.HoloAA"',
             'android:foregroundServiceType="mediaProjection"',
             "rikka.shizuku.ShizukuProvider",
             "${applicationId}.shizuku",
@@ -319,10 +320,20 @@ class TestAndroidM1EntryAndProject(unittest.TestCase):
         ):
             self.assertIn(token, manifest_txt, f"AndroidManifest.xml 缺少声明: {token}")
 
+        # 主题与品牌文案校验
+        themes_txt = (android_root / "app" / "src" / "main" / "res" / "values" / "themes.xml").read_text(encoding="utf-8")
+        self.assertIn("Theme.HoloAA", themes_txt)
+        strings_txt = (android_root / "app" / "src" / "main" / "res" / "values" / "strings.xml").read_text(encoding="utf-8")
+        self.assertIn(">HoloAA<", strings_txt)
+        self.assertIn("HoloAA (M1 独立单机版)", strings_txt)
+        self.assertFalse((android_root / "app" / "src" / "main" / "java" / "dev" / "holodreams").exists())
+        self.assertFalse((android_root / "app" / "src" / "main" / "aidl" / "dev" / "holodreams").exists())
+
         # AIDL 协议完整性
         aidl_txt = (
-            android_root / "app" / "src" / "main" / "aidl" / "dev" / "holodreams" / "auto" / "ITouchInjectorService.aidl"
+            android_root / "app" / "src" / "main" / "aidl" / "dev" / "holoaa" / "app" / "ITouchInjectorService.aidl"
         ).read_text(encoding="utf-8")
+        self.assertIn("package dev.holoaa.app;", aidl_txt)
         for sig in ("dispatchBatch", "releaseAll", "isAlive", "destroy"):
             self.assertIn(sig, aidl_txt)
 
@@ -334,12 +345,13 @@ class TestAndroidM1EntryAndProject(unittest.TestCase):
             / "main"
             / "java"
             / "dev"
-            / "holodreams"
-            / "auto"
+            / "holoaa"
+            / "app"
             / "shizuku"
             / "TouchInjectorService.kt"
         ).read_text(encoding="utf-8")
         for token in (
+            "package dev.holoaa.app.shizuku",
             "HiddenApiBypass.addHiddenApiExemptions",
             "android.hardware.input.InputManagerGlobal",
             "InputManager::class.java",
@@ -361,12 +373,13 @@ class TestAndroidM1EntryAndProject(unittest.TestCase):
             / "main"
             / "java"
             / "dev"
-            / "holodreams"
-            / "auto"
+            / "holoaa"
+            / "app"
             / "capture"
             / "ScreenCaptureService.kt"
         ).read_text(encoding="utf-8")
         for token in (
+            "package dev.holoaa.app.capture",
             "MediaProjection.Callback",
             "FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION",
             "ImageReader.newInstance",
@@ -384,11 +397,12 @@ class TestAndroidM1EntryAndProject(unittest.TestCase):
             / "main"
             / "java"
             / "dev"
-            / "holodreams"
-            / "auto"
+            / "holoaa"
+            / "app"
             / "bridge"
             / "AndroidHostBridge.kt"
         ).read_text(encoding="utf-8")
+        self.assertIn("package dev.holoaa.app.bridge", bridge_txt)
         self.assertIn("System.nanoTime()", bridge_txt)
         self.assertNotIn("elapsedRealtimeNanos", bridge_txt)
 
@@ -403,7 +417,8 @@ class TestAndroidM1EntryAndProject(unittest.TestCase):
         self.assertIn("build_core_bundle.py --verify-imports", wf_txt)
         self.assertIn("assembleDebug", wf_txt)
         self.assertIn("app-debug.apk", wf_txt)
-        self.assertIn("holodreams-core-bundle.zip", wf_txt)
+        self.assertIn("holoaa-android-m1-artifacts", wf_txt)
+        self.assertIn("holoaa-core-bundle.zip", wf_txt)
 
     def test_host_adapter_signed_java_byte_array_and_clock_domain_guard(self) -> None:
         """校验 _HostAdapter 零拷贝解码有符号 int8 数组（含 -128..-1）与异常时钟戳自动拉回 perf_counter()。"""

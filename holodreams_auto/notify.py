@@ -78,7 +78,7 @@ def send(cfg: NotifyConfig, event: str, title: str, text: str, timeout_s: float 
     target = cfg.target.strip()
     if not ch or not target:
         return
-    full_title = f"HoloDreams-Auto · {title}"
+    full_title = f"HoloAA · {title}"
     try:
         if ch == "ntfy":
             if target.startswith(("http://", "https://")):

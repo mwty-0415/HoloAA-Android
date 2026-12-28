@@ -2,7 +2,6 @@ package dev.holoaa.app.bridge
 
 import android.content.Context
 import android.util.Log
-import com.chaquo.python.PyObject
 import com.chaquo.python.Python
 import com.chaquo.python.android.AndroidPlatform
 import dev.holoaa.app.capture.ScreenCaptureService
@@ -80,13 +79,6 @@ class AndroidHostBridge(
         touchClient.ensureBound(2500L)
         val py = ensurePythonStarted()
         val entry = py.getModule(ENTRY_MODULE)
-        val pyLogCallback: PyObject? = if (listener != null) {
-            py.builtins
-                .callAttr("eval", "lambda sink: (lambda lvl, msg: sink.onLog(str(lvl), str(msg)))")
-                .call(listener)
-        } else {
-            null
-        }
         return entry.callAttr(
             "start_standalone_play",
             songQuery,
@@ -94,7 +86,7 @@ class AndroidHostBridge(
             offsetMs,
             noteSpeed,
             loopMode,
-            pyLogCallback,
+            listener,
         ).toString()
     }
 

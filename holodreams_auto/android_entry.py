@@ -73,9 +73,10 @@ class _HostAdapter:
         if not callable(fn):
             raise RuntimeError("Android 本机宿主缺少 get_frame_size() 方法")
         res = fn()
-        if isinstance(res, tuple) and len(res) == 2:
-            return int(res[0]), int(res[1])
-        return int(res[0]), int(res[1])
+        seq = res if isinstance(res, tuple) else tuple(res)
+        if len(seq) != 2:
+            raise RuntimeError(f"Android 本机宿主 get_frame_size() 返回长度非法：{len(seq)}")
+        return int(seq[0]), int(seq[1])
 
     def grab_frame(self) -> tuple[Any, ...]:
         fn = getattr(self._raw, "grab_frame", None)
@@ -110,23 +111,15 @@ class _HostAdapter:
             return (img, ts)
         return seq
 
-    def touch_flush_batch(self, payload: bytes) -> None:
-        fn = getattr(self._raw, "touch_flush_batch", None)
-        if callable(fn):
-            fn(payload)
-
     def __getattr__(self, name: str) -> Any:
         return getattr(self._raw, name)
 
 
 def _wrap_host_if_needed(host: Any) -> Any:
-    """纯 Python 宿主直接透传；仅当宿主为 Java/Chaquopy 代理对象或缺失批方法时适配。"""
-    if host is None:
-        return None
-    mod = getattr(type(host), "__module__", "") or ""
-    if mod.startswith("java.") or "chaquo" in mod:
-        return _HostAdapter(host)
-    return host
+    """将任意非空本机宿主统一包入 :class:`_HostAdapter`（兼容 Kotlin/Chaquopy 代理类与纯 Python Mock 宿主）。"""
+    if host is None or isinstance(host, _HostAdapter):
+        return host
+    return _HostAdapter(host)
 
 
 def _set_last_message(msg: str) -> None:
@@ -149,6 +142,11 @@ def _emit_log(log_callback: Any, level: str, msg: str) -> None:
             log_callback(lvl, str(msg))
         except Exception:
             logger.debug("Kotlin log_callback 回调异常（已忽略）", exc_info=True)
+    elif hasattr(log_callback, "onLog") and callable(log_callback.onLog):
+        try:
+            log_callback.onLog(lvl, str(msg))
+        except Exception:
+            logger.debug("Kotlin log_callback.onLog 回调异常（已忽略）", exc_info=True)
 
 
 def _try_activate_core_override(files_dir: Path) -> dict[str, Any]:

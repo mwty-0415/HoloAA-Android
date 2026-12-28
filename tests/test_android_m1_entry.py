@@ -76,7 +76,9 @@ class TestAndroidM1EntryAndProject(unittest.TestCase):
             # 1) 无热更目录时正常初始化，创建 data/charts 与默认 android_local config.yaml
             res = json.loads(android_entry.init_runtime(str(root), host))
             self.assertTrue(res["ok"])
-            self.assertIs(get_android_local_host(), host)
+            registered = get_android_local_host()
+            self.assertIsInstance(registered, android_entry._HostAdapter)
+            self.assertIs(registered._raw, host)
             self.assertFalse(res["override"]["active"])
             self.assertTrue((root / "data" / "charts").is_dir())
             cfg_path = root / "config.yaml"
@@ -310,6 +312,8 @@ class TestAndroidM1EntryAndProject(unittest.TestCase):
             "FOREGROUND_SERVICE_MEDIA_PROJECTION",
             "SYSTEM_ALERT_WINDOW",
             "POST_NOTIFICATIONS",
+            "<queries>",
+            'android:name="moe.shizuku.privileged.api"',
             'android:theme="@style/Theme.HoloAA"',
             'android:foregroundServiceType="mediaProjection"',
             "rikka.shizuku.ShizukuProvider",
@@ -405,6 +409,40 @@ class TestAndroidM1EntryAndProject(unittest.TestCase):
         self.assertIn("package dev.holoaa.app.bridge", bridge_txt)
         self.assertIn("System.nanoTime()", bridge_txt)
         self.assertNotIn("elapsedRealtimeNanos", bridge_txt)
+        self.assertNotIn('builtins.callAttr("eval"', bridge_txt)
+        self.assertNotIn("eval(", bridge_txt)
+        self.assertNotIn("import com.chaquo.python.PyObject", bridge_txt)
+
+        # MainActivity 与布局/文案：Shizuku 官方下载链接、一键打开逻辑与偏移/流速醒目标签
+        main_act_txt = (
+            android_root
+            / "app"
+            / "src"
+            / "main"
+            / "java"
+            / "dev"
+            / "holoaa"
+            / "app"
+            / "ui"
+            / "MainActivity.kt"
+        ).read_text(encoding="utf-8")
+        for token in (
+            "moe.shizuku.privileged.api",
+            "https://shizuku.rikka.app/zh-hans/download/",
+            "getLaunchIntentForPackage",
+            "btnOpenOrDownloadShizuku",
+            "Intent.ACTION_VIEW",
+        ):
+            self.assertIn(token, main_act_txt, f"MainActivity.kt 缺少 Shizuku 引导逻辑: {token}")
+
+        layout_txt = (android_root / "app" / "src" / "main" / "res" / "layout" / "activity_main.xml").read_text(
+            encoding="utf-8"
+        )
+        ET.fromstring(layout_txt)
+        for token in ("btn_open_or_download_shizuku", "@string/label_offset_ms", "@string/label_note_speed"):
+            self.assertIn(token, layout_txt, f"activity_main.xml 缺少界面元素: {token}")
+        for token in ("偏移(ms):", "流速:", "下载 / 打开 Shizuku", "https://shizuku.rikka.app/zh-hans/download/"):
+            self.assertIn(token, strings_txt, f"strings.xml 缺少引导文案: {token}")
 
         # GitHub Actions workflow YAML 语法与步骤校验
         wf_path = REPO_ROOT / ".github" / "workflows" / "android-apk.yml"
@@ -593,6 +631,75 @@ class TestAndroidM1EntryAndProject(unittest.TestCase):
                 stop_res = json.loads(android_entry.stop_play(timeout_s=3.0))
                 self.assertTrue(stop_res["ok"])
                 self.assertTrue(stop_res["stopped"])
+
+    def test_emit_log_supports_non_callable_kotlin_listener_with_onLog(self) -> None:
+        """校验 _emit_log 兼容带 onLog(level, msg) 方法的非 callable Java/Kotlin 监听器对象。"""
+        received: list[tuple[str, str]] = []
+
+        class _KotlinLogListener:
+            def onLog(self, level: str, message: str) -> None:
+                received.append((level, message))
+
+        listener = _KotlinLogListener()
+        self.assertFalse(callable(listener))
+
+        android_entry._emit_log(listener, "info", "锁拍成功 p50=0.8ms")
+        android_entry._emit_log(listener, "ERROR", "测试异常回调")
+        self.assertEqual(
+            received,
+            [
+                ("INFO", "锁拍成功 p50=0.8ms"),
+                ("ERROR", "测试异常回调"),
+            ],
+        )
+
+    def test_init_runtime_wraps_custom_kotlin_module_host_and_preserves_missing_batch_fallback(self) -> None:
+        """校验自定义模块名（如 dev.holoaa.app.bridge）的宿主统一走 _HostAdapter 并正确解码 int8 jarray。"""
+        signed_vals = [-128, -1, 0, -1] * 4  # 2x2 RGBA=(128,255,0,255) -> BGR=(0,255,128)
+        buf_jarray = array.array("b", signed_vals)
+
+        _KotlinBridgeClass = type(
+            "AndroidHostBridge",
+            (),
+            {
+                "__module__": "dev.holoaa.app.bridge",
+                "get_frame_size": lambda self: array.array("i", [2, 2]),
+                "grab_frame": lambda self: [buf_jarray, 2, 2, "RGBA", time.perf_counter() + 3600.0],
+                "touch_flush_batch": lambda self, payload: None,
+            },
+        )
+        kotlin_host = _KotlinBridgeClass()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            res = json.loads(android_entry.init_runtime(tmp, kotlin_host))
+            self.assertTrue(res["ok"])
+            reg = get_android_local_host()
+            self.assertIsInstance(reg, android_entry._HostAdapter)
+            self.assertIs(reg._raw, kotlin_host)
+
+            src = AndroidLocalSource(reg)
+            self.assertEqual(src.size, (2, 2))
+            t0 = time.perf_counter()
+            bgr, ts = src.grab()
+            t1 = time.perf_counter()
+            self.assertEqual(bgr.shape, (2, 2, 3))
+            self.assertEqual(bgr.dtype, np.uint8)
+            self.assertEqual(tuple(int(v) for v in bgr[0, 0]), (0, 255, 128))
+            self.assertGreaterEqual(ts, t0 - 1e-3)
+            self.assertLessEqual(ts, t1 + 1e-3)
+
+            # 无 touch_flush_batch 的宿主经 _HostAdapter 包装后不得伪造该方法（保留逐条回退能力）
+            _NoBatchHost = type(
+                "NoBatchHost",
+                (),
+                {
+                    "__module__": "dev.holoaa.app.bridge",
+                    "get_frame_size": lambda self: [2, 2],
+                    "grab_frame": lambda self: [buf_jarray, 2, 2, "RGBA", time.perf_counter()],
+                },
+            )
+            adapted_nb = android_entry._wrap_host_if_needed(_NoBatchHost())
+            self.assertIsNone(getattr(adapted_nb, "touch_flush_batch", None))
 
 
 if __name__ == "__main__":

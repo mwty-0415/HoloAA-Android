@@ -39,6 +39,11 @@ import java.util.Locale
  */
 class MainActivity : AppCompatActivity() {
 
+    companion object {
+        private const val SHIZUKU_PACKAGE = "moe.shizuku.privileged.api"
+        private const val SHIZUKU_DOWNLOAD_URL = "https://shizuku.rikka.app/zh-hans/download/"
+    }
+
     private lateinit var binding: ActivityMainBinding
     private lateinit var bridge: AndroidHostBridge
 
@@ -129,6 +134,10 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun setupClickListeners() {
+        binding.btnOpenOrDownloadShizuku.setOnClickListener {
+            openOrDownloadShizuku()
+        }
+
         binding.btnGrantShizuku.setOnClickListener {
             if (!bridge.touchClient.isShizukuAvailable()) {
                 Toast.makeText(this, "请先安装并启动 Shizuku 服务", Toast.LENGTH_LONG).show()
@@ -221,6 +230,27 @@ class MainActivity : AppCompatActivity() {
                     appendLog("INFO", "已停止打歌并关闭悬浮控制条")
                 }
             }
+        }
+    }
+
+    private fun openOrDownloadShizuku() {
+        val launchIntent = packageManager.getLaunchIntentForPackage(SHIZUKU_PACKAGE)
+        if (launchIntent != null) {
+            try {
+                startActivity(launchIntent)
+                appendLog("INFO", "已打开 Shizuku 应用，请启动服务后返回授权")
+                return
+            } catch (t: Throwable) {
+                appendLog("WARNING", "打开 Shizuku 失败，将跳转官方下载页：${t.message}")
+            }
+        }
+        try {
+            val viewIntent = Intent(Intent.ACTION_VIEW, Uri.parse(SHIZUKU_DOWNLOAD_URL))
+            startActivity(viewIntent)
+            appendLog("INFO", "未检测到 Shizuku，已打开官方下载与无线调试教程页")
+        } catch (t: Throwable) {
+            Toast.makeText(this, "请访问：$SHIZUKU_DOWNLOAD_URL", Toast.LENGTH_LONG).show()
+            appendLog("ERROR", "无法打开浏览器：${t.message}")
         }
     }
 

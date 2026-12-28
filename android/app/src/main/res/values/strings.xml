@@ -5,6 +5,8 @@
     <string name="notif_channel_name">屏幕共享截帧保活</string>
     <string name="notif_capture_running">正在为看谱打歌提供低延迟屏幕共享…</string>
     <string name="miui_security_hint">小米 / 澎湃 OS 提示：使用 Shizuku 触控注入前，请务必在「开发者选项」中同时开启「USB 调试」与「USB 调试（安全设置）」。</string>
+    <string name="shizuku_guide_hint">Shizuku 官方中文下载与无线调试激活教程：https://shizuku.rikka.app/zh-hans/download/</string>
+    <string name="btn_open_or_download_shizuku">下载 / 打开 Shizuku</string>
     <string name="btn_shizuku">授权 Shizuku</string>
     <string name="btn_overlay">悬浮窗权限</string>
     <string name="btn_notif">通知权限</string>
@@ -12,6 +14,8 @@
     <string name="hint_song">输入曲名或 music_id（如 m0075 / BIBBIDIBA）</string>
     <string name="btn_refresh_songs">刷新曲库</string>
     <string name="label_difficulty">难度：</string>
+    <string name="label_offset_ms">偏移(ms):</string>
+    <string name="label_note_speed">流速:</string>
     <string name="hint_offset_ms">偏移 (ms)</string>
     <string name="hint_note_speed">流速</string>
     <string name="btn_save_offset">存偏移</string>

@@ -81,7 +81,7 @@ android {
 
 chaquopy {
     defaultConfig {
-        version = "3.11"
+        version = "3.10"
         val customBuildPython = providers.gradleProperty("chaquopy.buildPython").orNull
         if (!customBuildPython.isNullOrBlank()) {
             buildPython(customBuildPython)

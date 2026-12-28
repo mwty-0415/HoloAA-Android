@@ -281,7 +281,7 @@ class TestAndroidM1EntryAndProject(unittest.TestCase):
             '"arm64-v8a"',
             "aidl = true",
             "viewBinding = true",
-            'version = "3.11"',
+            'version = "3.10"',
             "chaquopy.buildPython",
             "syncCorePython",
             "device/pc_win32.py",

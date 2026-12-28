@@ -78,11 +78,8 @@ class _HostAdapter:
             raise RuntimeError(f"Android 本机宿主 get_frame_size() 返回长度非法：{len(seq)}")
         return int(seq[0]), int(seq[1])
 
-    def grab_frame(self) -> tuple[Any, ...]:
-        fn = getattr(self._raw, "grab_frame", None)
-        if not callable(fn):
-            raise RuntimeError("Android 本机宿主缺少 grab_frame() 方法")
-        res = fn()
+    @staticmethod
+    def _normalize_frame_tuple(res: Any) -> tuple[Any, ...]:
         seq = res if isinstance(res, tuple) else tuple(res)
         if len(seq) == 5:
             buf, w, h, fmt, ts_raw = seq
@@ -111,8 +108,19 @@ class _HostAdapter:
             return (img, ts)
         return seq
 
+    def grab_frame(self) -> tuple[Any, ...]:
+        fn = getattr(self._raw, "grab_frame", None)
+        if not callable(fn):
+            raise RuntimeError("Android 本机宿主缺少 grab_frame() 方法")
+        return self._normalize_frame_tuple(fn())
+
     def __getattr__(self, name: str) -> Any:
-        return getattr(self._raw, name)
+        attr = getattr(self._raw, name)
+        if name == "grab_region" and callable(attr):
+            return lambda y0, y1: self._normalize_frame_tuple(attr(int(y0), int(y1)))
+        if name == "grab_rect" and callable(attr):
+            return lambda x, y, w, h: self._normalize_frame_tuple(attr(int(x), int(y), int(w), int(h)))
+        return attr
 
 
 def _wrap_host_if_needed(host: Any) -> Any:

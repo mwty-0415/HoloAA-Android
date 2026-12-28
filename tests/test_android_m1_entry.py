@@ -386,7 +386,14 @@ class TestAndroidM1EntryAndProject(unittest.TestCase):
             "package dev.holoaa.app.capture",
             "MediaProjection.Callback",
             "FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION",
-            "ImageReader.newInstance",
+            "ImageReader.newInstance(capW, capH, PixelFormat.RGBA_8888, 3)",
+            "Process.THREAD_PRIORITY_DISPLAY",
+            "frontBuffer",
+            "backBuffer",
+            "frameSeq",
+            "notifyAll()",
+            "fun grabRegion(",
+            "fun grabRect(",
             "rowStride",
             "image.close()",
             "System.nanoTime()",
@@ -408,6 +415,16 @@ class TestAndroidM1EntryAndProject(unittest.TestCase):
         ).read_text(encoding="utf-8")
         self.assertIn("package dev.holoaa.app.bridge", bridge_txt)
         self.assertIn("System.nanoTime()", bridge_txt)
+        for token in (
+            "lastRegionSeq",
+            "fun grab_region(",
+            "fun grab_rect(",
+            "ScreenCaptureService.grabRegion(",
+            "ScreenCaptureService.grabRect(",
+            "fun set_current_thread_high_priority(",
+            "THREAD_PRIORITY_URGENT_AUDIO",
+        ):
+            self.assertIn(token, bridge_txt, f"AndroidHostBridge.kt 缺少 M1.5 低延迟逻辑: {token}")
         self.assertNotIn("elapsedRealtimeNanos", bridge_txt)
         self.assertNotIn('builtins.callAttr("eval"', bridge_txt)
         self.assertNotIn("eval(", bridge_txt)
@@ -700,6 +717,45 @@ class TestAndroidM1EntryAndProject(unittest.TestCase):
             )
             adapted_nb = android_entry._wrap_host_if_needed(_NoBatchHost())
             self.assertIsNone(getattr(adapted_nb, "touch_flush_batch", None))
+            self.assertIsNone(getattr(adapted_nb, "grab_region", None))
+            self.assertIsNone(getattr(adapted_nb, "grab_rect", None))
+
+    def test_host_adapter_normalizes_grab_region_and_grab_rect_signed_int8_and_clock(self) -> None:
+        """校验 _HostAdapter 对 grab_region / grab_rect 同样执行有符号 int8 零拷贝与异常时钟域拉回。"""
+        # 3x2 RGBA=(128, 255, 10, 255) -> int8=(-128, -1, 10, -1) -> BGR=(10, 255, 128)
+        region_jarray = array.array("b", [-128, -1, 10, -1] * (3 * 2))
+        # 2x1 RGBA=(200, 129, 254, 255) -> int8=(-56, -127, -2, -1) -> BGR=(254, 129, 200)
+        rect_jarray = array.array("b", [-56, -127, -2, -1] * (2 * 1))
+        good_ts = time.perf_counter() - 0.02
+
+        _KotlinCropHost = type(
+            "AndroidHostBridge",
+            (),
+            {
+                "__module__": "dev.holoaa.app.bridge",
+                "get_frame_size": lambda self: array.array("i", [3, 4]),
+                "grab_frame": lambda self: [region_jarray, 3, 2, "RGBA", good_ts],
+                "grab_region": lambda self, y0, y1: [region_jarray, 3, 2, "RGBA", time.perf_counter() + 5000.0],
+                "grab_rect": lambda self, x, y, w, h: [rect_jarray, 2, 1, "RGBA", -10.0],
+            },
+        )
+        adapter = android_entry._wrap_host_if_needed(_KotlinCropHost())
+        src = AndroidLocalSource(adapter)
+
+        t0 = time.perf_counter()
+        reg_bgr, reg_ts = src.grab_region(1, 3)
+        rect_bgr, rect_ts = src.grab_rect(0, 0, 2, 1)
+        t1 = time.perf_counter()
+
+        self.assertEqual(reg_bgr.shape, (2, 3, 3))
+        self.assertEqual(tuple(int(v) for v in reg_bgr[0, 0]), (10, 255, 128))
+        self.assertGreaterEqual(reg_ts, t0 - 1e-3)
+        self.assertLessEqual(reg_ts, t1 + 1e-3)
+
+        self.assertEqual(rect_bgr.shape, (1, 2, 3))
+        self.assertEqual(tuple(int(v) for v in rect_bgr[0, 1]), (254, 129, 200))
+        self.assertGreaterEqual(rect_ts, t0 - 1e-3)
+        self.assertLessEqual(rect_ts, t1 + 1e-3)
 
 
 if __name__ == "__main__":

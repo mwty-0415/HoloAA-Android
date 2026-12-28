@@ -556,7 +556,7 @@ class TestAndroidLocalMilestoneM0(unittest.TestCase):
             host._frame_provider = _grab_rgba
 
             def _sim_analyze(frame_bgr: np.ndarray) -> list[_LaneAnalysis]:
-                self.assertEqual(frame_bgr.shape, (720, 1600, 3))
+                self.assertEqual(frame_bgr.shape, (player.sensor.y_bot - player.sensor.y_top, 1600, 3))
                 t_now = last_t[0]
                 metrics = [_LaneAnalysis() for _ in range(6)]
                 for t_note, l12, w12, _kind in onsets:
@@ -593,6 +593,206 @@ class TestAndroidLocalMilestoneM0(unittest.TestCase):
             self.assertEqual(len(downs), 4)
             self.assertEqual(len(ups), 4)
             self.assertGreaterEqual(len(moves), 4)
+
+    # 6b. M1.5：AndroidLocalSource.grab_region / grab_rect 直裁与回退 + ChartPlayer 异步守卫 + 非 Windows 线程提优
+    def test_android_local_grab_region_rect_async_guard_and_thread_priority(self) -> None:
+        from holodreams_auto.player.clock import raised_thread_priority
+        from holodreams_auto.player.guard import DESIGN_W, PAUSE_POS, life_bar_roi_rect, load_template
+
+        # (a) 构造 20x10 渐变 RGBA 帧：像素 (x, y) 为 RGBA=(x*10, y*20, 50, 255) -> BGR=(50, y*20, x*10)
+        w, h = 20, 10
+        rgba_full = np.zeros((h, w, 4), dtype=np.uint8)
+        for yy in range(h):
+            for xx in range(w):
+                rgba_full[yy, xx] = (xx * 10, yy * 20, 50, 255)
+        rgba_full_bytes = rgba_full.tobytes()
+
+        # 1) 回退路径：宿主仅提供 grab_frame
+        fb_host = _FakeKotlinHost(width=w, height=h)
+        fb_host._frame_provider = lambda: (rgba_full_bytes, w, h, "RGBA", 10.5)
+        src_fb = AndroidLocalSource(fb_host)
+
+        reg_fb, ts_reg_fb = src_fb.grab_region(2, 6)
+        self.assertEqual(reg_fb.shape, (4, w, 3))
+        self.assertAlmostEqual(ts_reg_fb, 10.5, places=6)
+        self.assertEqual(tuple(int(v) for v in reg_fb[0, 3]), (50, 40, 30))   # y=2, x=3
+        self.assertEqual(tuple(int(v) for v in reg_fb[3, 5]), (50, 100, 50))  # y=5, x=5
+
+        # 越界钳制
+        reg_clamp, _ = src_fb.grab_region(-10, 999)
+        self.assertEqual(reg_clamp.shape, (h, w, 3))
+
+        rect_fb, ts_rect_fb = src_fb.grab_rect(3, 2, 5, 4)
+        self.assertEqual(rect_fb.shape, (4, 5, 3))
+        self.assertAlmostEqual(ts_rect_fb, 10.5, places=6)
+        self.assertEqual(tuple(int(v) for v in rect_fb[0, 0]), (50, 40, 30))   # y=2, x=3
+        self.assertEqual(tuple(int(v) for v in rect_fb[3, 4]), (50, 100, 70))  # y=5, x=7
+
+        # 2) 直裁路径：宿主提供 grab_region / grab_rect，不触碰 grab_frame
+        direct_calls = {"region": 0, "rect": 0}
+
+        class _DirectCropHost:
+            def get_frame_size(self) -> tuple[int, int]:
+                return (w, h)
+
+            def grab_frame(self):
+                raise AssertionError("宿主支持直裁时不应退回 grab_frame()")
+
+            def grab_region(self, y0: int, y1: int):
+                direct_calls["region"] += 1
+                sub = np.ascontiguousarray(rgba_full[y0:y1, :])
+                return (sub.tobytes(), w, y1 - y0, "RGBA", 22.25)
+
+            def grab_rect(self, x: int, y: int, rw: int, rh: int):
+                direct_calls["rect"] += 1
+                sub = np.ascontiguousarray(rgba_full[y : y + rh, x : x + rw])
+                return (sub.tobytes(), rw, rh, "RGBA", 23.75)
+
+        src_dir = AndroidLocalSource(_DirectCropHost())
+        reg_d, ts_d1 = src_dir.grab_region(3, 7)
+        self.assertEqual(direct_calls["region"], 1)
+        self.assertEqual(reg_d.shape, (4, w, 3))
+        self.assertAlmostEqual(ts_d1, 22.25, places=6)
+        self.assertEqual(tuple(int(v) for v in reg_d[0, 4]), (50, 60, 40))  # y=3, x=4
+
+        rect_d, ts_d2 = src_dir.grab_rect(4, 1, 6, 3)
+        self.assertEqual(direct_calls["rect"], 1)
+        self.assertEqual(rect_d.shape, (3, 6, 3))
+        self.assertAlmostEqual(ts_d2, 23.75, places=6)
+        self.assertEqual(tuple(int(v) for v in rect_d[2, 5]), (50, 60, 90))  # y=3, x=9
+
+        # (b) raised_thread_priority 在非 Windows 平台自动调用宿主 set_current_thread_high_priority() 且异常安全
+        prio_calls = {"ok": 0, "err": 0}
+
+        class _PrioHost:
+            def set_current_thread_high_priority(self) -> bool:
+                prio_calls["ok"] += 1
+                return True
+
+        class _BadPrioHost:
+            def set_current_thread_high_priority(self) -> bool:
+                prio_calls["err"] += 1
+                raise RuntimeError("denied")
+
+        with mock.patch("holodreams_auto.player.clock.sys.platform", "linux"):
+            register_android_local_host(_PrioHost())
+            with raised_thread_priority():
+                pass
+            register_android_local_host(_BadPrioHost())
+            with raised_thread_priority():
+                pass
+        self.assertEqual(prio_calls["ok"], 1)
+        self.assertEqual(prio_calls["err"], 1)
+
+        # (c) ChartPlayer 在 AndroidLocalSource（含 grab_region + grab_rect + pause_template）上自动启用异步守卫
+        tpl = load_template()
+        self.assertIsNotNone(tpl, "仓库应存在 resource/image/play_pause.png 模板")
+        assert tpl is not None
+
+        fw, fh = 1600, 720
+        hud_bgr = np.full((fh, fw, 3), 20, dtype=np.uint8)
+        th, tw = tpl.shape[:2]
+        px = round(fw - (DESIGN_W - PAUSE_POS[0]))
+        py = PAUSE_POS[1]
+        hud_bgr[py : py + th, px : px + tw] = tpl
+        lx, ly, lw, lh = life_bar_roi_rect(fw, fh)
+        hud_bgr[ly : ly + lh, lx : lx + lw] = (235, 235, 235)
+        hud_rgba = cv2.cvtColor(hud_bgr, cv2.COLOR_BGR2RGBA)
+
+        guard_counts = {"region": 0, "rect": 0, "prio": 0}
+
+        class _AsyncGuardHost(_FakeKotlinHost):
+            def grab_frame(self):
+                return (hud_rgba.tobytes(), fw, fh, "RGBA", time.perf_counter())
+
+            def grab_region(self, y0: int, y1: int):
+                guard_counts["region"] += 1
+                time.sleep(0.008)
+                y0c = max(0, min(fh - 1, int(y0)))
+                y1c = max(y0c + 1, min(fh, int(y1)))
+                sub = np.ascontiguousarray(hud_rgba[y0c:y1c, :])
+                t_now = time.perf_counter()
+                last_t[0] = t_now
+                return (sub.tobytes(), fw, y1c - y0c, "RGBA", t_now)
+
+            def grab_rect(self, x: int, y: int, rw: int, rh: int):
+                guard_counts["rect"] += 1
+                x0 = max(0, min(fw - 1, int(x)))
+                y0 = max(0, min(fh - 1, int(y)))
+                x1 = max(x0 + 1, min(fw, x0 + max(1, int(rw))))
+                y1 = max(y0 + 1, min(fh, y0 + max(1, int(rh))))
+                sub = np.ascontiguousarray(hud_rgba[y0:y1, x0:x1])
+                return (sub.tobytes(), x1 - x0, y1 - y0, "RGBA", time.perf_counter())
+
+            def set_current_thread_high_priority(self) -> bool:
+                guard_counts["prio"] += 1
+                return True
+
+        ch = Chart(
+            music_id="m_local_async_guard",
+            difficulty="expert",
+            score_level=24,
+            measure_count=4,
+            wave_offset_s=0.0,
+            base_bpm=120.0,
+            bpms=[BpmPoint(beat=0.0, bpm=120.0, time_s=0.0)],
+            speeds=[SpeedPoint(beat=0.0, multiplier=1.0, time_s=0.0)],
+            taps=[
+                TapNote(beat=0.40, time_s=0.200, lane=0, width=2, is_flick=False),
+                TapNote(beat=0.64, time_s=0.320, lane=4, width=2, is_flick=False),
+            ],
+            slides=[],
+        )
+        last_t = [0.0]
+        ag_host = _AsyncGuardHost(width=fw, height=fh, use_batch=True)
+        register_android_local_host(ag_host)
+        cfg = Config()
+        cfg.device.backend = "android_local"
+
+        with open_android_local_device(cfg.device) as (src, touch):
+            geo = Geometry(*src.size)
+            player = ChartPlayer(
+                ch,
+                geo,
+                VisionPlayParams(),
+                TouchParams(tap_flick_lead_ms=14.0),
+                touch,
+                offset_ms=0.0,
+                note_speed=10.0,
+            )
+            true_t0 = time.perf_counter() + 0.12
+            onsets = ch.onset_notes()
+            v_px_s = player.sensor._init_v_px_ms * 1000.0
+            dt_ref_s = player.sync.dt_ref_s
+            y_ref = player.sync.y_ref
+            y_mid = player.sensor.y_mid
+            y_bot = player.sensor.y_bot
+
+            def _sim_analyze(frame_bgr: np.ndarray) -> list[_LaneAnalysis]:
+                self.assertEqual(frame_bgr.shape, (player.sensor.y_bot - player.sensor.y_top, fw, 3))
+                t_now = last_t[0]
+                metrics = [_LaneAnalysis() for _ in range(6)]
+                for t_note, l12, _w12, _kind in onsets:
+                    dt_cross = (true_t0 + t_note - dt_ref_s) - t_now
+                    bot_y = y_ref - dt_cross * v_px_s
+                    if y_mid + 4.0 <= bot_y <= y_bot - 1.0:
+                        k_lane = min(5, max(0, int(l12 // 2)))
+                        metrics[k_lane] = _LaneAnalysis(
+                            head_score=220.0,
+                            head_ok=True,
+                            bar_center_y=bot_y - 10.0,
+                            bar_bot_y=bot_y,
+                            unclipped=True,
+                        )
+                return metrics
+
+            player.sensor._analyze_crop_detailed = _sim_analyze  # type: ignore[method-assign]
+            stats = player.run(src, pause_template=tpl, max_duration_s=4.0, idle_timeout_s=3.0)
+            self.assertGreater(stats.frames, 5)
+            self.assertEqual(stats.actions_skipped_late, 0)
+            self.assertGreater(guard_counts["region"], 0)
+            self.assertGreater(guard_counts["rect"], 0, "ChartPlayer 应自动启用异步暂停/血条守卫并调用 grab_rect")
+            self.assertEqual(touch._active, {})
 
     # 7. tools/build_core_bundle.py：<1MB 确定性热更包 + 有效 manifest.json + SHA-256
     def test_build_core_bundle_under_1mb_manifest_sha256_and_deterministic(self) -> None:

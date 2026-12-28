@@ -18,6 +18,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.IBinder
+import android.os.Process
 import android.util.Log
 import android.view.WindowManager
 import androidx.core.app.NotificationCompat
@@ -40,6 +41,7 @@ class ScreenCaptureService : Service() {
         val width: Int,
         val height: Int,
         val timestampSec: Double,
+        val frameSeq: Long = 0L,
     )
 
     companion object {
@@ -57,8 +59,10 @@ class ScreenCaptureService : Service() {
         private var instance: ScreenCaptureService? = null
 
         private val frameLock = Any()
-        private var latestBuffer: ByteArray? = null
+        private var frontBuffer: ByteArray? = null
+        private var backBuffer: ByteArray? = null
         private var latestTimestampSec: Double = 0.0
+        private var frameSeq: Long = 0L
         private var captureWidth: Int = 1280
         private var captureHeight: Int = TARGET_HEIGHT
         private var displayWidth: Int = 1280
@@ -80,12 +84,80 @@ class ScreenCaptureService : Service() {
 
         fun grabLatestFrame(): FramePacket? {
             synchronized(frameLock) {
-                val buf = latestBuffer ?: return null
+                val buf = frontBuffer ?: return null
                 return FramePacket(
                     rgba = buf.copyOf(),
                     width = captureWidth,
                     height = captureHeight,
                     timestampSec = latestTimestampSec,
+                    frameSeq = frameSeq,
+                )
+            }
+        }
+
+        @Suppress("PLATFORM_CLASS_MAPPED_TO_KOTLIN")
+        fun grabRegion(y0: Int, y1: Int, afterSeq: Long = -1L, waitMs: Long = 8L): FramePacket? {
+            synchronized(frameLock) {
+                if (afterSeq >= 0L && frameSeq == afterSeq && frontBuffer != null && waitMs > 0L) {
+                    val deadlineNs = System.nanoTime() + waitMs * 1_000_000L
+                    while (frameSeq == afterSeq && instance != null) {
+                        val remNs = deadlineNs - System.nanoTime()
+                        if (remNs <= 0L) break
+                        val ms = remNs / 1_000_000L
+                        val ns = (remNs % 1_000_000L).toInt()
+                        try {
+                            (frameLock as Object).wait(ms, ns)
+                        } catch (_: InterruptedException) {
+                            Thread.currentThread().interrupt()
+                            break
+                        }
+                    }
+                }
+                val buf = frontBuffer ?: return null
+                val w = captureWidth
+                val h = captureHeight
+                if (w <= 0 || h <= 0 || buf.size < w * h * 4) return null
+                val yc0 = y0.coerceIn(0, h - 1)
+                val yc1 = y1.coerceIn(yc0 + 1, h)
+                val outH = yc1 - yc0
+                val rowBytes = w * 4
+                val out = ByteArray(outH * rowBytes)
+                System.arraycopy(buf, yc0 * rowBytes, out, 0, out.size)
+                return FramePacket(
+                    rgba = out,
+                    width = w,
+                    height = outH,
+                    timestampSec = latestTimestampSec,
+                    frameSeq = frameSeq,
+                )
+            }
+        }
+
+        fun grabRect(x: Int, y: Int, w: Int, h: Int): FramePacket? {
+            synchronized(frameLock) {
+                val buf = frontBuffer ?: return null
+                val cw = captureWidth
+                val ch = captureHeight
+                if (cw <= 0 || ch <= 0 || buf.size < cw * ch * 4) return null
+                val x0 = x.coerceIn(0, cw - 1)
+                val y0 = y.coerceIn(0, ch - 1)
+                val x1 = (x0 + w.coerceAtLeast(1)).coerceIn(x0 + 1, cw)
+                val y1 = (y0 + h.coerceAtLeast(1)).coerceIn(y0 + 1, ch)
+                val outW = x1 - x0
+                val outH = y1 - y0
+                val srcRowBytes = cw * 4
+                val dstRowBytes = outW * 4
+                val out = ByteArray(outH * dstRowBytes)
+                val xByteOff = x0 * 4
+                for (row in 0 until outH) {
+                    System.arraycopy(buf, (y0 + row) * srcRowBytes + xByteOff, out, row * dstRowBytes, dstRowBytes)
+                }
+                return FramePacket(
+                    rgba = out,
+                    width = outW,
+                    height = outH,
+                    timestampSec = latestTimestampSec,
+                    frameSeq = frameSeq,
                 )
             }
         }
@@ -112,7 +184,6 @@ class ScreenCaptureService : Service() {
     private var imageReader: ImageReader? = null
     private var captureThread: HandlerThread? = null
     private var captureHandler: Handler? = null
-    private var scratchBuffer: ByteArray? = null
 
     private val projectionCallback = object : MediaProjection.Callback() {
         override fun onStop() {
@@ -199,17 +270,19 @@ class ScreenCaptureService : Service() {
         val capH = capSize.second
         val densityDpi = resources.displayMetrics.densityDpi
 
+        val totalBytes = capW * capH * 4
         synchronized(frameLock) {
             displayWidth = dispW
             displayHeight = dispH
             captureWidth = capW
             captureHeight = capH
-            latestBuffer = null
+            frontBuffer = null
+            backBuffer = ByteArray(totalBytes)
             latestTimestampSec = 0.0
+            frameSeq = 0L
         }
-        scratchBuffer = ByteArray(capW * capH * 4)
 
-        val thread = HandlerThread("HoloAACaptureThread").apply { start() }
+        val thread = HandlerThread("HoloAACaptureThread", Process.THREAD_PRIORITY_DISPLAY).apply { start() }
         val handler = Handler(thread.looper)
         captureThread = thread
         captureHandler = handler
@@ -225,7 +298,8 @@ class ScreenCaptureService : Service() {
         mediaProjection = mp
         mp.registerCallback(projectionCallback, handler)
 
-        val reader = ImageReader.newInstance(capW, capH, PixelFormat.RGBA_8888, 2)
+        val reader = ImageReader.newInstance(capW, capH, PixelFormat.RGBA_8888, 3)
+        @Suppress("PLATFORM_CLASS_MAPPED_TO_KOTLIN")
         reader.setOnImageAvailableListener({ r ->
             val image = r.acquireLatestImage() ?: return@setOnImageAvailableListener
             try {
@@ -234,27 +308,29 @@ class ScreenCaptureService : Service() {
                 val pixelStride = plane.pixelStride
                 val rowStride = plane.rowStride
                 val rowBytes = capW * pixelStride
-                val totalBytes = capW * capH * 4
-                val scratch = scratchBuffer?.takeIf { it.size == totalBytes } ?: ByteArray(totalBytes).also {
-                    scratchBuffer = it
-                }
+                val writeBuf = synchronized(frameLock) {
+                    backBuffer?.takeIf { it.size == totalBytes }
+                } ?: ByteArray(totalBytes)
 
                 if (pixelStride == 4 && rowStride == rowBytes) {
                     buffer.rewind()
-                    buffer.get(scratch, 0, totalBytes)
+                    buffer.get(writeBuf, 0, totalBytes)
                 } else {
                     for (row in 0 until capH) {
                         buffer.position(row * rowStride)
-                        buffer.get(scratch, row * rowBytes, rowBytes)
+                        buffer.get(writeBuf, row * rowBytes, rowBytes)
                     }
                 }
                 val tsSec = System.nanoTime() / 1_000_000_000.0
                 synchronized(frameLock) {
-                    val dst = latestBuffer?.takeIf { it.size == totalBytes } ?: ByteArray(totalBytes).also {
-                        latestBuffer = it
+                    if (captureWidth == capW && captureHeight == capH) {
+                        val prevFront = frontBuffer
+                        frontBuffer = writeBuf
+                        backBuffer = if (prevFront != null && prevFront.size == totalBytes) prevFront else null
+                        latestTimestampSec = tsSec
+                        frameSeq += 1L
+                        (frameLock as Object).notifyAll()
                     }
-                    System.arraycopy(scratch, 0, dst, 0, totalBytes)
-                    latestTimestampSec = tsSec
                 }
             } catch (t: Throwable) {
                 Log.w(TAG, "读取 ImageReader 帧异常: ${t.message}")
@@ -278,8 +354,12 @@ class ScreenCaptureService : Service() {
         Log.i(TAG, "MediaProjection 截帧已启动: capture=${capW}x${capH}, display=${dispW}x${dispH}")
     }
 
+    @Suppress("PLATFORM_CLASS_MAPPED_TO_KOTLIN")
     private fun teardownProjection() {
         instance = null
+        synchronized(frameLock) {
+            (frameLock as Object).notifyAll()
+        }
         try {
             virtualDisplay?.release()
         } catch (_: Throwable) {

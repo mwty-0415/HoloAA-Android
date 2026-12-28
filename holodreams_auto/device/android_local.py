@@ -119,13 +119,10 @@ class AndroidLocalSource:
             raise RuntimeError(f"Android 本机宿主画面尺寸非法：{w}x{h}")
         return w, h
 
-    def grab(self) -> tuple[np.ndarray, float]:
-        fn = getattr(self._host, "grab_frame", None)
-        if not callable(fn):
-            raise RuntimeError("Android 本机宿主缺少 grab_frame() 方法")
-        raw = fn()
+    @staticmethod
+    def _decode_frame_tuple(raw: Any, *, source_name: str = "grab_frame") -> tuple[np.ndarray, float]:
         if not isinstance(raw, (tuple, list)):
-            raise RuntimeError(f"Android 本机宿主 grab_frame() 返回非元组：{type(raw).__name__}")
+            raise RuntimeError(f"Android 本机宿主 {source_name}() 返回非元组：{type(raw).__name__}")
 
         if len(raw) == 5:
             buf, w_raw, h_raw, fmt_raw, ts_raw = raw
@@ -197,7 +194,35 @@ class AndroidLocalSource:
                 ts = time.perf_counter()
             return np.ascontiguousarray(img_raw, dtype=np.uint8), ts
 
-        raise RuntimeError(f"Android 本机宿主 grab_frame() 仅支持 2 元组或 5 元组，实际长度={len(raw)}")
+        raise RuntimeError(f"Android 本机宿主 {source_name}() 仅支持 2 元组或 5 元组，实际长度={len(raw)}")
+
+    def grab(self) -> tuple[np.ndarray, float]:
+        fn = getattr(self._host, "grab_frame", None)
+        if not callable(fn):
+            raise RuntimeError("Android 本机宿主缺少 grab_frame() 方法")
+        return self._decode_frame_tuple(fn(), source_name="grab_frame")
+
+    def grab_region(self, y0: int, y1: int) -> tuple[np.ndarray, float]:
+        fn = getattr(self._host, "grab_region", None)
+        if callable(fn):
+            return self._decode_frame_tuple(fn(int(y0), int(y1)), source_name="grab_region")
+        frame, ts = self.grab()
+        h = frame.shape[0]
+        y0c = max(0, min(h - 1, int(y0)))
+        y1c = max(y0c + 1, min(h, int(y1)))
+        return np.ascontiguousarray(frame[y0c:y1c]), ts
+
+    def grab_rect(self, x: int, y: int, w: int, h: int) -> tuple[np.ndarray, float]:
+        fn = getattr(self._host, "grab_rect", None)
+        if callable(fn):
+            return self._decode_frame_tuple(fn(int(x), int(y), int(w), int(h)), source_name="grab_rect")
+        frame, ts = self.grab()
+        fh, fw = frame.shape[:2]
+        x0 = max(0, min(fw - 1, int(x)))
+        y0 = max(0, min(fh - 1, int(y)))
+        x1 = max(x0 + 1, min(fw, x0 + max(1, int(w))))
+        y1 = max(y0 + 1, min(fh, y0 + max(1, int(h))))
+        return np.ascontiguousarray(frame[y0:y1, x0:x1]), ts
 
 
 # ---------------------------------------------------------------------------

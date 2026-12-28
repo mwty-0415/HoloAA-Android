@@ -28,8 +28,17 @@ def high_resolution_timer(period_ms: int = 1):
 
 @contextlib.contextmanager
 def raised_thread_priority():
-    """在上下文内把当前线程设为最高优先级（THREAD_PRIORITY_TIME_CRITICAL，仅 Windows 生效），退出时恢复。"""
+    """在上下文内把当前线程设为最高优先级（Windows 为 THREAD_PRIORITY_TIME_CRITICAL；Android 本机通过宿主提优），退出时恢复。"""
     if sys.platform != "win32":
+        try:
+            from ..device.android_local import get_android_local_host
+
+            host = get_android_local_host()
+            raise_fn = getattr(host, "set_current_thread_high_priority", None) if host is not None else None
+            if callable(raise_fn):
+                raise_fn()
+        except Exception:
+            pass
         yield
         return
     kernel32 = ctypes.WinDLL("kernel32")

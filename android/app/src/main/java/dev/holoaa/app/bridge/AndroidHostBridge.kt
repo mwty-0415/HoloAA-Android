@@ -1,6 +1,7 @@
 package dev.holoaa.app.bridge
 
 import android.content.Context
+import android.os.Process
 import android.util.Log
 import com.chaquo.python.Python
 import com.chaquo.python.android.AndroidPlatform
@@ -46,6 +47,9 @@ class AndroidHostBridge(
     @Volatile
     private var runtimeInitialized = false
 
+    @Volatile
+    private var lastRegionSeq: Long = -1L
+
     fun ensurePythonStarted(): Python {
         if (!Python.isStarted()) {
             Python.start(AndroidPlatform(appContext))
@@ -76,6 +80,7 @@ class AndroidHostBridge(
         listener: LogListener?,
     ): String {
         if (!runtimeInitialized) ensureRuntimeInitialized()
+        lastRegionSeq = -1L
         touchClient.ensureBound(2500L)
         val py = ensurePythonStarted()
         val entry = py.getModule(ENTRY_MODULE)
@@ -141,6 +146,51 @@ class AndroidHostBridge(
         val blank = ByteArray(w * h * 4)
         val ts = System.nanoTime() / 1_000_000_000.0
         return arrayOf(blank, w, h, "RGBA", ts)
+    }
+
+    @Suppress("FunctionName")
+    fun grab_region(y0: Int, y1: Int): Array<Any> {
+        val pkt = ScreenCaptureService.grabRegion(y0, y1, afterSeq = lastRegionSeq, waitMs = 8L)
+        if (pkt != null) {
+            lastRegionSeq = pkt.frameSeq
+            return arrayOf(pkt.rgba, pkt.width, pkt.height, "RGBA", pkt.timestampSec)
+        }
+        val (w, h) = ScreenCaptureService.getFrameSize()
+        val yc0 = y0.coerceIn(0, (h - 1).coerceAtLeast(0))
+        val yc1 = y1.coerceIn(yc0 + 1, h.coerceAtLeast(1))
+        val outH = (yc1 - yc0).coerceAtLeast(1)
+        val blank = ByteArray(w * outH * 4)
+        val ts = System.nanoTime() / 1_000_000_000.0
+        return arrayOf(blank, w, outH, "RGBA", ts)
+    }
+
+    @Suppress("FunctionName")
+    fun grab_rect(x: Int, y: Int, w: Int, h: Int): Array<Any> {
+        val pkt = ScreenCaptureService.grabRect(x, y, w, h)
+        if (pkt != null) {
+            return arrayOf(pkt.rgba, pkt.width, pkt.height, "RGBA", pkt.timestampSec)
+        }
+        val (cw, ch) = ScreenCaptureService.getFrameSize()
+        val x0 = x.coerceIn(0, (cw - 1).coerceAtLeast(0))
+        val y0 = y.coerceIn(0, (ch - 1).coerceAtLeast(0))
+        val x1 = (x0 + w.coerceAtLeast(1)).coerceIn(x0 + 1, cw.coerceAtLeast(1))
+        val y1 = (y0 + h.coerceAtLeast(1)).coerceIn(y0 + 1, ch.coerceAtLeast(1))
+        val outW = (x1 - x0).coerceAtLeast(1)
+        val outH = (y1 - y0).coerceAtLeast(1)
+        val blank = ByteArray(outW * outH * 4)
+        val ts = System.nanoTime() / 1_000_000_000.0
+        return arrayOf(blank, outW, outH, "RGBA", ts)
+    }
+
+    @Suppress("FunctionName")
+    fun set_current_thread_high_priority(): Boolean {
+        return try {
+            Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
+            true
+        } catch (t: Throwable) {
+            Log.w(TAG, "提升打歌线程优先级失败（忽略）: ${t.message}")
+            false
+        }
     }
 
     @Suppress("FunctionName")

@@ -230,6 +230,17 @@ def parse_totals(items: list[OcrItem], screen_w: float = 1280.0) -> ResultCounts
     combo = rows["combo"][-1] if rows.get("combo") else None
     if combo is None and "combo" in labels:
         combo = _below_number(labels["combo"], items, max_dy=65.0, max_dx=160.0)
+    # 物理防误读：COMBO == PERFECT 且 GREAT/GOOD/MISS 均为 0 时，物理上 BAD 必断连，不可能出现 1..9 的 BAD
+    if (
+        counts.get("perfect", 0) > 0
+        and combo is not None
+        and combo == counts["perfect"]
+        and counts.get("great", 0) == 0
+        and counts.get("good", 0) == 0
+        and counts.get("miss", 0) == 0
+        and 0 < counts.get("bad", 0) <= 9
+    ):
+        counts["bad"] = 0
     auto_c = rows["auto"][0] if rows.get("auto") else None
     return ResultCounts(counts=counts, fast={}, slow={}, score=score, combo=combo, auto_count=auto_c)
 

@@ -489,31 +489,40 @@ class VisualSync:
             first_t = self.state.t0 + self._early_clusters[0][0]
             second_t = self.state.t0 + self._early_clusters[1][0]
             timeout_t = max(second_t + 0.25, first_t + 0.65)
-            # 稀疏长条开局宽容保护（如 m0342 We are GAMERS !!!!：第 0 簇长条 1.364s、第 1 簇孤立宽滑键 2.727s、第 2 簇密集流 4.773s）：
-            # 若第 0 簇为长条且第 0->1 簇间距 >= 1.0s，且自锁定以来不存在任何与当前 t0 冲突的非长条观测，
-            # 则放宽超时至覆盖第 2 簇，避免第 1 簇单颗漏检误杀已锁准的 t0
-            if (
-                len(self._early_clusters) >= 3
-                and self._early_clusters[0][2] in ("hold", "hold_start")
-                and (self._early_clusters[1][0] - self._early_clusters[0][0]) >= 1.0
-                and (self._early_clusters[2][0] - self._early_clusters[1][0]) >= 0.8
-            ):
-                has_conflict = False
-                for ob in self._early_obs:
-                    if ob.t_detect < self.state.lock_time_s or ob.is_hold:
-                        continue
-                    ct_est = ob.t_arrive - self.state.t0
-                    if self._is_in_active_slide(ct_est, lane=ob.lane):
-                        continue
-                    matched_any = any(
-                        abs(ob.t_arrive - (self.state.t0 + c_t)) <= self.lock_tol_s
-                        for c_t, _ks, _ck in self._early_clusters
-                    )
-                    if not matched_any:
-                        has_conflict = True
-                        break
-                if not has_conflict:
-                    timeout_t = max(timeout_t, self.state.t0 + self._early_clusters[2][0] + 0.25)
+            # 稀疏开局宽容保护：
+            # 1) 稀疏长条开局（如 m0342 We are GAMERS !!!!：第 0 簇长条 1.364s、第 1 簇孤立宽滑键 2.727s、第 2 簇密集流 4.773s）；
+            # 2) 稀疏主线 Tap 开局（如 m0136 Color Rise Harmony [EASY]：第 0 簇 1.395s tap、第 1 簇 2.791s tap、第 2 簇 5.581s tap）：
+            #    仅当来自真实主线插值观测（非高位早锁/非兜底锁）且 (c1-c0)>=1.0、(c2-c1)>=0.8、(c2-c0)<=5.0 且自锁定以来 0 冲突观测时，
+            #    放宽超时至覆盖第 2 簇，避免第 1 簇单次漏检误杀已锁准的 t0
+            if len(self._early_clusters) >= 3:
+                c0_t = self._early_clusters[0][0]
+                c1_t = self._early_clusters[1][0]
+                c2_t = self._early_clusters[2][0]
+                sparse_gap_ok = (c1_t - c0_t) >= 1.0 and (c2_t - c1_t) >= 0.8
+                is_sparse_hold = self._early_clusters[0][2] in ("hold", "hold_start") and sparse_gap_ok
+                is_sparse_tap = (
+                    sparse_gap_ok
+                    and (c2_t - c0_t) <= 5.0
+                    and (not self._provisional_is_early)
+                    and (not self._provisional_is_fallback)
+                )
+                if is_sparse_hold or is_sparse_tap:
+                    has_conflict = False
+                    for ob in self._early_obs:
+                        if ob.t_detect < self.state.lock_time_s or ob.is_hold:
+                            continue
+                        ct_est = ob.t_arrive - self.state.t0
+                        if self._is_in_active_slide(ct_est, lane=ob.lane):
+                            continue
+                        matched_any = any(
+                            abs(ob.t_arrive - (self.state.t0 + c_t)) <= self.lock_tol_s
+                            for c_t, _ks, _ck in self._early_clusters
+                        )
+                        if not matched_any:
+                            has_conflict = True
+                            break
+                    if not has_conflict:
+                        timeout_t = max(timeout_t, self.state.t0 + c2_t + 0.25)
             if t_frame > timeout_t and len(self._confirm_cluster_ids) < 2:
                 has_recent_stream = bool(
                     self.observations and (t_frame - self.observations[-1].t_detect) <= 0.45

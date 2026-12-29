@@ -267,12 +267,15 @@ class FloatingControlService : Service() {
                 }.start()
             }
 
-            "target_score", "clear_boost", "ap_s" -> {
+            "target_score", "clear_boost", "ap_s", "daily", "multi_grade", "multi_party" -> {
                 isPlaying = true
                 updateUiTexts()
                 txtStatusLine?.text = when (taskMode) {
                     "target_score" -> "启动目标刷分中…"
                     "clear_boost" -> "启动自动清体力中…"
+                    "daily" -> "启动一键日常（0 钻石保护）…"
+                    "multi_grade" -> "启动共同演出·公开匹配中…"
+                    "multi_party" -> "启动共同演出·派对房中…"
                     else -> "启动自动补 AP/S 中…"
                 }
                 Thread {

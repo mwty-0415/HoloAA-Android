@@ -47,6 +47,7 @@ from .device.android_local import (
 )
 from .device.ppocr_onnx import PpOcrOnnxEngine, _as_uint8_array
 from .geometry import Geometry
+from .nav.daily import DAILY_JOBS
 from .nav.song_detect import detect_song_and_difficulty_from_ocr
 from .player.chart import (
     Chart,
@@ -66,7 +67,7 @@ logger = logging.getLogger(__name__)
 
 APK_API_VERSION = 1
 _VALID_DIFFICULTIES = frozenset(("easy", "normal", "hard", "expert"))
-_VALID_AUTO_MODES = frozenset(("target_score", "clear_boost", "ap_s"))
+_VALID_AUTO_MODES = frozenset(("target_score", "clear_boost", "ap_s", "daily", "multi_grade", "multi_party"))
 _VALID_AP_S_TARGETS = frozenset(("both", "ap", "s"))
 
 _STATE_LOCK = threading.RLock()
@@ -893,7 +894,7 @@ def start_standalone_play(
 
 
 def start_auto_task(task_json: str, log_callback: Any = None) -> str:
-    """在后台守护线程启动 M2-A2 全自动挂机任务（target_score / clear_boost / ap_s），返回 JSON。"""
+    """在后台守护线程启动全自动挂机任务（target_score / clear_boost / ap_s / daily / multi_grade / multi_party），返回 JSON。"""
     global _worker_thread, _running, _current_mode, _current_song, _current_difficulty
     global _current_offset_ms, _current_note_speed, _active_touch
 
@@ -931,8 +932,28 @@ def start_auto_task(task_json: str, log_callback: Any = None) -> str:
 
     song_val = str(data.get("song", "") or "").strip() or None
     diff_val = str(data.get("difficulty", base_diff) or base_diff).strip().lower()
-    if mode in ("target_score", "clear_boost") and diff_val not in _VALID_DIFFICULTIES:
+    if mode in ("target_score", "clear_boost", "multi_grade", "multi_party") and diff_val not in _VALID_DIFFICULTIES:
         return json.dumps({"ok": False, "error": f"不支持的难度：{diff_val!r}"}, ensure_ascii=False)
+
+    daily_jobs: list[str] = []
+    if mode == "daily":
+        raw_jobs = data.get("daily_jobs", None)
+        if raw_jobs is None:
+            daily_jobs = list(DAILY_JOBS.keys())
+        elif isinstance(raw_jobs, str):
+            daily_jobs = [part.strip().lower() for part in raw_jobs.split(",") if part.strip()]
+        elif isinstance(raw_jobs, (list, tuple)):
+            daily_jobs = [str(item or "").strip().lower() for item in raw_jobs if str(item or "").strip()]
+        else:
+            return json.dumps({"ok": False, "error": "daily_jobs 参数必须为列表或逗号分隔字符串"}, ensure_ascii=False)
+        if not daily_jobs:
+            return json.dumps({"ok": False, "error": "请至少选择 1 项日常任务"}, ensure_ascii=False)
+        unknown_jobs = [j for j in daily_jobs if j not in DAILY_JOBS]
+        if unknown_jobs:
+            return json.dumps(
+                {"ok": False, "error": f"包含未知日常项目：{', '.join(unknown_jobs)}"},
+                ensure_ascii=False,
+            )
 
     target_score_val = 0
     if mode == "target_score":
@@ -977,6 +998,7 @@ def start_auto_task(task_json: str, log_callback: Any = None) -> str:
         lb_cost = 0
 
     clear_boost_flag = True if mode == "clear_boost" else bool(data.get("clear_boost", False))
+    live_mode_val = mode if mode in ("multi_grade", "multi_party") else "solo"
 
     with _STATE_LOCK:
         if _running and _worker_thread is not None and _worker_thread.is_alive():
@@ -1004,7 +1026,7 @@ def start_auto_task(task_json: str, log_callback: Any = None) -> str:
         run_cfg.game.play_method = "chart"
         run_cfg.game.note_speed = spd_val
         run_cfg.game.difficulty = diff_val
-        run_cfg.game.live_mode = "solo"
+        run_cfg.game.live_mode = live_mode_val
         run_cfg.game.lb_auto = lb_auto
         run_cfg.game.lb_cost = lb_cost
         run_cfg.loop.auto_live = False
@@ -1025,6 +1047,9 @@ def start_auto_task(task_json: str, log_callback: Any = None) -> str:
             "target_score": f"目标刷分（目标={target_score_val:,}）",
             "clear_boost": "自动清体力",
             "ap_s": f"自动补 AP/S（目标={ap_s_target}, 难度={ap_s_diffs}）",
+            "daily": f"一键日常（{len(daily_jobs)} 项，0 钻石保护）",
+            "multi_grade": f"共同演出·公开匹配（难度={diff_val.upper()}）",
+            "multi_party": f"共同演出·派对房（难度={diff_val.upper()}，含退房保护）",
         }
 
         def _worker() -> None:
@@ -1043,23 +1068,39 @@ def start_auto_task(task_json: str, log_callback: Any = None) -> str:
                     touch_ref = touch
                     with _STATE_LOCK:
                         _active_touch = touch
-                    store = RecordStore(data_dir)
+                    store = RecordStore(str(data_dir))
                     nav = make_navigator(run_cfg, src, touch, ocr=ocr, stop=stop_ev, store=store)
-                    session = PlaySession(
-                        run_cfg,
-                        src,
-                        touch,
-                        learned_offset_ms=store.learned_offset_ms,
-                        humanizer=nav.humanizer,
-                    )
-                    runner = Runner(run_cfg, nav, session, store, stop=stop_ev)
-                    completed = runner.run()
-                    extra = f" | {runner.last_ap_s_summary}" if getattr(runner, "last_ap_s_summary", "") else ""
-                    _emit_log(
-                        log_callback,
-                        "INFO",
-                        f"全自动任务已完成（{mode}）：共完成 {completed} 局{extra}",
-                    )
+                    if mode == "daily":
+                        nav.go_home(timeout_s=90.0)
+                        failed = nav.run_daily(daily_jobs)
+                        if failed:
+                            _emit_log(
+                                log_callback,
+                                "WARNING",
+                                f"一键日常已完成（部分失败：{', '.join(failed)}）",
+                            )
+                        else:
+                            _emit_log(
+                                log_callback,
+                                "INFO",
+                                f"一键日常已全部完成（共 {len(daily_jobs)} 项）",
+                            )
+                    else:
+                        session = PlaySession(
+                            run_cfg,
+                            src,
+                            touch,
+                            learned_offset_ms=store.learned_offset_ms,
+                            humanizer=nav.humanizer,
+                        )
+                        runner = Runner(run_cfg, nav, session, store, stop=stop_ev)
+                        completed = runner.run()
+                        extra = f" | {runner.last_ap_s_summary}" if getattr(runner, "last_ap_s_summary", "") else ""
+                        _emit_log(
+                            log_callback,
+                            "INFO",
+                            f"全自动任务已完成（{mode}）：共完成 {completed} 局{extra}",
+                        )
             except Exception as exc:
                 _emit_log(log_callback, "ERROR", f"全自动任务异常中断（{mode}）：{exc}")
             finally:
@@ -1084,11 +1125,13 @@ def start_auto_task(task_json: str, log_callback: Any = None) -> str:
         {
             "ok": True,
             "mode": mode,
+            "live_mode": live_mode_val,
             "difficulty": diff_val,
             "offset_ms": off_val,
             "note_speed": spd_val,
             "target_score": target_score_val,
             "clear_boost": clear_boost_flag,
+            **({"daily_jobs": daily_jobs} if mode == "daily" else {}),
         },
         ensure_ascii=False,
     )

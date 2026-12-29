@@ -34,8 +34,17 @@ from .config import Config
 from .context import SetupError, open_device, open_ocr
 from .device.base import hidden_subprocess_kwargs
 from .nav.daily import BTN_PARK_DIALOG, BTN_TOP_CLOSE, has_confirm, home_icon
-from .nav.navigator import IN_GAME_SCREENS, GameNavigator
-from .nav.screens import Rect, Screen, _compact, center, classify, find, in_roi, loading
+from .nav.navigator import (
+    BTN_DOWNLOAD_OK,
+    DATE_CHANGE_OK_ROI,
+    DESIGN_H,
+    DESIGN_W,
+    DOWNLOAD_OK_ROI,
+    IN_GAME_SCREENS,
+    GameNavigator,
+)
+from .nav.screens import Rect, Screen, _compact, center, classify, find, in_roi, is_safe_cyan_banner_ok, loading, looks_like_date_change_banner
+from .runner import DateChangeRelogin
 
 logger = logging.getLogger(__name__)
 
@@ -113,33 +122,6 @@ _LEVER_CASINO_CHOICE = ("切换为赌场", "赌场区", "赌场", "casino", "カ
 _LEVER_GAME_CHOICE = ("切换为游戏", "游戏区", "街机区", "gamearea", "arcadearea", "ゲームエリア", "게임구역")
 _LEVER_CANCEL_CHOICE = ("不进行更改", "不更改", "取消", "donotchange", "cancel", "変更しない", "변경하지")
 _CAPSULE_GACHA_PILLS = ("旋转操纵杆", "转操纵杆", "扭蛋明猩", "道具扭蛋", "胶囊扭蛋", "抽奖", "扭蛋", "胶囊", "操纵杆", "kaela", "capsule", "gacha", "turnlever", "spinlever", "ガチャ", "回す", "뽑기")
-_CAPSULE_WALK_PATH: tuple[tuple[int, int, float], ...] = (
-    # 1) 扭蛋明猩传送点正前方 1 号机
-    (0, -80, 0.50),
-    (0, -80, 0.50),
-    # 2) 若正前方被 NPC/玩家占用，先略退避开前方箱子，再左移靠近偏左 2 号机
-    (0, 80, 0.55),
-    (-85, 0, 0.55),
-    (-85, 0, 0.55),
-    (0, -80, 0.50),
-    (0, -80, 0.50),
-    (0, -80, 0.50),
-    (-75, -50, 0.45),
-    (75, -50, 0.45),
-)
-# 若正前/偏左两台均未触发，改由扭蛋明猩上方「夹萝卜机」传送后向右后方(S+D)穿过空地前往背侧 3 号扭蛋机
-_CLAW_TO_CAPSULE_WALK_PATH: tuple[tuple[int, int, float], ...] = (
-    (80, 80, 0.60),
-    (80, 80, 0.60),
-    (80, 80, 0.60),
-    (80, 80, 0.60),
-    (85, 0, 0.50),
-    (0, 80, 0.50),
-    (80, 80, 0.55),
-    (80, 80, 0.55),
-    (-75, 45, 0.50),
-    (75, -45, 0.50),
-)
 _FISHING_PARK_PILLS = ("钓鱼", "开始钓鱼", "钓场", "抛竿", "投竿", "垂钓", "游玩", "开始", "fish", "cast", "play", "start", "talk", "对话")
 _FISHING_READY_TOKENS = (
     "钓鱼", "钓场", "鱼饵", "抛竿", "投竿", "垂钓", "钓竿", "图鉴",
@@ -227,7 +209,11 @@ def _isolated_upstream(upstream_dir: Path) -> Iterator[None]:
 
 
 def launch_upstream_minigame_ui(kind: str) -> subprocess.Popen:
-    """独立子进程打开原版 Fluent 桌面工具（仅适用 Windows Steam PC 版）。"""
+    """独立子进程打开原版 Fluent/求解器桌面工具（仅适用 Windows Steam PC 版）。"""
+    if kind == "puka_fight":
+        from .portal_minigames import launch_puka_solver_ui
+
+        return launch_puka_solver_ui()
     targets = {
         "high_low": HIGH_LOW_DIR / "main_ui.py",
         "fishing": FISHING_DIR / "gui.py",
@@ -928,6 +914,8 @@ def toggle_arcade_play_area(
     *,
     target_zone: str = "toggle",
     timeout_s: float = 45.0,
+    skip_navigate: bool = False,
+    out_info: dict[str, Any] | None = None,
 ) -> bool:
     """前往电玩巨蛋城「大厅 → 切换操纵杆」拉动操纵杆切换游玩区域。
 
@@ -935,12 +923,13 @@ def toggle_arcade_play_area(
     - ``"casino"``：确保切换为赌场区（若当前已是赌场区则点「不进行更改」直接返回 True）；
     - ``"game"``：确保切换为游戏区（若当前已是游戏区则点「不进行更改」直接返回 True）；
     - ``"toggle"``：无条件切换到另一个区域。
+    当 ``skip_navigate=True`` 时，跳过地图传送直接原地操作眼前的「切换操纵杆」。
     """
-    _navigate_via_map(nav, "arcade_lever", allow_zone_switch=False)
-    if nav.stop.is_set():
-        return False
-
-    _wait_park_home(nav, timeout_s=26.0)
+    if not skip_navigate:
+        _navigate_via_map(nav, "arcade_lever", allow_zone_switch=False)
+        if nav.stop.is_set():
+            return False
+        _wait_park_home(nav, timeout_s=26.0)
     deadline = time.monotonic() + timeout_s
     opened_menu = False
     confirmed_switch = False
@@ -984,6 +973,9 @@ def toggle_arcade_play_area(
 
             if already_ok:
                 logger.info("电玩巨蛋城：当前已处于目标区域（%s），无需重复切换", target_zone)
+                if out_info is not None:
+                    out_info["already_ok"] = True
+                    out_info["switched"] = False
                 if cancel_pill is not None:
                     nav.tap((max(950, round(center(cancel_pill)[0])), round(center(cancel_pill)[1])), "切换操纵杆·不进行更改")
                     nav._sleep(0.8)
@@ -1025,6 +1017,9 @@ def toggle_arcade_play_area(
                 calm += 1
                 if (saw_cutscene and calm >= 1) or calm >= 4:
                     logger.info("电玩巨蛋城：已完成「切换操纵杆」游玩区域切换（目标=%s）", target_zone)
+                    if out_info is not None:
+                        out_info["already_ok"] = False
+                        out_info["switched"] = True
                     return True
                 nav._sleep(1.0)
                 continue
@@ -1054,6 +1049,9 @@ def toggle_arcade_play_area(
 
     if confirmed_switch:
         logger.info("电玩巨蛋城：已触发「切换操纵杆」，返回主界面")
+        if out_info is not None:
+            out_info["already_ok"] = False
+            out_info["switched"] = True
         nav.go_home(timeout_s=20.0)
         return True
     logger.warning("电玩巨蛋城：未能在限时内触发「切换操纵杆」")
@@ -1072,7 +1070,16 @@ def run_arcade_capsule_gacha(
     返回 ``(实际完成抽奖次数, 今日次数是否已耗尽)``；严格禁止任何红/蓝钻石消耗。
     """
     logger.info("扭蛋明猩：正在通过地图前往电玩巨蛋城游戏区域...")
-    _navigate_via_map(nav, "capsule_gacha", allow_zone_switch=True)
+    date_relogins = 0
+    for _ in range(3):
+        try:
+            _navigate_via_map(nav, "capsule_gacha", allow_zone_switch=True)
+            break
+        except DateChangeRelogin:
+            if nav.stop.is_set() or date_relogins >= 2:
+                raise
+            date_relogins += 1
+            logger.info("扭蛋明猩：前往途中遇到跨日重登，重新前往电玩巨蛋城游戏区域（%d/2）...", date_relogins)
     if nav.stop.is_set():
         return 0, False
 
@@ -1080,19 +1087,57 @@ def run_arcade_capsule_gacha(
     exhausted = False
     entered_game_area = True
     try:
+        from .nav.park_mover import CapsuleNavController
+
         _wait_park_home(nav, timeout_s=26.0)
         logger.info("扭蛋明猩：已抵达扭蛋机附近，正在靠近寻找「旋转操纵杆」...")
         deadline = time.monotonic() + timeout_s
-        active_walk_path = _CAPSULE_WALK_PATH
+        capsule_nav = CapsuleNavController()
+        capsule_nav.reset_for_gacha(getattr(nav, "_frame", None))
         walk_steps = 0
+        tried_left_backup = False
         tried_claw_backup = False
         pending_draw = False
         pending_since = 0.0
         interacted = False
+        interacted_at = 0.0
+        interacted_home_streak = 0
         idle_home = 0
 
+        def _reteleport_for_next_draw(*, allow_zone_switch: bool = False) -> None:
+            nonlocal walk_steps, interacted, interacted_at, interacted_home_streak
+            nonlocal tried_left_backup, tried_claw_backup, pending_draw, idle_home, deadline
+            logger.info("扭蛋明猩：准备第 %d/%d 次抽奖，重新传送至扭蛋明猩重置位置...", draws + 1, max_draws)
+            _navigate_via_map(nav, "capsule_gacha", allow_zone_switch=allow_zone_switch)
+            if nav.stop.is_set():
+                return
+            _wait_park_home(nav, timeout_s=26.0)
+            capsule_nav.reset_for_gacha(getattr(nav, "_frame", None))
+            walk_steps = capsule_nav.total_walk_steps
+            interacted = False
+            interacted_at = 0.0
+            interacted_home_streak = 0
+            pending_draw = False
+            tried_left_backup = False
+            tried_claw_backup = False
+            idle_home = 0
+            deadline = max(deadline, time.monotonic() + 90.0)
+
         while time.monotonic() < deadline and not nav.stop.is_set() and draws < max_draws:
-            screen, items = nav.look(still_ok=True)
+            try:
+                screen, items = nav.look(still_ok=True)
+            except DateChangeRelogin:
+                if nav.stop.is_set() or date_relogins >= 2:
+                    raise
+                date_relogins += 1
+                logger.info(
+                    "扭蛋明猩：检测到跨日重登，重新前往游戏区域扭蛋明猩继续剩余抽奖（第 %d/2 次，已完成 %d/%d 次）...",
+                    date_relogins,
+                    draws,
+                    max_draws,
+                )
+                _reteleport_for_next_draw(allow_zone_switch=True)
+                continue
             full_txt = "".join(_compact(it.text) for it in items).lower()
 
             # 绝对钻石安全护栏：出现任何红/蓝钻石、付费、购买字样立即取消退出
@@ -1103,20 +1148,40 @@ def run_arcade_capsule_gacha(
                 nav._sleep(0.8)
                 break
 
-            # 奖励结算弹窗 / 跳过动画：确认完成一次抽奖
-            if screen is Screen.REWARD or (
-                not has_confirm(items)
-                and any(find(items, t) is not None for t in ("获得奖励", "获取奖励", "GET!"))
+            # 奖励结算弹窗 / 跳过动画：确认完成一次抽奖（兼容 PC 端奖励框被识为无取消键的 Screen.POPUP/OK_POPUP）
+            is_pending_reward_popup = (
+                pending_draw
+                and screen in (Screen.POPUP, Screen.OK_POPUP)
+                and find(items, "取消") is None
+                and find(items, "算了") is None
+                and not any(k in full_txt for k in ("电玩巨蛋城代币", "进行抽选", "抽选"))
+                and not any(tok in full_txt for tok in _CAPSULE_LIMIT_TOKENS)
+                and not any(tok in full_txt for tok in _CAPSULE_INSUFFICIENT_TOKENS)
+                and (find(items, "关闭") is not None or find(items, "OK") is not None)
+            )
+            if (
+                screen is Screen.REWARD
+                or is_pending_reward_popup
+                or (
+                    not has_confirm(items)
+                    and any(find(items, t) is not None for t in ("获得奖励", "获取奖励", "GET!"))
+                )
             ):
+                completed_draw = False
                 if pending_draw:
                     draws += 1
                     pending_draw = False
+                    completed_draw = True
                     logger.info("扭蛋明猩：已完成第 %d/%d 次游戏币抽奖", draws, max_draws)
                 if not nav._dismiss(screen, items):
                     closer = find(items, "关闭") or find(items, "OK")
                     nav.tap(center(closer) if closer is not None else (640, 650), "扭蛋明猩·关闭奖励")
                 nav._sleep(0.9)
+                interacted_home_streak = 0
                 idle_home = 0
+                if completed_draw and draws < max_draws:
+                    interacted_at = time.monotonic()
+                    deadline = max(deadline, time.monotonic() + 60.0)
                 continue
 
             if screen is Screen.SKIPPABLE or find(items, "跳过") is not None or find(items, "点击继续") is not None:
@@ -1166,6 +1231,7 @@ def run_arcade_capsule_gacha(
                 pending_draw = True
                 pending_since = time.monotonic()
                 interacted = True
+                interacted_home_streak = 0
                 idle_home = 0
                 nav._sleep(1.2)
                 continue
@@ -1178,6 +1244,7 @@ def run_arcade_capsule_gacha(
             )
             if interacted and dlg_items and not has_confirm(items) and not has_cancel_ok_modal:
                 nav.tap(BTN_PARK_DIALOG, "扭蛋明猩·推进对话")
+                interacted_home_streak = 0
                 idle_home = 0
                 nav._sleep(0.75)
                 continue
@@ -1238,6 +1305,10 @@ def run_arcade_capsule_gacha(
                     logger.info("扭蛋明猩：已完成第 %d/%d 次游戏币抽奖", draws, max_draws)
                     if draws >= max_draws:
                         break
+                    interacted_at = time.monotonic()
+                    interacted_home_streak = 0
+                    idle_home = 0
+                    deadline = max(deadline, time.monotonic() + 60.0)
                 elif wait_elapsed < 16.0:
                     idle_home = 0
                     nav._sleep(0.75)
@@ -1252,28 +1323,80 @@ def run_arcade_capsule_gacha(
                 py = round(center(pill)[1])
                 nav.tap((px, py), f"乐园·{pill.text.strip()}")
                 interacted = True
+                interacted_at = time.monotonic()
+                interacted_home_streak = 0
                 idle_home = 0
                 nav._sleep(1.2)
                 continue
 
-            if walk_steps < len(active_walk_path) and not interacted:
-                dx, dy, hs = active_walk_path[walk_steps]
-                nav._walk_step(dx, dy, hs)
-                walk_steps += 1
+            # 主界面无确认窗/无对话/无气泡自愈：
+            # - draws == 0（首次点空）：连续 2 轮或超 3.0s 重置 interacted=False 放行当前走位与 2/3 号机切换；
+            # - draws > 0（已完成上一抽后原地气泡消失，如机台被占）：连续 3 轮或超 3.5s 才触发重传换机台兜底
+            if interacted and not pending_draw and screen is Screen.HOME and not valid_pill:
+                interacted_home_streak += 1
+                if draws > 0:
+                    if interacted_home_streak >= 3 or (interacted_at > 0 and time.monotonic() - interacted_at >= 3.5):
+                        logger.info(
+                            "扭蛋明猩：原地等待下一次「旋转操纵杆」超时未出现（可能机台被占用），重新传送重置位置换机台继续..."
+                        )
+                        if not nav.stop.is_set():
+                            _reteleport_for_next_draw()
+                        continue
+                elif interacted_home_streak >= 2 or (interacted_at > 0 and time.monotonic() - interacted_at >= 3.0):
+                    logger.info(
+                        "扭蛋明猩：点击「旋转操纵杆」后未弹出确认窗且气泡消失（疑似站位略偏或吞点击），重置交互状态并继续走位/切换备选机台"
+                    )
+                    interacted = False
+                    interacted_at = 0.0
+                    interacted_home_streak = 0
+                    idle_home = 0
+
+            if not interacted and capsule_nav.step(nav):
+                walk_steps = capsule_nav.total_walk_steps
                 continue
 
-            if not interacted and not tried_claw_backup and draws == 0 and not exhausted:
+            if not interacted and capsule_nav.front_stage_exhausted and not tried_left_backup and not exhausted:
+                tried_left_backup = True
+                logger.info("扭蛋明猩：1 号机未触发交互，先重新传送至扭蛋明猩重置位置，再左转视角前往左侧 2 号机...")
+                try:
+                    _navigate_via_map(nav, "capsule_gacha", allow_zone_switch=False)
+                    if nav.stop.is_set():
+                        break
+                    _wait_park_home(nav, timeout_s=26.0)
+                    capsule_nav.reset_for_left_machine(getattr(nav, "_frame", None))
+                    walk_steps = capsule_nav.total_walk_steps
+                    idle_home = 0
+                    deadline = max(deadline, time.monotonic() + 75.0)
+                    continue
+                except DateChangeRelogin:
+                    if nav.stop.is_set() or date_relogins >= 2:
+                        raise
+                    date_relogins += 1
+                    logger.info("扭蛋明猩：切 2 号机途中遇到跨日重登，重新前往扭蛋明猩继续（%d/2）...", date_relogins)
+                    _reteleport_for_next_draw(allow_zone_switch=True)
+                    continue
+                except Exception as e:
+                    logger.warning("扭蛋明猩：重传至扭蛋明猩准备前往 2 号机失败：%s", e)
+
+            if not interacted and capsule_nav.left_stage_exhausted and not tried_claw_backup and not exhausted:
                 tried_claw_backup = True
-                logger.info("扭蛋明猩：正前方与偏左机台均未触发「旋转操纵杆」，改经「夹萝卜机」传送后向右后方前往背侧扭蛋机...")
+                logger.info("扭蛋明猩：1 号机直走与 2 号机转视角均未触发「旋转操纵杆」，切换第三种方案（经「夹萝卜机」传送 → 退后到棕榈树 → 向右寻按钮）...")
                 try:
                     _navigate_via_map(nav, "claw_machine", allow_zone_switch=False)
                     if nav.stop.is_set():
                         break
                     _wait_park_home(nav, timeout_s=26.0)
-                    active_walk_path = _CLAW_TO_CAPSULE_WALK_PATH
-                    walk_steps = 0
+                    capsule_nav.reset_for_claw_backup(getattr(nav, "_frame", None))
+                    walk_steps = capsule_nav.total_walk_steps
                     idle_home = 0
                     deadline = max(deadline, time.monotonic() + 75.0)
+                    continue
+                except DateChangeRelogin:
+                    if nav.stop.is_set() or date_relogins >= 2:
+                        raise
+                    date_relogins += 1
+                    logger.info("扭蛋明猩：切 3 号机途中遇到跨日重登，重新前往扭蛋明猩继续（%d/2）...", date_relogins)
+                    _reteleport_for_next_draw(allow_zone_switch=True)
                     continue
                 except Exception as e:
                     logger.warning("扭蛋明猩：切换至「夹萝卜机」备选传送点失败：%s", e)
@@ -1416,6 +1539,136 @@ def _enter_minigame_from_park(
     raise SetupError(f"已寻路传送到{label}所在区域，但 {timeout_s:.0f}s 内未成功进入{label}界面，请检查屏幕是否被弹窗或建筑遮挡{shot}")
 
 
+def _make_inline_ok_tapper(source: Any, touch: Any) -> Callable[[tuple[int, int]], None]:
+    """生成按当前 ``source.size`` 原地轻点 1280×720 设计坐标的回调（PC 3D 模式不锁鼠）。"""
+    set_alt = getattr(touch, "set_hold_alt", None)
+
+    def _tap(design_pt: tuple[int, int]) -> None:
+        if callable(set_alt):
+            set_alt(False)
+        cur_w, cur_h = source.size
+        tx = max(0, min(cur_w - 1, round(design_pt[0] * cur_w / DESIGN_W)))
+        ty = max(0, min(cur_h - 1, round(design_pt[1] * cur_h / DESIGN_H)))
+        touch.tap(tx, ty)
+
+    return _tap
+
+
+class _DateChangeWatcher:
+    """高速视觉挂机（猜高低 / 40fps 自动钓鱼）通用凌晨 4 点跨日弹窗低开销哨兵。
+
+    三段漏斗：时间节流（默认 1.5s）→ <0.2ms OpenCV 青色横幅快筛 → 连续 ``confirm_hits`` 次命中后
+    惰性加载 OCR 二次核实 ``classify(items) in (Screen.DATE_CHANGE, Screen.TITLE)``，
+    既保证高频主循环零 OCR 开销，又杜绝单帧过渡色误停挂机。
+    若核实为原地按需数据下载提示 ``Screen.DOWNLOAD_NOTICE``，绝不置 ``triggered``，
+    而是通过 ``on_inline_ok`` 原地点击右下角 OK 放行继续挂机。
+    """
+
+    def __init__(
+        self,
+        ocr_loader: Callable[[], Any],
+        *,
+        check_interval_s: float = 1.5,
+        confirm_hits: int = 2,
+        on_inline_ok: Callable[[tuple[int, int]], None] | None = None,
+    ) -> None:
+        self._ocr_loader = ocr_loader
+        self._ocr: Any = None
+        self._check_interval_s = max(0.0, float(check_interval_s))
+        self._confirm_hits = max(1, int(confirm_hits))
+        self._on_inline_ok = on_inline_ok
+        self._last_check_ts: float = -1e9
+        self._visual_hits: int = 0
+        self.triggered: bool = False
+
+    def reset(self) -> None:
+        self._last_check_ts = -1e9
+        self._visual_hits = 0
+        self.triggered = False
+
+    def check(self, frame: np.ndarray | None, *, now: float | None = None) -> bool:
+        if self.triggered:
+            return True
+        if frame is None or not isinstance(frame, np.ndarray) or frame.size == 0:
+            return False
+        t = time.monotonic() if now is None else float(now)
+        if t - self._last_check_ts < self._check_interval_s:
+            return False
+        self._last_check_ts = t
+        if not looks_like_date_change_banner(frame):
+            self._visual_hits = 0
+            return False
+        self._visual_hits += 1
+        if self._visual_hits < self._confirm_hits:
+            return False
+        try:
+            if self._ocr is None:
+                self._ocr = self._ocr_loader()
+            items = self._ocr.read(frame)
+            scr = classify(items)
+        except Exception as e:
+            logger.warning("跨日哨兵 OCR 核实失败，忽略本次视觉命中：%s", e)
+            self._visual_hits = 0
+            return False
+        if scr is Screen.DOWNLOAD_NOTICE:
+            ok_btn = (
+                find(items, "OK", DATE_CHANGE_OK_ROI, exact=True)
+                or find(items, "OK", DATE_CHANGE_OK_ROI)
+                or find(items, "OK", DOWNLOAD_OK_ROI, exact=True)
+                or find(items, "OK", DOWNLOAD_OK_ROI)
+            )
+            ok_pt = center(ok_btn) if ok_btn is not None else BTN_DOWNLOAD_OK
+            logger.info("跨日/更新哨兵：检测到按需数据下载提示，原地点击右下角 OK %s 继续小游戏", ok_pt)
+            if callable(self._on_inline_ok):
+                try:
+                    self._on_inline_ok(ok_pt)
+                except Exception as e:
+                    logger.warning("跨日/更新哨兵：原地点击按需数据下载提示 OK 失败：%s", e)
+            self._visual_hits = 0
+            return False
+        if scr in (Screen.DATE_CHANGE, Screen.DATA_DOWNLOAD, Screen.TITLE) or is_safe_cyan_banner_ok(frame, items):
+            self.triggered = True
+            logger.warning(
+                "跨日/更新哨兵：检测到 %s，准备中止当前小游戏并执行自动重登/下载续挂",
+                scr if scr is not Screen.UNKNOWN else "青色横幅系统提示",
+            )
+            return True
+        self._visual_hits = 0
+        return False
+
+
+class _CompositeStopEvent:
+    """组合停止事件：外部用户停止或跨日哨兵触发任一置位即中止当前上游子会话，不污染外部 stop_event。"""
+
+    def __init__(self, outer: threading.Event, inner: threading.Event) -> None:
+        self._outer = outer
+        self._inner = inner
+
+    def is_set(self) -> bool:
+        return self._outer.is_set() or self._inner.is_set()
+
+    def set(self) -> None:
+        self._inner.set()
+
+    def clear(self) -> None:
+        self._inner.clear()
+
+    def wait(self, timeout: float | None = None) -> bool:
+        if self.is_set():
+            return True
+        if timeout is None:
+            while not self.is_set():
+                time.sleep(0.05)
+            return True
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        while not self.is_set():
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                return False
+            self._inner.wait(min(0.05, rem))
+        return True
+
+
 def ensure_minigame_ready(
     cfg: Config,
     source: Any,
@@ -1424,7 +1677,7 @@ def ensure_minigame_ready(
     check_ready: Callable[[np.ndarray, list[Any], bool], bool],
     stop: threading.Event,
 ) -> bool:
-    """若当前尚未处于目标小游戏界面，则通过 MAP 自动寻路并走近进入。"""
+    """若当前尚未处于目标小游戏界面，则自动完成重登/清弹窗并通过 MAP 寻路走近进入。"""
     frame, _ = source.grab()
     ocr = open_ocr(cfg)
     items = ocr.read(frame) if isinstance(frame, np.ndarray) and frame.size > 0 else []
@@ -1432,17 +1685,27 @@ def ensure_minigame_ready(
         return True
 
     label = "猜高低" if target == "high_low" else "自动钓鱼"
-    logger.info("当前未处于%s界面，开始通过地图自动寻路前往...", label)
+    logger.info("当前未处于%s界面，开始确认登录状态并通过地图自动寻路前往...", label)
     nav = GameNavigator(cfg, source, touch, ocr, stop=stop)
     nav._frame = frame
     nav._items = items
     if frame is not None:
         nav.last_screen = classify(items)
 
-    _navigate_via_map(nav, target)
-    if stop.is_set():
-        return False
-    return _enter_minigame_from_park(nav, target, check_ready)
+    for attempt in range(2):
+        try:
+            nav.ensure_in_game(timeout_s=180.0)
+            if stop.is_set():
+                return False
+            _navigate_via_map(nav, target)
+            if stop.is_set():
+                return False
+            return _enter_minigame_from_park(nav, target, check_ready)
+        except DateChangeRelogin:
+            if stop.is_set() or attempt >= 1:
+                raise
+            logger.info("%s：地图寻路途中遇到跨日重登，重新前往目标点位...", label)
+    return False
 
 
 def run_high_low(
@@ -1499,6 +1762,12 @@ def run_high_low(
         orig_click = auto_bot.safe_click
         orig_print = auto_bot.__dict__.get("print")
         watcher_done = threading.Event()
+        dc_watcher = _DateChangeWatcher(
+            lambda: open_ocr(cfg),
+            check_interval_s=1.5,
+            confirm_hits=2,
+            on_inline_ok=_make_inline_ok_tapper(source, touch),
+        )
 
         def _bridge_capture():
             if stop_ev.is_set() or not auto_bot.bot_running:
@@ -1506,6 +1775,9 @@ def run_high_low(
                 return None, 0, 0
             frame, _ = source.grab()
             if frame is None or frame.size == 0:
+                return None, 0, 0
+            if dc_watcher.check(frame):
+                auto_bot.bot_running = False
                 return None, 0, 0
             cur_h, cur_w = frame.shape[:2]
             frame_size[0], frame_size[1] = cur_w, cur_h
@@ -1565,8 +1837,35 @@ def run_high_low(
             fw,
             fh,
         )
+        relogin_count = 0
+        max_relogins = 3
         try:
-            auto_bot.auto_play_loop(mode=strategy, notify=_notify)
+            while not stop_ev.is_set():
+                auto_bot.bot_running = True
+                auto_bot.auto_play_loop(mode=strategy, notify=_notify)
+                if not dc_watcher.triggered or stop_ev.is_set():
+                    break
+                if effective_cap > 0 and int(last_stats.get("coins", 0)) >= effective_cap:
+                    break
+                if relogin_count >= max_relogins:
+                    logger.warning("猜高低：跨日自动重登已达上限 (%d 次)，停止续挂", max_relogins)
+                    break
+                relogin_count += 1
+                dc_watcher.reset()
+                touch.release_all()
+                logger.info("猜高低：检测到凌晨 4 点跨日变更，正在自动重新登录并返回猜高低台续挂（第 %d/%d 次）...", relogin_count, max_relogins)
+                ok = ensure_minigame_ready(
+                    cfg,
+                    source,
+                    touch,
+                    "high_low",
+                    lambda frm, its, _entered: _is_in_high_low(frm, its, auto_bot),
+                    stop_ev,
+                )
+                if not ok or stop_ev.is_set():
+                    break
+                if callable(set_alt):
+                    set_alt(False)
         finally:
             watcher_done.set()
             auto_bot.bot_running = False
@@ -1585,9 +1884,18 @@ def run_high_low(
 class _BridgeWindowCapture:
     """适配器：将上游钓鱼的 WindowCapture 接口桥接到 HoloDreams-Auto ``FrameSource``。"""
 
-    def __init__(self, source: Any, cfg: Config) -> None:
+    def __init__(
+        self,
+        source: Any,
+        cfg: Config,
+        *,
+        dc_watcher: _DateChangeWatcher | None = None,
+        on_date_change: Callable[[], None] | None = None,
+    ) -> None:
         self._source = source
         self._cfg = cfg
+        self._dc_watcher = dc_watcher
+        self._on_date_change = on_date_change
         self.hwnd = int(getattr(source, "hwnd", 1) or 1)
         w, h = source.size
         _check_aspect_16_9(w, h)
@@ -1612,6 +1920,9 @@ class _BridgeWindowCapture:
 
     def grab(self) -> np.ndarray:
         frame, _ = self._source.grab()
+        if self._dc_watcher is not None and self._dc_watcher.check(frame):
+            if callable(self._on_date_change):
+                self._on_date_change()
         return frame
 
     def close(self) -> None:
@@ -1730,9 +2041,22 @@ def run_fishing(
             orig_print = auto_fishing.__dict__.get("print")
 
             needs_foreground = cfg.device.backend == "pc" and cfg.device.pc_input_mode == "sendinput"
+            dc_watcher = _DateChangeWatcher(
+                lambda: open_ocr(cfg),
+                check_interval_s=1.5,
+                confirm_hits=2,
+                on_inline_ok=_make_inline_ok_tapper(source, touch),
+            )
+            dc_stop = threading.Event()
+            session_stop = _CompositeStopEvent(stop_ev, dc_stop)
 
             def _make_bridge_window(_title: str) -> _BridgeWindowCapture:
-                return _BridgeWindowCapture(source, cfg)
+                return _BridgeWindowCapture(
+                    source,
+                    cfg,
+                    dc_watcher=dc_watcher,
+                    on_date_change=dc_stop.set,
+                )
 
             def _make_bridge_mouse(_window: Any) -> _BridgeMouseController:
                 return _BridgeMouseController(touch)
@@ -1758,16 +2082,23 @@ def run_fishing(
             if disable_hotkey:
                 auto_fishing.stop_hotkey_pressed = lambda *_a, **_kw: False
 
+            base_catches = 0
+
             def _on_status(msg: str) -> None:
                 logger.info("%s", msg)
                 if status_callback is not None:
                     status_callback(msg)
 
             def _on_progress(info: dict[str, int]) -> None:
-                summary["catches"] = int(info.get("catches", summary["catches"]))
+                session_catches = int(info.get("catches", 0))
+                total_catches = base_catches + session_catches
+                summary["catches"] = total_catches
                 if progress_callback is not None:
-                    progress_callback(info)
+                    merged = dict(info)
+                    merged["catches"] = total_catches
+                    progress_callback(merged)
 
+            start_t = time.monotonic()
             args = SimpleNamespace(
                 window_title=cfg.device.window_title or "hololive-Dreams",
                 language=language,
@@ -1789,13 +2120,57 @@ def run_fishing(
                 lead,
                 "禁用" if disable_hotkey else effective_hotkey,
             )
+            relogin_count = 0
+            max_relogins = 3
             try:
-                auto_fishing.run(
-                    args,
-                    stop_event=stop_ev,
-                    status_callback=_on_status,
-                    progress_callback=_on_progress,
-                )
+                while not stop_ev.is_set():
+                    dc_stop.clear()
+                    auto_fishing.run(
+                        args,
+                        stop_event=session_stop,
+                        status_callback=_on_status,
+                        progress_callback=_on_progress,
+                    )
+                    if not dc_watcher.triggered or stop_ev.is_set():
+                        break
+                    base_catches = summary["catches"]
+                    if target_catches > 0 and base_catches >= target_catches:
+                        break
+                    if once and base_catches >= 1:
+                        break
+                    rem_seconds = float(max_seconds)
+                    if max_seconds > 0:
+                        rem_seconds = max(0.0, float(max_seconds) - (time.monotonic() - start_t))
+                        if rem_seconds <= 1.0:
+                            break
+                    if relogin_count >= max_relogins:
+                        logger.warning("自动钓鱼：跨日自动重登已达上限 (%d 次)，停止续钓", max_relogins)
+                        break
+                    relogin_count += 1
+                    dc_watcher.reset()
+                    touch.release_all()
+                    logger.info(
+                        "自动钓鱼：检测到凌晨 4 点跨日变更，正在自动重新登录并返回钓场续钓（第 %d/%d 次，已钓获 %d 条）...",
+                        relogin_count,
+                        max_relogins,
+                        base_catches,
+                    )
+                    ok = ensure_minigame_ready(
+                        cfg,
+                        source,
+                        touch,
+                        "fishing",
+                        lambda frm, its, entered: _is_in_fishing(frm, its, bot_vision, language=language, just_entered=entered),
+                        stop_ev,
+                    )
+                    if not ok or stop_ev.is_set():
+                        break
+                    if callable(set_alt):
+                        set_alt(False)
+                    if target_catches > 0:
+                        args.target_catches = max(1, target_catches - base_catches)
+                    if max_seconds > 0:
+                        args.max_seconds = rem_seconds
             finally:
                 auto_fishing.WindowCapture = orig_wc
                 auto_fishing.MouseController = orig_mc

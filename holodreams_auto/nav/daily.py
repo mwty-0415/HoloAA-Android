@@ -186,6 +186,7 @@ KNOWN_POPUPS = frozenset(
         Screen.OK_POPUP,
         Screen.SKIPPABLE,
         Screen.LOGIN_BONUS,
+        Screen.DOWNLOAD_NOTICE,
     )
 )
 
@@ -330,7 +331,7 @@ class DailyMixin:
 
     def run_daily(self, jobs) -> list[str]:
         """按 :data:`DAILY_JOBS` 顺序依次执行日常项目，返回失败项目列表，结束时停在主界面。"""
-        from ..runner import NavigationError, ServerMaintenance
+        from ..runner import DateChangeRelogin, NavigationError, ServerMaintenance
 
         unknown = set(jobs) - set(DAILY_JOBS)
         if unknown:
@@ -339,16 +340,29 @@ class DailyMixin:
         for job, name in DAILY_JOBS.items():
             if job not in jobs:
                 continue
-            self.go_home()
-            try:
-                getattr(self, f"_daily_{job}")()
-            except ServerMaintenance:
-                raise
-            except NavigationError as e:
-                if self.stop.is_set():
+            retried_date_change = False
+            while True:
+                self.go_home()
+                try:
+                    getattr(self, f"_daily_{job}")()
+                    break
+                except ServerMaintenance:
                     raise
-                logger.error("%s：%s", name, e)
-                failed.append(name)
+                except DateChangeRelogin as e:
+                    if self.stop.is_set():
+                        raise
+                    if retried_date_change:
+                        logger.warning("%s：跨日自动重登重试后再次遇到日期变更，跳过本项：%s", name, e)
+                        break
+                    retried_date_change = True
+                    logger.info("%s：跨日自动重登完成，重新执行本项日常（限重试 1 次）", name)
+                    continue
+                except NavigationError as e:
+                    if self.stop.is_set():
+                        raise
+                    logger.error("%s：%s", name, e)
+                    failed.append(name)
+                    break
         self.go_home()
         return failed
 
@@ -367,8 +381,9 @@ class DailyMixin:
             logger.warning("乐园收集：没能打开「通知」抽屉，跳过")
             return
         tried: set[str] = set()
+        roulette_retried = False
         claimed = 0
-        for _ in range(8):
+        for _ in range(9):
             items = self._items if self._is_notify_open(self._items) else self._open_notify()
             if items is None:
                 break
@@ -383,10 +398,18 @@ class DailyMixin:
                 if self._run_holowork():
                     claimed += 1
             else:
-                low_key = raw_key.lower()
-                is_home = "holo之家" in raw_key or "holohome" in low_key or "holohouse" in low_key
-                if self._claim_park_scene(kind, is_holo_home=is_home):
+                is_home = self._is_holo_home_notice(raw_key)
+                if self._claim_park_scene(
+                    kind,
+                    is_holo_home=is_home,
+                    allow_roulette_zone_fix=(kind == "roulette" and not roulette_retried),
+                ):
                     claimed += 1
+                elif kind == "roulette" and getattr(self, "_roulette_needs_retry", False) and not roulette_retried:
+                    roulette_retried = True
+                    self._roulette_needs_retry = False
+                    tried.discard(raw_key)
+                    logger.info("乐园通知：电玩巨蛋城已切回赌场区，重新打开通知再领一次「%s」（限重试 1 次）", raw_key)
             self._open_notify()
         # 若仍停留在通知抽屉展开状态，点右侧空白收起
         if self._is_notify_open(self._items):
@@ -409,6 +432,18 @@ class DailyMixin:
             "扭蛋明猩抽奖：本次完成 %d 次游戏币抽奖%s",
             draws,
             "（今日 3 次已满，已调回赌场区域）" if done_today else "（已调回赌场区域）",
+        )
+
+    @staticmethod
+    def _is_holo_home_notice(raw_key: str) -> bool:
+        """判断乐园通知项是否指向 holo之家（兼容中/英/日文）。"""
+        low_key = raw_key.lower()
+        return (
+            "holo之家" in raw_key
+            or "holohome" in low_key
+            or "holohouse" in low_key
+            or "ホロホーム" in raw_key
+            or "ホロハウス" in raw_key
         )
 
     @staticmethod
@@ -605,7 +640,7 @@ class DailyMixin:
         logger.warning("Holowork：点击决定后等待返回看板超时")
         return True
 
-    def _walk_step(self, dx: int, dy: int, hold_s: float = 0.4) -> None:
+    def _walk_step(self, dx: int, dy: int, hold_s: float = 0.4, *, settle_s: float = 0.45) -> None:
         hold_keys = getattr(self.touch, "hold_keys", None)
         if callable(hold_keys):
             vks: list[int] = []
@@ -620,7 +655,7 @@ class DailyMixin:
             if not vks:
                 vks.append(ord("W"))
             hold_keys(vks, hold_s)
-            self._sleep(0.45)
+            self._sleep(max(0.0, float(settle_s)))
             return
         w, h = self.source.size
         sx, sy = w / 1280.0, h / 720.0
@@ -636,42 +671,101 @@ class DailyMixin:
         finally:
             self.touch.up(0)
             self.touch.flush()
-        self._sleep(0.45)
+        self._sleep(max(0.0, float(settle_s)))
 
-    def _claim_park_scene(self, kind: str, *, is_holo_home: bool = False) -> bool:
+    def _try_switch_arcade_to_casino(self, *, skip_navigate: bool) -> bool:
+        """尝试将电玩巨蛋城切换回赌场区；仅在实际完成区域切换时返回 True（原本就在赌场区返回 False 防重复重试）。"""
+        from ..minigames import toggle_arcade_play_area
+
+        sw_info: dict[str, Any] = {}
+        try:
+            ok = toggle_arcade_play_area(
+                self,
+                target_zone="casino",
+                skip_navigate=skip_navigate,
+                out_info=sw_info,
+            )
+        except TypeError:
+            ok = toggle_arcade_play_area(self, target_zone="casino", skip_navigate=skip_navigate)
+        if not ok:
+            return False
+        if sw_info.get("already_ok"):
+            return False
+        return True
+
+    def _claim_park_scene(
+        self,
+        kind: str,
+        *,
+        is_holo_home: bool = False,
+        allow_roulette_zone_fix: bool = True,
+    ) -> bool:
+        self._roulette_needs_retry = False
         if not self._wait_park_load(want_holowork=False):
             logger.warning("乐园传送：超时未回到主界面")
             return False
         want_word = "刮奖券" if kind == "roulette" else "礼物"
-        max_steps = 5 if kind == "roulette" else 10
-        pill = None
-        for step in range(max_steps):
-            _, items = self.look()
-            pill = next(
+        lever_words = ("切换操纵杆", "更改游玩区域", "游玩区域", "switchlever", "lever", "レバー", "레버")
+
+        def _find_want_pill(items: list[OcrItem]) -> OcrItem | None:
+            return next(
                 (it for it in items if in_roi(it, PARK_PILL_ROI) and want_word in _compact(it.text)),
                 None,
             )
-            if pill is not None:
-                break
-            if is_holo_home and step < 3:
-                # 先直行穿过 holo之家 门口走廊，避免被门框与沙发阻挡
-                dx, dy = 0, -75
-            else:
-                npcs = [
-                    it
-                    for it in items
-                    if in_roi(it, PARK_NPC_ROI)
-                    and 1 <= len(_compact(it.text)) <= 10
-                    and "情况" not in it.text
-                    and "播报" not in it.text
-                ]
-                if npcs:
-                    target = min(npcs, key=lambda n: abs(center(n)[0] - (800 if is_holo_home else 640)))
-                    dx = max(-65, min(65, round((center(target)[0] - 640) / 3.5)))
-                    dy = -55 if abs(dx) < 40 else -40
+
+        def _find_lever_pill(items: list[OcrItem]) -> OcrItem | None:
+            for it in items:
+                if not in_roi(it, PARK_PILL_ROI):
+                    continue
+                low = _compact(it.text).lower()
+                if any(kw in low for kw in lever_words):
+                    return it
+            return None
+
+        pill: OcrItem | None = None
+        if is_holo_home and kind == "gift":
+            from .park_mover import walk_holo_home_to_gift
+
+            pill = walk_holo_home_to_gift(self, _find_want_pill)
+        elif kind == "gift":
+            # 室外其余区域领礼物优先轻量直走 4 步；若同区传送朝向偏移导致 4 步仍未出按钮，自动降级视觉伺服兜底
+            for _ in range(4):
+                _, items = self.look()
+                pill = _find_want_pill(items)
+                if pill is not None:
+                    break
+                self._walk_step(0, -75, 0.4)
+            if pill is None:
+                _, items = self.look()
+                pill = _find_want_pill(items)
+            if pill is None:
+                from .park_mover import walk_holo_home_to_gift
+
+                logger.info("乐园通知：直走 4 步未见「礼物」按钮，启用视觉伺服寻路兜底")
+                pill = walk_holo_home_to_gift(self, _find_want_pill, max_cycles=14)
+        else:
+            # 恰玛红心大转盘：直走 5 步找「刮奖券」；若当前电玩城处于游戏区（原地出现切换操纵杆或 5 步未见刮奖券），切回赌场区后交由上层重领一次
+            saw_lever = False
+            for _ in range(5):
+                _, items = self.look()
+                pill = _find_want_pill(items)
+                if pill is not None:
+                    break
+                if allow_roulette_zone_fix and _find_lever_pill(items) is not None:
+                    saw_lever = True
+                    break
+                self._walk_step(0, -75, 0.4)
+            if pill is None and allow_roulette_zone_fix:
+                if saw_lever:
+                    logger.info("乐园通知(大转盘)：检测到「切换操纵杆」，当前电玩城疑似处于游戏区，原地切换回赌场区...")
+                    if self._try_switch_arcade_to_casino(skip_navigate=True):
+                        self._roulette_needs_retry = True
+                        return False
                 else:
-                    dx, dy = (40, -55) if is_holo_home else (0, -75)
-            self._walk_step(dx, dy, 0.4)
+                    logger.info("乐园通知(大转盘)：直走 5 步未出现「刮奖券」，尝试经地图将电玩城切换回赌场区...")
+                    if self._try_switch_arcade_to_casino(skip_navigate=False):
+                        self._roulette_needs_retry = True
+                        return False
         if pill is None:
             logger.info("乐园通知：走近后未出现「%s」交互按钮，跳过%s", want_word, self._debug_snapshot(f"park_{kind}_no_pill"))
             return False
@@ -1488,54 +1582,59 @@ class DailyMixin:
         """回到主界面：关闭弹窗与日常子页面，或点击右上角关闭/主页按钮。"""
         deadline = time.monotonic() + timeout_s
         last_unknown_warn = time.monotonic()
-        while True:
-            screen, items = self.look()
-            if screen is Screen.HOME:
-                return
-            if screen in RELOGIN_SCREENS:
-                deadline = time.monotonic() + timeout_s
-            if time.monotonic() > deadline:
-                raise self._fail(f"{timeout_s:.0f}s 内没能回到主界面")
-            if screen is Screen.UNKNOWN and time.monotonic() - last_unknown_warn >= 6.0:
-                last_unknown_warn = time.monotonic()
-                sample = "、".join(_compact(i.text) for i in items[:6] if _compact(i.text))
-                logger.info("正在返回主界面（当前画面=%s，识别文字=%s）", screen, sample or "无")
-            if self._dismiss(screen, items):
-                continue
-            if gift_confirm(items) is not None:
-                self.tap(self._button(items, "取消", BTN_GIFT_CANCEL), "取消")
-                self._sleep(1.0)
-                continue
-            title = page_title(items)
-            if title is not None:
-                self._leave_page(title)
-            elif screen is Screen.MAP or find(items, "MAP", (60, 0, 160, 70), exact=True):
-                pt = (
-                    BTN_MAP_CARD_CLOSE
-                    if (find(items, "前往附近") or find(items, "目的地") or find(items, "移动", (840, 470, 360, 120)))
-                    else BTN_TOP_CLOSE
-                )
-                self.tap(pt, "关闭地图")
-                self._sleep(1.0)
-            elif find(items, "holowork", TITLE_ROI) and (hw_claim := self._holowork_claim_btn(items)) is not None:
-                # Holowork 结算确认页右上角无返回按钮，必须先点右下角「领取 / Claim」才能退回看板
-                self.tap(center(hw_claim), "Holowork·确认领取")
-                self._sleep(1.2)
-            elif find(items, "holowork", TITLE_ROI) or self._is_event_top(items) or self._is_event_hub(items) or self._is_event_missions(items):
-                self.tap(BTN_TOP_CLOSE, "返回")
-                self._sleep(1.2)
-            elif find(items, "持有物品") and find(items, "公告"):
-                self.tap(BTN_TOP_CLOSE, "关闭菜单")
-                self._sleep(1.2)
-            elif screen in HOME_BUTTON_SCREENS or (screen is Screen.UNKNOWN and home_icon(items)):
-                self.tap(BTN_HOME, "关闭/返回")
-                self._sleep(1.5)
-            elif screen is not Screen.UNKNOWN and self._common_step(screen, items):
-                self._sleep(self.settle_s)
-            elif self._leave_unknown_screen(screen, items):
-                self._sleep(1.1)
-            else:
-                self._sleep(1.0)
+        prev_relogin = bool(getattr(self, "_in_relogin", False))
+        self._in_relogin = True
+        try:
+            while True:
+                screen, items = self.look()
+                if screen is Screen.HOME:
+                    return
+                if screen in RELOGIN_SCREENS:
+                    deadline = time.monotonic() + timeout_s
+                if time.monotonic() > deadline:
+                    raise self._fail(f"{timeout_s:.0f}s 内没能回到主界面")
+                if screen is Screen.UNKNOWN and time.monotonic() - last_unknown_warn >= 6.0:
+                    last_unknown_warn = time.monotonic()
+                    sample = "、".join(_compact(i.text) for i in items[:6] if _compact(i.text))
+                    logger.info("正在返回主界面（当前画面=%s，识别文字=%s）", screen, sample or "无")
+                if self._dismiss(screen, items):
+                    continue
+                if gift_confirm(items) is not None:
+                    self.tap(self._button(items, "取消", BTN_GIFT_CANCEL), "取消")
+                    self._sleep(1.0)
+                    continue
+                title = page_title(items)
+                if title is not None:
+                    self._leave_page(title)
+                elif screen is Screen.MAP or find(items, "MAP", (60, 0, 160, 70), exact=True):
+                    pt = (
+                        BTN_MAP_CARD_CLOSE
+                        if (find(items, "前往附近") or find(items, "目的地") or find(items, "移动", (840, 470, 360, 120)))
+                        else BTN_TOP_CLOSE
+                    )
+                    self.tap(pt, "关闭地图")
+                    self._sleep(1.0)
+                elif find(items, "holowork", TITLE_ROI) and (hw_claim := self._holowork_claim_btn(items)) is not None:
+                    # Holowork 结算确认页右上角无返回按钮，必须先点右下角「领取 / Claim」才能退回看板
+                    self.tap(center(hw_claim), "Holowork·确认领取")
+                    self._sleep(1.2)
+                elif find(items, "holowork", TITLE_ROI) or self._is_event_top(items) or self._is_event_hub(items) or self._is_event_missions(items):
+                    self.tap(BTN_TOP_CLOSE, "返回")
+                    self._sleep(1.2)
+                elif find(items, "持有物品") and find(items, "公告"):
+                    self.tap(BTN_TOP_CLOSE, "关闭菜单")
+                    self._sleep(1.2)
+                elif screen in HOME_BUTTON_SCREENS or (screen is Screen.UNKNOWN and home_icon(items)):
+                    self.tap(BTN_HOME, "关闭/返回")
+                    self._sleep(1.5)
+                elif screen is not Screen.UNKNOWN and self._common_step(screen, items):
+                    self._sleep(self.settle_s)
+                elif self._leave_unknown_screen(screen, items):
+                    self._sleep(1.1)
+                else:
+                    self._sleep(1.0)
+        finally:
+            self._in_relogin = prev_relogin
 
     def _dismiss(self, screen: Screen, items: list[OcrItem]) -> bool:
         ok = reward_ok(items) or reward_close(items)
@@ -1545,7 +1644,7 @@ class DailyMixin:
             if hasattr(self, "_achv_taps") and self._achv_taps > 0:
                 self._achv_after_reward = True
             self.tap(center(ok), ok.text.strip())
-        elif screen in KNOWN_POPUPS:
+        elif screen in KNOWN_POPUPS or screen in RELOGIN_SCREENS:
             self._common_step(screen, items)
         else:
             return False

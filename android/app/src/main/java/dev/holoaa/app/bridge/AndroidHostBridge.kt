@@ -8,6 +8,7 @@ import com.chaquo.python.android.AndroidPlatform
 import dev.holoaa.app.capture.ScreenCaptureService
 import dev.holoaa.app.ocr.AndroidOnnxOcrRunner
 import dev.holoaa.app.shizuku.ShizukuTouchClient
+import dev.holoaa.app.update.CoreHotUpdater
 import org.json.JSONObject
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -144,10 +145,42 @@ class AndroidHostBridge(
 
     fun ensureRuntimeInitialized(): String {
         val py = ensurePythonStarted()
-        val entry = py.getModule(ENTRY_MODULE)
-        val res = entry.callAttr("init_runtime", appContext.filesDir.absolutePath, this).toString()
-        runtimeInitialized = true
-        return res
+        val overridePath = CoreHotUpdater.prepareOverrideForPythonBoot(appContext) { warnMsg ->
+            recordLog("WARNING", warnMsg)
+        }
+        if (overridePath != null) {
+            try {
+                py.getModule("sys").get("path")!!.callAttr("insert", 0, overridePath)
+                recordLog("INFO", "已挂载热更核心目录至 sys.path[0]：$overridePath")
+            } catch (t: Throwable) {
+                CoreHotUpdater.rollbackToBuiltin(appContext)
+                recordLog("ERROR", "挂载热更核心 sys.path 失败，已回滚至内置核心，请重启应用：${t.message}")
+                throw t
+            }
+        }
+        return try {
+            val entry = py.getModule(ENTRY_MODULE)
+            val res = entry.callAttr("init_runtime", appContext.filesDir.absolutePath, this).toString()
+            val ok = try {
+                JSONObject(res).optBoolean("ok", false)
+            } catch (_: Throwable) {
+                false
+            }
+            if (ok) {
+                CoreHotUpdater.markPythonBootSucceeded(appContext)
+                runtimeInitialized = true
+            } else if (overridePath != null) {
+                CoreHotUpdater.rollbackToBuiltin(appContext)
+                recordLog("WARNING", "热更核心 init_runtime 返回失败，已自动回滚至内置核心，请重启应用")
+            }
+            res
+        } catch (t: Throwable) {
+            if (overridePath != null) {
+                CoreHotUpdater.rollbackToBuiltin(appContext)
+                recordLog("ERROR", "热更核心启动异常，已自动回滚至内置核心，请重启应用恢复内置版：${t.message}")
+            }
+            throw t
+        }
     }
 
     fun listSongs(refresh: Boolean = false): String {

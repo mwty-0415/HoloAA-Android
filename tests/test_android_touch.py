@@ -2412,6 +2412,307 @@ class TestWideBoardOptimizer(unittest.TestCase):
         self.assertIn((expected_close, "安全关闭重置弹窗"), nav_danger.taps)
         self.assertFalse(any("确认重置" in lbl for _, lbl in nav_danger.taps))
 
+    def test_wide_20_9_ap_s_dots_rank_filter_category_lb_pill_and_result_fallback(self) -> None:
+        """20:9 (1600x720) 补 AP/S 全面适配 + 分类切全部 + 礼物 ×6 防误读 + 结算遮挡防卡死回归测试。"""
+        from holodreams_auto.config import Config
+        from holodreams_auto.nav.navigator import BTN_SONG_FILTER, GameNavigator
+        from holodreams_auto.nav.screens import (
+            SONG_FILTER_CHIPS,
+            SONG_RANK_ROI,
+            Screen,
+            classify,
+            song_select_dot_statuses,
+            song_select_filter_chip_on,
+            song_select_filter_drawer_open,
+            song_select_filter_vinyl_tab_active,
+            song_select_high_score,
+            song_select_rank,
+            song_select_selected_title,
+            song_select_white_card_x_span,
+            wide_point,
+            wide_roi,
+            wide_x_scale,
+        )
+        from holodreams_auto.result_reader import OcrItem
+
+        fw, fh = 1600, 720
+        sx = wide_x_scale(fw, fh)  # 0.8
+
+        # 1) 白卡左边缘锚定 + 4 个 AP/FC/空点精确标定（242.2, 263.5, 284.9, 306.2）
+        frame = np.full((fh, fw, 3), 35, dtype=np.uint8)
+        # 白色选中大卡片：设计 x0=218.4, x1=600.0 -> 像素 [273, 750)
+        x0_px = round(218.4 * fw / 1280.0)
+        x1_px = round(600.0 * fw / 1280.0)
+        frame[315:448, x0_px:x1_px] = (250, 250, 250)
+
+        span = song_select_white_card_x_span(frame)
+        self.assertIsNotNone(span)
+        assert span is not None
+        self.assertAlmostEqual(span[0], 218.4, delta=0.5)
+        self.assertAlmostEqual(span[1], 600.0, delta=0.5)
+
+        def _paint_dot(idx: int, mode: str) -> None:
+            cx_d = span[0] + (29.75 + idx * 26.67) * sx
+            cy_d = 430.5
+            cx_p = round(cx_d * fw / 1280.0)
+            cy_p = round(cy_d)
+            for dy in range(-6, 7):
+                for dx in range(-6, 7):
+                    if dx * dx + dy * dy <= 36:
+                        if mode == "ap":
+                            # 彩虹渐变（青蓝占 >=40% + 黄 + 粉紫多 hue 分布）
+                            if dy <= 0:
+                                bgr = (255, 220, 40)   # 青蓝 H~95
+                            elif dy <= 2:
+                                bgr = (40, 230, 250)   # 黄 H~27
+                            else:
+                                bgr = (220, 60, 240)   # 粉紫 H~152
+                        elif mode == "fc":
+                            bgr = (210, 60, 245)       # 粉紫 H~155
+                        else:
+                            bgr = (190, 190, 190)      # 低饱和灰
+                        frame[cy_p + dy, cx_p + dx] = bgr
+
+        _paint_dot(0, "ap")
+        _paint_dot(1, "none")
+        _paint_dot(2, "fc")
+        _paint_dot(3, "ap")
+        dots = song_select_dot_statuses(frame)
+        self.assertEqual(dots, {"easy": "ap", "normal": "none", "hard": "fc", "expert": "ap"})
+
+        # 2) 右侧右锚 Rank S 与最高得分（03189545 位于 x=827..959）及白卡左端误识 "F" 清理
+        rk_x, rk_y, rk_w, rk_h = wide_roi(SONG_RANK_ROI, fw, fh, anchor="right")
+        rx0 = round(rk_x * fw / 1280.0)
+        rx1 = round((rk_x + rk_w) * fw / 1280.0)
+        ry0 = round(rk_y)
+        ry1 = round(rk_y + rk_h)
+        rh = ry1 - ry0
+        # 顶黄 + 中粉 + 底青 + 居中白色 S 字笔划
+        frame[ry0 : ry0 + rh // 3, rx0:rx1] = (40, 230, 250)
+        frame[ry0 + rh // 3 : ry0 + 2 * rh // 3, rx0:rx1] = (210, 60, 245)
+        frame[ry0 + 2 * rh // 3 : ry1, rx0:rx1] = (250, 210, 40)
+        frame[ry0 + 8 : ry1 - 8, rx0 + (rx1 - rx0) // 3 : rx0 + 2 * (rx1 - rx0) // 3] = (255, 255, 255)
+
+        song_items = [
+            OcrItem(224.0, 330.0, 18.0, 26.0, "F"),
+            OcrItem(255.0, 330.0, 220.0, 28.0, "BIBBIDIBA"),
+            OcrItem(827.0, 452.0, 132.0, 26.0, "03189545"),
+        ]
+        self.assertEqual(song_select_selected_title(song_items, frame=frame), "BIBBIDIBA")
+        self.assertEqual(song_select_high_score(song_items, frame=frame), 3189545)
+        self.assertEqual(song_select_high_score(song_items), 3189545)
+        self.assertEqual(song_select_rank(frame, song_items), "S")
+
+        # 3) 20:9 右锚筛选抽屉检测与芯片点击（精确命中漏斗 x=976，避开 MV 区第二个「全部」）
+        drawer_frame = np.full((fh, fw, 3), 240, dtype=np.uint8)
+        lb_roi = wide_roi((830, 618, 160, 6), fw, fh, anchor="right")
+        drawer_frame[
+            round(lb_roi[1]) : round(lb_roi[1] + lb_roi[3]),
+            round(lb_roi[0] * fw / 1280.0) : round((lb_roi[0] + lb_roi[2]) * fw / 1280.0),
+        ] = (230, 120, 30)  # 蓝条高亮
+        all_cx, all_cy = SONG_FILTER_CHIPS["all"]
+        all_chip_roi = wide_roi((all_cx - 62, all_cy - 8, 16, 17), fw, fh, anchor="right")
+        drawer_frame[
+            round(all_chip_roi[1]) : round(all_chip_roi[1] + all_chip_roi[3]),
+            round(all_chip_roi[0] * fw / 1280.0) : round((all_chip_roi[0] + all_chip_roi[2]) * fw / 1280.0),
+        ] = (230, 120, 30)  # 「全部」亮蓝
+
+        self.assertTrue(song_select_filter_vinyl_tab_active(drawer_frame))
+        self.assertTrue(song_select_filter_chip_on(drawer_frame, "all"))
+        self.assertFalse(song_select_filter_chip_on(drawer_frame, "not_ap"))
+
+        drawer_items = [
+            OcrItem(920.0, 52.0, 60.0, 28.0, "筛选"),
+            OcrItem(940.0, 248.0, 90.0, 26.0, "通关状态"),
+            OcrItem(965.0, 295.0, 50.0, 24.0, "全部"),       # 通关状态区的「全部」
+            OcrItem(965.0, 540.0, 50.0, 24.0, "全部"),       # 下方 MV 区的第二个「全部」（绝不可误点）
+            OcrItem(965.0, 428.0, 90.0, 24.0, "未达成AP"),
+            OcrItem(1120.0, 428.0, 100.0, 24.0, "未获得S评分"),
+            OcrItem(1224.0, 42.0, 28.0, 28.0, "×"),
+        ]
+        self.assertTrue(song_select_filter_drawer_open(drawer_items))
+
+        class _StubSrc:
+            size = (fw, fh)
+
+            def __init__(self, f: np.ndarray) -> None:
+                self._f = f
+
+            def grab(self):
+                return self._f, 1.0
+
+        class _StubTouch:
+            def down(self, f, x, y):
+                pass
+
+            def move(self, f, x, y):
+                pass
+
+            def up(self, f):
+                pass
+
+            def flush(self):
+                pass
+
+            def release_all(self):
+                pass
+
+        nav_f = GameNavigator(Config(), _StubSrc(drawer_frame), _StubTouch(), ocr=None)  # type: ignore[arg-type]
+        taps_f: list[tuple[tuple[int, int], str]] = []
+        nav_f.tap = lambda pt, label="": taps_f.append((pt, label))  # type: ignore[method-assign]
+        nav_f._sleep = lambda _s: None  # type: ignore[method-assign]
+        look_seq = iter([(Screen.UNKNOWN, drawer_items), (Screen.SONG_SELECT, [])])
+        nav_f.look = lambda: next(look_seq, (Screen.SONG_SELECT, []))  # type: ignore[method-assign]
+        nav_f._frame = drawer_frame
+
+        self.assertTrue(nav_f.apply_song_clear_filter(require_ap=True, require_s=True))
+        self.assertEqual(taps_f[0][0], wide_point(BTN_SONG_FILTER, fw, fh, anchor="right"))
+        self.assertEqual(taps_f[0][0], (976, 52))
+        # 取消全选点的是通关状态区 y~307 的「全部」，而非 MV 区 y=552 的「全部」
+        all_taps = [pt for pt, lbl in taps_f if "取消通关状态全选" in lbl]
+        self.assertEqual(len(all_taps), 1)
+        self.assertLess(all_taps[0][1], 480)
+
+        # 4) ensure_song_category_all：宽屏左下角从「喜爱」->「课题曲」->「全部」自动切换
+        nav_cat = GameNavigator(Config(), _StubSrc(frame), _StubTouch(), ocr=None)  # type: ignore[arg-type]
+        cat_taps: list[tuple[tuple[int, int], str]] = []
+        nav_cat.tap = lambda pt, label="": cat_taps.append((pt, label))  # type: ignore[method-assign]
+        nav_cat._sleep = lambda _s: None  # type: ignore[method-assign]
+        nav_cat._items = [OcrItem(110.0, 608.0, 52.0, 26.0, "喜爱"), OcrItem(115.0, 642.0, 40.0, 22.0, "12")]
+        cat_looks = iter([
+            (Screen.SONG_SELECT, [OcrItem(110.0, 608.0, 60.0, 26.0, "课题曲"), OcrItem(115.0, 642.0, 40.0, 22.0, "8")]),
+            (Screen.SONG_SELECT, [OcrItem(110.0, 608.0, 52.0, 26.0, "全部"), OcrItem(115.0, 642.0, 48.0, 22.0, "237")]),
+        ])
+        nav_cat.look = lambda: next(cat_looks)  # type: ignore[method-assign]
+        final_items = nav_cat.ensure_song_category_all()
+        self.assertEqual(len(cat_taps), 2)
+        self.assertTrue(any(it.text == "全部" for it in final_items))
+
+        # 5) _parse_lb_pill_text 绝不把礼物倍率误读为体力消耗
+        self.assertIsNone(GameNavigator._parse_lb_pill_text("品×6"))
+        self.assertIsNone(GameNavigator._parse_lb_pill_text("|×17"))
+        self.assertIsNone(GameNavigator._parse_lb_pill_text("/×5"))
+        self.assertEqual(GameNavigator._parse_lb_pill_text("×3 | 🎁×17"), 3)
+        self.assertEqual(GameNavigator._parse_lb_pill_text("×1/品×6"), 1)
+        self.assertEqual(GameNavigator._parse_lb_pill_text("×0"), 0)
+
+        # 6) 结算页左上角被遮挡时仍能识别并快速离开，不干等 90 秒
+        occluded_exp = [
+            OcrItem(420.0, 220.0, 120.0, 28.0, "获得EXP"),
+            OcrItem(420.0, 260.0, 140.0, 28.0, "乐曲长度加成"),
+            OcrItem(1080.0, 636.0, 120.0, 36.0, "下一步"),
+        ]
+        self.assertEqual(classify(occluded_exp), Screen.RESULT_EXP_NEXT)
+        occluded_reward = [
+            OcrItem(420.0, 220.0, 120.0, 28.0, "课程Pt"),
+            OcrItem(1080.0, 636.0, 120.0, 36.0, "下一步"),
+        ]
+        self.assertEqual(classify(occluded_reward), Screen.RESULT_REWARD)
+
+        nav_res = GameNavigator(Config(), _StubSrc(frame), _StubTouch(), ocr=None)  # type: ignore[arg-type]
+        res_taps: list[tuple[tuple[int, int], str]] = []
+        nav_res.tap = lambda pt, label="": res_taps.append((pt, label))  # type: ignore[method-assign]
+        nav_res._sleep = lambda _s: None  # type: ignore[method-assign]
+        res_seq = iter([
+            (Screen.UNKNOWN, [OcrItem(1080.0, 636.0, 120.0, 36.0, "下一步")]),
+            (Screen.SONG_SELECT, [OcrItem(100.0, 30.0, 120.0, 30.0, "乐曲选择")]),
+        ])
+        nav_res.look = lambda: next(res_seq)  # type: ignore[method-assign]
+        nav_res._is_active_gameplay = lambda _its: False  # type: ignore[method-assign]
+        self.assertEqual(nav_res.leave_result(timeout_s=5.0), Screen.SONG_SELECT)
+        self.assertTrue(any("下一步（结算兜底）" in lbl for _, lbl in res_taps))
+
+    def test_v71_bad_misread_guard_ap_s_chinese_alias_category_debounce_and_wide_title_trim(self) -> None:
+        """v7.1 精修回归：COMBO==PERFECT 防 BAD=5 误读、补 AP/S 中文别名、分类首读未识别防抖与宽屏曲名去音浪尾噪。"""
+        from holodreams_auto.config import Config, DIFFICULTIES, parse_ap_s_difficulties
+        from holodreams_auto.nav.navigator import GameNavigator
+        from holodreams_auto.nav.screens import Screen, song_select_selected_title
+        from holodreams_auto.result_reader import OcrItem, parse_totals
+
+        # 1) parse_totals 物理防误读：PERFECT=330, COMBO=330, GREAT=0, GOOD=0, MISS=0, BAD=5 -> BAD 修正为 0 且判 AP
+        ap_misread_items = [
+            OcrItem(700.0, 210.0, 120.0, 26.0, "PERFECT"),
+            OcrItem(880.0, 210.0, 60.0, 26.0, "330"),
+            OcrItem(700.0, 245.0, 120.0, 26.0, "GREAT"),
+            OcrItem(880.0, 245.0, 40.0, 26.0, "0"),
+            OcrItem(700.0, 280.0, 120.0, 26.0, "GOOD"),
+            OcrItem(880.0, 280.0, 40.0, 26.0, "0"),
+            OcrItem(700.0, 315.0, 120.0, 26.0, "BAD"),
+            OcrItem(880.0, 315.0, 40.0, 26.0, "5"),
+            OcrItem(700.0, 350.0, 120.0, 26.0, "MISS"),
+            OcrItem(880.0, 350.0, 40.0, 26.0, "0"),
+            OcrItem(140.0, 460.0, 120.0, 26.0, "MAX COMBO"),
+            OcrItem(320.0, 460.0, 60.0, 26.0, "330"),
+        ]
+        res_fixed = parse_totals(ap_misread_items)
+        self.assertEqual(res_fixed.counts.get("bad"), 0)
+        self.assertTrue(res_fixed.is_all_perfect)
+
+        # 负向校验：真实断连（COMBO=200 != PERFECT=330）时保留 BAD=5
+        broken_combo_items = [
+            *ap_misread_items[:-1],
+            OcrItem(320.0, 460.0, 60.0, 26.0, "200"),
+        ]
+        res_broken = parse_totals(broken_combo_items)
+        self.assertEqual(res_broken.counts.get("bad"), 5)
+        self.assertFalse(res_broken.is_all_perfect)
+
+        # 2) parse_ap_s_difficulties 兼容中文别名 "全部" / "全难度"
+        self.assertEqual(parse_ap_s_difficulties("全部"), DIFFICULTIES)
+        self.assertEqual(parse_ap_s_difficulties("全难度"), DIFFICULTIES)
+        self.assertEqual(parse_ap_s_difficulties("expert,全部"), DIFFICULTIES)
+        self.assertEqual(parse_ap_s_difficulties("all"), DIFFICULTIES)
+
+        # 3) ensure_song_category_all 首读未识别防抖：先等 0.55s 重 look() 见「全部」直接返回，0 点击不切偏
+        fw, fh = 1600, 720
+        frame = np.full((fh, fw, 3), 35, dtype=np.uint8)
+        x0_px = round(218.4 * fw / 1280.0)
+        x1_px = round(600.0 * fw / 1280.0)
+        frame[315:448, x0_px:x1_px] = (250, 250, 250)
+
+        class _StubSrc:
+            size = (fw, fh)
+
+            def grab(self):
+                return frame, 1.0
+
+        class _StubTouch:
+            def down(self, f, x, y):
+                pass
+
+            def move(self, f, x, y):
+                pass
+
+            def up(self, f):
+                pass
+
+            def flush(self):
+                pass
+
+            def release_all(self):
+                pass
+
+        nav_db = GameNavigator(Config(), _StubSrc(), _StubTouch(), ocr=None)  # type: ignore[arg-type]
+        db_taps: list[tuple[tuple[int, int], str]] = []
+        db_sleeps: list[float] = []
+        nav_db.tap = lambda pt, label="": db_taps.append((pt, label))  # type: ignore[method-assign]
+        nav_db._sleep = lambda s: db_sleeps.append(float(s))  # type: ignore[method-assign]
+        nav_db._items = []  # 结算回选曲页动画未稳，左下角尚未出字
+        nav_db.look = lambda: (Screen.SONG_SELECT, [OcrItem(110.0, 608.0, 52.0, 26.0, "全部")])  # type: ignore[method-assign]
+        out_items = nav_db.ensure_song_category_all()
+        self.assertEqual(db_taps, [], "防抖重读已见「全部」时绝不可误点切换分类")
+        self.assertEqual(db_sleeps, [0.55])
+        self.assertTrue(any(it.text == "全部" for it in out_items))
+
+        # 4) 宽屏白卡右缘收紧至 72*sx，过滤右侧音浪动画尾噪（11|01 / ||）且保留完整曲名
+        noisy_title_items = [
+            OcrItem(224.0, 330.0, 18.0, 26.0, "F"),
+            OcrItem(255.0, 330.0, 230.0, 28.0, "Color Rise Harmony"),
+            OcrItem(552.0, 330.0, 38.0, 26.0, "11|01"),
+            OcrItem(582.0, 330.0, 14.0, 26.0, "||"),
+        ]
+        self.assertEqual(song_select_selected_title(noisy_title_items, frame=frame), "Color Rise Harmony")
+
 
 if __name__ == "__main__":
     unittest.main()

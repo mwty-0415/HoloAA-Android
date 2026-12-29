@@ -1288,7 +1288,7 @@ def song_select_selected_title(items: list[OcrItem], frame: np.ndarray | None = 
     if wide:
         if span is not None:
             x0 = max(80.0, span[0])
-            x1 = min(620.0, max(x0 + 120.0, span[1] - 56.0 * sx))
+            x1 = min(620.0, max(x0 + 120.0, span[1] - 72.0 * sx))
             title_roi: Rect = (x0, 322.0, x1 - x0, 50.0)
         else:
             title_roi = (80.0, 322.0, 540.0, 50.0)

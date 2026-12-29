@@ -492,12 +492,44 @@ class TestAndroidM1EntryAndProject(unittest.TestCase):
             "fun saveBoardPlanJson(",
             "fun getSavedBoardPlanSummary()",
             "fun startBoardOptimize(",
+            "CoreHotUpdater.prepareOverrideForPythonBoot",
+            "CoreHotUpdater.markPythonBootSucceeded",
+            "CoreHotUpdater.rollbackToBuiltin",
+            'py.getModule("sys").get("path")!!.callAttr("insert", 0, overridePath)',
         ):
-            self.assertIn(token, bridge_txt, f"AndroidHostBridge.kt 缺少 M1.5/M2 逻辑: {token}")
+            self.assertIn(token, bridge_txt, f"AndroidHostBridge.kt 缺少 M1.5/M2/M2-C 逻辑: {token}")
         self.assertNotIn("elapsedRealtimeNanos", bridge_txt)
         self.assertNotIn('builtins.callAttr("eval"', bridge_txt)
         self.assertNotIn("eval(", bridge_txt)
         self.assertNotIn("import com.chaquo.python.PyObject", bridge_txt)
+
+        # CoreHotUpdater：M2-C 一键热更新器安全白名单、路径防穿越与 .booting 崩溃自救静态体检
+        hot_updater_txt = (
+            android_root
+            / "app"
+            / "src"
+            / "main"
+            / "java"
+            / "dev"
+            / "holoaa"
+            / "app"
+            / "update"
+            / "CoreHotUpdater.kt"
+        ).read_text(encoding="utf-8")
+        for token in (
+            "package dev.holoaa.app.update",
+            "https://github.com/mwty-0415/HoloAA-Android/releases/download/core-latest/",
+            "githubusercontent.com",
+            "MAX_BUNDLE_BYTES",
+            'BOOTING_SENTINEL = ".booting"',
+            "fun checkUpdate(",
+            "fun downloadAndInstall(",
+            "fun rollbackToBuiltin(",
+            "fun prepareOverrideForPythonBoot(",
+            "fun markPythonBootSucceeded(",
+            "canonicalFile",
+        ):
+            self.assertIn(token, hot_updater_txt, f"CoreHotUpdater.kt 缺少关键安全逻辑: {token}")
 
         # AndroidOnnxOcrRunner：原生 ONNX Runtime 推理器静态体检
         ocr_runner_txt = (
@@ -567,6 +599,15 @@ class TestAndroidM1EntryAndProject(unittest.TestCase):
             "bridge.getSavedBoardPlanSummary",
             'lbOptions.indexOf("自动")',
             'taskMode == "clear_boost" && lbSel == "0"',
+            "spinnerApsDifficulties",
+            "全难度 (EASY~EXPERT)",
+            "CoreHotUpdater",
+            "btnCheckHotUpdate",
+            "btnRollbackCore",
+            "cardModeDaily",
+            "cardModeMulti",
+            "multi_grade",
+            "multi_party",
         ):
             self.assertIn(token, main_act_txt, f"MainActivity.kt 缺少关键逻辑: {token}")
 
@@ -630,6 +671,9 @@ class TestAndroidM1EntryAndProject(unittest.TestCase):
             "bridge.startBoardOptimize(",
             "autoCollapse = true",
             "setCollapsed(true)",
+            '"daily"',
+            '"multi_grade"',
+            '"multi_party"',
         ):
             self.assertIn(token, floating_txt, f"FloatingControlService.kt 缺少多模式逻辑: {token}")
 
@@ -646,15 +690,33 @@ class TestAndroidM1EntryAndProject(unittest.TestCase):
             "btn_clear_logs",
             "switch_auto_detect",
             "btn_test_ocr",
+            "card_hot_update",
+            "txt_core_status",
+            "btn_check_hot_update",
+            "btn_rollback_core",
             "spinner_task_mode",
             "card_mode_standalone",
             "card_mode_farm",
             "card_mode_aps",
+            "spinner_aps_difficulties",
             "card_mode_board",
+            "card_mode_daily",
+            "switch_daily_park",
+            "switch_daily_capsule",
+            "switch_daily_missions",
+            "switch_daily_pass",
+            "switch_daily_event",
+            "switch_daily_shop",
+            "switch_daily_gifts",
+            "card_mode_multi",
+            "spinner_multi_room_type",
+            "spinner_multi_difficulty",
+            "spinner_multi_lb_cost",
             "btn_open_board_webview",
             "btn_import_board_clipboard",
         ):
             self.assertIn(token, layout_txt, f"activity_main.xml 缺少界面元素: {token}")
+        self.assertNotIn("edit_aps_difficulties", layout_txt)
         for token in (
             "偏移(ms):",
             "流速:",
@@ -687,6 +749,12 @@ class TestAndroidM1EntryAndProject(unittest.TestCase):
         self.assertIn("app-debug.apk", wf_txt)
         self.assertIn("holoaa-android-m1-artifacts", wf_txt)
         self.assertIn("holoaa-core-bundle.zip", wf_txt)
+        self.assertIn("dist/core-latest.json", wf_txt)
+        self.assertEqual(wf_data.get("permissions", {}).get("contents"), "write")
+        self.assertIn("Publish Core Hot-Update Bundle (core-latest release)", wf_txt)
+        self.assertIn("gh release view core-latest", wf_txt)
+        self.assertIn("gh release upload core-latest", wf_txt)
+        self.assertIn("gh release create core-latest", wf_txt)
 
     def test_host_adapter_signed_java_byte_array_and_clock_domain_guard(self) -> None:
         """校验 _HostAdapter 零拷贝解码有符号 int8 数组（含 -128..-1）与异常时钟戳自动拉回 perf_counter()。"""
@@ -1596,6 +1664,169 @@ class TestAndroidM1EntryAndProject(unittest.TestCase):
             joined_b = "\n".join(m for _, m in board_logs)
             self.assertIn("检测到钻石字样，立即安全关闭", joined_b)
             self.assertIn("自动点面板已完成：执行重置=1，解锁=2", joined_b)
+
+    def test_m2c_build_core_bundle_latest_json_and_m3_daily_and_multi_modes(self) -> None:
+        """M2-C + M3：校验 core-latest.json 元数据生成，以及 start_auto_task('daily' / 'multi_grade' / 'multi_party') 闭环。"""
+        import logging as _logging
+        from holodreams_auto.nav.daily import DAILY_JOBS
+        from tools.build_core_bundle import (
+            BUNDLE_NAME,
+            DEFAULT_DOWNLOAD_URL,
+            LATEST_META_NAME,
+            MOBILE_CORE_MODULES,
+            build_core_bundle,
+        )
+
+        # 1) M2-C：build_core_bundle 纳入 minigames & park_mover，并原子生成 core-latest.json
+        self.assertIn("holodreams_auto.minigames", MOBILE_CORE_MODULES)
+        self.assertIn("holodreams_auto.nav.park_mover", MOBILE_CORE_MODULES)
+        with tempfile.TemporaryDirectory() as tmp_out:
+            res = build_core_bundle(out_dir=tmp_out)
+            latest_path = Path(res["latest_meta_path"])
+            self.assertTrue(latest_path.is_file())
+            self.assertEqual(latest_path.name, LATEST_META_NAME)
+            meta = json.loads(latest_path.read_text(encoding="utf-8"))
+            for key in (
+                "version",
+                "min_apk_api_version",
+                "file_count",
+                "size_bytes",
+                "bundle_name",
+                "bundle_sha256",
+                "git_commit",
+                "built_at_utc",
+                "download_url",
+            ):
+                self.assertIn(key, meta)
+            self.assertEqual(meta["bundle_name"], BUNDLE_NAME)
+            self.assertEqual(meta["bundle_sha256"], res["sha256"])
+            self.assertEqual(meta["size_bytes"], res["size_bytes"])
+            self.assertEqual(meta["file_count"], res["file_count"])
+            self.assertEqual(meta["min_apk_api_version"], 1)
+            self.assertEqual(meta["download_url"], DEFAULT_DOWNLOAD_URL)
+
+            import zipfile
+
+            pause_arc = "holodreams_auto/assets/play_pause.png"
+            with zipfile.ZipFile(res["zip_path"], "r") as zf:
+                self.assertIn(pause_arc, set(zf.namelist()))
+                manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
+                self.assertIn(pause_arc, manifest["files_sha256"])
+                self.assertEqual(
+                    manifest["files_sha256"][pause_arc],
+                    hashlib.sha256(zf.read(pause_arc)).hexdigest(),
+                )
+
+        class _OcrHost(_MockAndroidHost):
+            def ocr_read(self, _bgr, _w, _h, _roi):
+                return []
+
+        host = _OcrHost(width=1600, height=720)
+        with tempfile.TemporaryDirectory() as tmp:
+            android_entry.init_runtime(tmp, host)
+
+            # 2) M3 一键日常：非法项目拦截 + 默认 7 项与子集闭环执行
+            bad_daily = json.loads(
+                android_entry.start_auto_task(json.dumps({"mode": "daily", "daily_jobs": ["park", "invalid_job"]}))
+            )
+            self.assertFalse(bad_daily["ok"])
+            empty_daily = json.loads(
+                android_entry.start_auto_task(json.dumps({"mode": "daily", "daily_jobs": []}))
+            )
+            self.assertFalse(empty_daily["ok"])
+
+            called_go_home: list[float] = []
+            called_daily_jobs: list[list[str]] = []
+            daily_logs: list[tuple[str, str]] = []
+            done_daily = threading.Event()
+
+            class _FakeDailyNav:
+                humanizer = None
+
+                def go_home(self, timeout_s: float = 60.0) -> None:
+                    called_go_home.append(timeout_s)
+
+                def run_daily(self, jobs) -> list[str]:
+                    called_daily_jobs.append(list(jobs))
+                    _logging.getLogger("holodreams_auto.nav.daily").info("扭蛋明猩：0 钻每日 3 抽完成")
+                    done_daily.set()
+                    return []
+
+            with mock.patch("holodreams_auto.android_entry.make_navigator", return_value=_FakeDailyNav()):
+                res_d = json.loads(
+                    android_entry.start_auto_task(
+                        json.dumps({"mode": "daily"}),
+                        log_callback=lambda lvl, msg: daily_logs.append((lvl, msg)),
+                    )
+                )
+                self.assertTrue(res_d["ok"])
+                self.assertEqual(res_d["mode"], "daily")
+                self.assertEqual(res_d["daily_jobs"], list(DAILY_JOBS.keys()))
+                self.assertTrue(done_daily.wait(timeout=3.0))
+                android_entry.stop_play(timeout_s=3.0)
+
+            self.assertEqual(called_go_home, [90.0])
+            self.assertEqual(called_daily_jobs, [list(DAILY_JOBS.keys())])
+            joined_d = "\n".join(m for _, m in daily_logs)
+            self.assertIn("扭蛋明猩：0 钻每日 3 抽完成", joined_d)
+            self.assertIn("一键日常已全部完成（共 7 项）", joined_d)
+
+            # 3) M3 共同演出：multi_grade 与 multi_party 均走 10 指看谱并正确透传 live_mode
+            for m_mode in ("multi_grade", "multi_party"):
+                captured_cfg: list[object] = []
+                m_logs: list[tuple[str, str]] = []
+                done_m = threading.Event()
+
+                class _FakeMultiRunner:
+                    last_ap_s_summary = ""
+
+                    def __init__(self, cfg, nav, session, store, stop=None) -> None:
+                        captured_cfg.append(cfg)
+
+                    def run(self) -> int:
+                        _logging.getLogger("holodreams_auto.runner").info("共同演出 %s 完成 1 局", m_mode)
+                        done_m.set()
+                        return 1
+
+                with (
+                    mock.patch("holodreams_auto.android_entry.make_navigator") as m_nav,
+                    mock.patch("holodreams_auto.android_entry.PlaySession") as m_sess,
+                    mock.patch("holodreams_auto.android_entry.Runner", new=_FakeMultiRunner),
+                ):
+                    m_nav.return_value = mock.MagicMock(humanizer=None)
+                    m_sess.return_value = mock.MagicMock()
+                    res_m = json.loads(
+                        android_entry.start_auto_task(
+                            json.dumps(
+                                {
+                                    "mode": m_mode,
+                                    "difficulty": "hard",
+                                    "runs": 3,
+                                    "clear_boost": True,
+                                    "lb_auto": True,
+                                }
+                            ),
+                            log_callback=lambda lvl, msg: m_logs.append((lvl, msg)),
+                        )
+                    )
+                    self.assertTrue(res_m["ok"])
+                    self.assertEqual(res_m["mode"], m_mode)
+                    self.assertEqual(res_m["live_mode"], m_mode)
+                    self.assertTrue(done_m.wait(timeout=3.0))
+                    android_entry.stop_play(timeout_s=3.0)
+
+                self.assertEqual(len(captured_cfg), 1)
+                rcfg = captured_cfg[0]
+                self.assertEqual(rcfg.device.backend, "android_local")
+                self.assertEqual(rcfg.game.live_mode, m_mode)
+                self.assertEqual(rcfg.game.difficulty, "hard")
+                self.assertEqual(rcfg.game.play_method, "chart")
+                self.assertEqual(rcfg.play.mode, "chart")
+                self.assertFalse(rcfg.loop.auto_live)
+                self.assertTrue(rcfg.loop.clear_boost)
+                self.assertTrue(rcfg.game.lb_auto)
+                self.assertEqual(rcfg.loop.runs, 3)
+                self.assertIn(f"共同演出 {m_mode} 完成 1 局", "\n".join(m for _, m in m_logs))
 
 
 if __name__ == "__main__":

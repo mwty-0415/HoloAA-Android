@@ -11,12 +11,14 @@ import android.media.projection.MediaProjectionManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Process
 import android.provider.Settings
 import android.view.View
 import android.widget.AdapterView
 import android.widget.ArrayAdapter
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
@@ -25,6 +27,7 @@ import dev.holoaa.app.bridge.AndroidHostBridge
 import dev.holoaa.app.capture.ScreenCaptureService
 import dev.holoaa.app.databinding.ActivityMainBinding
 import dev.holoaa.app.shizuku.ShizukuTouchClient
+import dev.holoaa.app.update.CoreHotUpdater
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -129,6 +132,7 @@ class MainActivity : AppCompatActivity() {
         setupTaskModeAndSpinners()
         setupClickListeners()
         refreshPermissionBadges()
+        refreshCoreHotUpdateStatus()
         initPythonAndSongs(refreshSongs = false)
     }
 
@@ -158,10 +162,12 @@ class MainActivity : AppCompatActivity() {
 
     private fun setupTaskModeAndSpinners() {
         val modes = listOf(
-            "单机打歌（自动识曲 / 手动）",
-            "目标刷分 / 清体力",
-            "自动补 AP / S",
+            "单机打歌（看谱 10 指）",
+            "目标刷分 / 自动清体力",
+            "自动补 AP/S",
             "自动点面板（0 钻石保护）",
+            "一键日常（7 项全自动，0 钻石保护）",
+            "共同演出（公开匹配 / 派对房）",
         )
         binding.spinnerTaskMode.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_item, modes).apply {
             setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
@@ -210,6 +216,38 @@ class MainActivity : AppCompatActivity() {
         }
         binding.spinnerApsTarget.adapter = apsTargetAdapter
         binding.spinnerApsTarget.setSelection(0)
+
+        val apsDiffOptions = listOf(
+            "全难度 (EASY~EXPERT)",
+            "EXPERT",
+            "HARD",
+            "NORMAL",
+            "EASY",
+        )
+        val apsDiffAdapter = ArrayAdapter(this, android.R.layout.simple_spinner_item, apsDiffOptions).apply {
+            setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
+        }
+        binding.spinnerApsDifficulties.adapter = apsDiffAdapter
+        binding.spinnerApsDifficulties.setSelection(1)
+
+        val multiRoomTypes = listOf("公开匹配 (GRADE)", "派对房间 (PARTY)")
+        val multiRoomAdapter = ArrayAdapter(this, android.R.layout.simple_spinner_item, multiRoomTypes).apply {
+            setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
+        }
+        binding.spinnerMultiRoomType.adapter = multiRoomAdapter
+        binding.spinnerMultiRoomType.setSelection(0)
+
+        val multiDiffAdapter = ArrayAdapter(this, android.R.layout.simple_spinner_item, diffs).apply {
+            setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
+        }
+        binding.spinnerMultiDifficulty.adapter = multiDiffAdapter
+        binding.spinnerMultiDifficulty.setSelection(0)
+
+        val multiLbAdapter = ArrayAdapter(this, android.R.layout.simple_spinner_item, lbOptions).apply {
+            setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
+        }
+        binding.spinnerMultiLbCost.adapter = multiLbAdapter
+        binding.spinnerMultiLbCost.setSelection(lbOptions.indexOf("自动").coerceAtLeast(0))
     }
 
     private fun updateModeCardsVisibility(position: Int) {
@@ -217,6 +255,8 @@ class MainActivity : AppCompatActivity() {
         binding.cardModeFarm.visibility = if (position == 1) View.VISIBLE else View.GONE
         binding.cardModeAps.visibility = if (position == 2) View.VISIBLE else View.GONE
         binding.cardModeBoard.visibility = if (position == 3) View.VISIBLE else View.GONE
+        binding.cardModeDaily.visibility = if (position == 4) View.VISIBLE else View.GONE
+        binding.cardModeMulti.visibility = if (position == 5) View.VISIBLE else View.GONE
         if (position == 3) {
             refreshBoardPlanSummary()
         }
@@ -269,6 +309,14 @@ class MainActivity : AppCompatActivity() {
         binding.btnGrantCapture.setOnClickListener {
             val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
             screenCaptureLauncher.launch(mpm.createScreenCaptureIntent())
+        }
+
+        binding.btnCheckHotUpdate.setOnClickListener {
+            runCheckHotUpdate()
+        }
+
+        binding.btnRollbackCore.setOnClickListener {
+            runRollbackBuiltinCore()
         }
 
         binding.btnRefreshSongs.setOnClickListener {
@@ -362,7 +410,14 @@ class MainActivity : AppCompatActivity() {
                         2 -> "s"
                         else -> "both"
                     }
-                    val apsDiffs = binding.editApsDifficulties.text?.toString()?.trim().orEmpty().ifBlank { "expert" }
+                    val apsDiffs = when (binding.spinnerApsDifficulties.selectedItemPosition) {
+                        0 -> "all"
+                        1 -> "expert"
+                        2 -> "hard"
+                        3 -> "normal"
+                        4 -> "easy"
+                        else -> "expert"
+                    }
                     val apsRetries = binding.editApsMaxRetries.text?.toString()?.trim()?.toIntOrNull()?.coerceAtLeast(1) ?: 2
                     val lbSel = binding.spinnerApsLbCost.selectedItem?.toString() ?: "0"
 
@@ -390,6 +445,49 @@ class MainActivity : AppCompatActivity() {
                     payload.put("reconcile", binding.switchBoardReconcile.isChecked)
                     payload.put("dry_run", binding.switchBoardDryRun.isChecked)
                     modeDesc = "自动点面板(0钻石保护)"
+                }
+
+                4 -> {
+                    val jobs = JSONArray()
+                    if (binding.switchDailyPark.isChecked) jobs.put("park")
+                    if (binding.switchDailyCapsule.isChecked) jobs.put("capsule")
+                    if (binding.switchDailyMissions.isChecked) jobs.put("missions")
+                    if (binding.switchDailyPass.isChecked) jobs.put("pass")
+                    if (binding.switchDailyEvent.isChecked) jobs.put("event")
+                    if (binding.switchDailyShop.isChecked) jobs.put("shop")
+                    if (binding.switchDailyGifts.isChecked) jobs.put("gifts")
+                    if (jobs.length() == 0) {
+                        Toast.makeText(this, "请至少勾选 1 项日常任务", Toast.LENGTH_LONG).show()
+                        return@setOnClickListener
+                    }
+                    taskMode = "daily"
+                    payload.put("mode", "daily")
+                    payload.put("daily_jobs", jobs)
+                    payload.put("offset_ms", offsetMs)
+                    payload.put("note_speed", noteSpeed)
+                    modeDesc = "一键日常(${jobs.length()}项/0钻保护)"
+                }
+
+                5 -> {
+                    taskMode = if (binding.spinnerMultiRoomType.selectedItemPosition == 1) {
+                        "multi_party"
+                    } else {
+                        "multi_grade"
+                    }
+                    val multiDiff = binding.spinnerMultiDifficulty.selectedItem?.toString() ?: "expert"
+                    val multiRuns = binding.editMultiRuns.text?.toString()?.trim()?.toIntOrNull()?.coerceAtLeast(0) ?: 0
+                    val multiClearBoost = binding.switchMultiClearBoost.isChecked
+                    val multiLbSel = binding.spinnerMultiLbCost.selectedItem?.toString() ?: "自动"
+
+                    payload.put("mode", taskMode)
+                    payload.put("difficulty", multiDiff)
+                    payload.put("runs", multiRuns)
+                    payload.put("clear_boost", multiClearBoost)
+                    payload.put("offset_ms", offsetMs)
+                    payload.put("note_speed", noteSpeed)
+                    applyLbOptionToPayload(payload, multiLbSel)
+                    val roomTag = if (taskMode == "multi_party") "派对房" else "公开匹配"
+                    modeDesc = "共同演出/$roomTag [$multiDiff]"
                 }
             }
 
@@ -433,6 +531,137 @@ class MainActivity : AppCompatActivity() {
             bridge.clearLogs()
             syncLogsFromBridge()
             Toast.makeText(this, "日志已清空", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun refreshCoreHotUpdateStatus() {
+        val info = CoreHotUpdater.getLocalCoreInfo(this)
+        binding.txtCoreStatus.text = if (info.isOverrideActive) {
+            val tag = info.gitCommit.ifBlank { info.version.ifBlank { info.bundleSha256.take(8) } }
+            "当前核心：热更核心 $tag"
+        } else {
+            getString(R.string.core_status_builtin)
+        }
+        binding.btnRollbackCore.isEnabled = info.isOverrideActive
+    }
+
+    private fun runCheckHotUpdate() {
+        binding.btnCheckHotUpdate.isEnabled = false
+        appendLog("INFO", "正在检查核心热更新…")
+        lifecycleScope.launch(Dispatchers.IO) {
+            try {
+                val res = CoreHotUpdater.checkUpdate(this@MainActivity)
+                withContext(Dispatchers.Main) {
+                    refreshCoreHotUpdateStatus()
+                    if (!res.compatible || !res.hasUpdate || res.remote == null) {
+                        appendLog("INFO", res.message)
+                        Toast.makeText(this@MainActivity, res.message, Toast.LENGTH_LONG).show()
+                    } else {
+                        val meta = res.remote
+                        val sizeKb = String.format(Locale.US, "%.1f KiB", meta.sizeBytes / 1024.0)
+                        AlertDialog.Builder(this@MainActivity)
+                            .setTitle("发现新核心热更新")
+                            .setMessage(
+                                "版本：${meta.version}\n" +
+                                    "提交：${meta.gitCommit.ifBlank { "-" }}\n" +
+                                    "体积：$sizeKb（${meta.fileCount} 个文件）\n" +
+                                    "构建时间：${meta.builtAtUtc}\n\n" +
+                                    "下载校验并安装后重启生效；若启动异常将自动回滚内置核心。",
+                            )
+                            .setPositiveButton("立即下载更新") { _, _ ->
+                                runDownloadAndInstallHotUpdate(meta)
+                            }
+                            .setNegativeButton("暂不更新", null)
+                            .show()
+                    }
+                }
+            } catch (t: Throwable) {
+                withContext(Dispatchers.Main) {
+                    val err = "检查热更新失败：${t.message}"
+                    appendLog("WARNING", err)
+                    Toast.makeText(this@MainActivity, err, Toast.LENGTH_LONG).show()
+                }
+            } finally {
+                withContext(Dispatchers.Main) {
+                    binding.btnCheckHotUpdate.isEnabled = true
+                }
+            }
+        }
+    }
+
+    private fun runDownloadAndInstallHotUpdate(meta: CoreHotUpdater.RemoteCoreMeta) {
+        binding.btnCheckHotUpdate.isEnabled = false
+        appendLog("INFO", "开始下载核心热更包（${meta.gitCommit.ifBlank { meta.version }}）…")
+        lifecycleScope.launch(Dispatchers.IO) {
+            try {
+                val installed = CoreHotUpdater.downloadAndInstall(this@MainActivity, meta) { pct ->
+                    runOnUiThread {
+                        binding.txtCoreStatus.text = "正在下载并校验核心热更包… $pct%"
+                    }
+                }
+                withContext(Dispatchers.Main) {
+                    refreshCoreHotUpdateStatus()
+                    val tag = installed.gitCommit.ifBlank { installed.version }
+                    appendLog("INFO", "核心热更新安装完成（$tag），重启应用后生效")
+                    AlertDialog.Builder(this@MainActivity)
+                        .setTitle("热更新安装完成")
+                        .setMessage("已校验并安装新核心（$tag），是否立即重启 HoloAA 生效？")
+                        .setPositiveButton("立即重启生效") { _, _ ->
+                            restartAppProcess()
+                        }
+                        .setNegativeButton("稍后手动重启", null)
+                        .show()
+                }
+            } catch (t: Throwable) {
+                withContext(Dispatchers.Main) {
+                    refreshCoreHotUpdateStatus()
+                    val err = "安装热更新失败：${t.message}"
+                    appendLog("ERROR", err)
+                    Toast.makeText(this@MainActivity, err, Toast.LENGTH_LONG).show()
+                }
+            } finally {
+                withContext(Dispatchers.Main) {
+                    binding.btnCheckHotUpdate.isEnabled = true
+                }
+            }
+        }
+    }
+
+    private fun runRollbackBuiltinCore() {
+        val removed = CoreHotUpdater.rollbackToBuiltin(this)
+        refreshCoreHotUpdateStatus()
+        if (!removed) {
+            Toast.makeText(this, "当前已处于内置核心", Toast.LENGTH_SHORT).show()
+            return
+        }
+        appendLog("INFO", "已清除热更覆盖层，重启应用后恢复内置核心")
+        AlertDialog.Builder(this)
+            .setTitle("已恢复内置核心")
+            .setMessage("已删除热更覆盖包，是否立即重启应用生效？")
+            .setPositiveButton("立即重启生效") { _, _ ->
+                restartAppProcess()
+            }
+            .setNegativeButton("稍后重启", null)
+            .show()
+    }
+
+    private fun restartAppProcess() {
+        lifecycleScope.launch(Dispatchers.IO) {
+            try {
+                bridge.stopPlay()
+            } catch (_: Throwable) {
+            }
+            withContext(Dispatchers.Main) {
+                stopService(Intent(this@MainActivity, FloatingControlService::class.java))
+                val launch = packageManager.getLaunchIntentForPackage(packageName)?.apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
+                }
+                if (launch != null) {
+                    startActivity(launch)
+                }
+                finishAffinity()
+                Process.killProcess(Process.myPid())
+            }
         }
     }
 
@@ -651,6 +880,7 @@ class MainActivity : AppCompatActivity() {
                     binding.inputFarmSong.setAdapter(farmSongAdapter)
                     appendLog("INFO", "Python 核心就绪，已加载曲库 ${labels.size} 首")
                     refreshPermissionBadges()
+                    refreshCoreHotUpdateStatus()
                     refreshBoardPlanSummary()
                 }
             } catch (t: Throwable) {

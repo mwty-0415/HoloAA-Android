@@ -52,4 +52,20 @@
     <string name="btn_board_web_refresh">刷新</string>
     <string name="btn_board_web_extract">⚡ 提取当前面板方案</string>
     <string name="board_web_hint">在下方网页导入存档并点击优化、展开「面板规划 / Board plan」后，点击右上角「提取当前面板方案」。</string>
+    <string name="label_hot_update_section">核心热更新（~600KB 秒更，崩溃自动回滚）</string>
+    <string name="core_status_builtin">当前核心：内置核心</string>
+    <string name="btn_check_hot_update">检查热更新 (~600KB)</string>
+    <string name="btn_rollback_core">恢复内置核心</string>
+    <string name="label_daily_hint">勾选需要执行的日常项目（0 钻石安全红线已默认开启）：</string>
+    <string name="label_daily_park">乐园通知与成员礼物</string>
+    <string name="label_daily_capsule">扭蛋明猩（0 钻每日 3 抽）</string>
+    <string name="label_daily_missions">日常 / 成就任务领取</string>
+    <string name="label_daily_pass">免费通行证领取</string>
+    <string name="label_daily_event">活动任务领取</string>
+    <string name="label_daily_shop">商店每周免费礼包</string>
+    <string name="label_daily_gifts">礼物收件箱领取</string>
+    <string name="label_multi_room_type">房间类型：</string>
+    <string name="label_multi_runs">目标局数：</string>
+    <string name="hint_multi_runs">0 = 清完体力或手动停</string>
+    <string name="label_multi_clear_boost">清完体力即停</string>
 </resources>

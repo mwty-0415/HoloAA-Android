@@ -437,18 +437,18 @@ def parse_song_list(raw: str | None) -> list[str]:
 
 
 def parse_ap_s_difficulties(raw: str | None) -> tuple[str, ...]:
-    """解析补 AP/S 目标难度（支持 ``easy/normal/hard/expert``、``all`` 或逗号分隔列表）。"""
+    """解析补 AP/S 目标难度（支持 ``easy/normal/hard/expert``、``all``/``全部``/``全难度`` 或逗号分隔列表）。"""
     text = str(raw or "").strip().lower()
     if not text:
         return ("expert",)
-    if text == "all":
+    if text in ("all", "全部", "全难度"):
         return DIFFICULTIES
     out: list[str] = []
     for part in text.split(","):
         d = part.strip().lower()
         if not d:
             continue
-        if d == "all":
+        if d in ("all", "全部", "全难度"):
             return DIFFICULTIES
         if d not in DIFFICULTIES:
             raise ValueError(f"补 AP/S 难度应为 {'/'.join(DIFFICULTIES)} 或 all：{d!r}")

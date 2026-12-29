@@ -3096,16 +3096,27 @@ class GameNavigator(DailyMixin):
         wide = is_wide_aspect(sw, sh)
         cat_roi: Rect = (25, 555, 215, 130) if wide else SONG_COUNT_ROI
         fallback_pt = (135, 625) if wide else BTN_SONG_CATEGORY_CYCLE
+        known_cats = ("喜爱", "课题曲", "原创", "翻唱", "活动", "其他", "限定")
+
+        def _find_known_cat(cur_items: list[OcrItem]) -> OcrItem | None:
+            for kw in known_cats:
+                hit = find(cur_items, kw, cat_roi)
+                if hit is not None:
+                    return hit
+            return None
+
         if find(items, "全部", cat_roi) is not None:
             return items
+        # 首读既未见「全部」也未匹配任何已知分类词（常见于结算回选曲页动画未稳），先防抖重读一次避免误切偏
+        if _find_known_cat(items) is None:
+            self._sleep(0.55)
+            _, items = self.look()
+            if find(items, "全部", cat_roi) is not None:
+                return items
         for step_i in range(6):
             if self.stop.is_set():
                 return items
-            cat_it = None
-            for kw in ("喜爱", "课题曲", "原创", "翻唱", "活动", "其他", "限定"):
-                cat_it = find(items, kw, cat_roi)
-                if cat_it is not None:
-                    break
+            cat_it = _find_known_cat(items)
             if cat_it is None:
                 for it in items:
                     if not in_roi(it, cat_roi):
@@ -3237,7 +3248,7 @@ class GameNavigator(DailyMixin):
                 sx = wide_x_scale(fw, fh)
                 if span is not None:
                     cx0 = span[0] + 44.0 * sx
-                    cx1 = min(620.0, max(cx0 + 120.0, span[1]))
+                    cx1 = min(620.0, max(cx0 + 120.0, span[1] - 72.0 * sx))
                     crop_roi: Rect = (cx0, 324.0, cx1 - cx0, 48.0)
                 else:
                     crop_roi = (124.0, 324.0, 496.0, 48.0)

@@ -14,11 +14,14 @@ import subprocess
 import sys
 import tempfile
 import zipfile
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 BUNDLE_NAME = "holoaa-core-bundle.zip"
+LATEST_META_NAME = "core-latest.json"
+DEFAULT_DOWNLOAD_URL = "https://github.com/mwty-0415/HoloAA-Android/releases/download/core-latest/holoaa-core-bundle.zip"
 MAX_BUNDLE_BYTES = 1_048_576  # 严格 < 1 MB
 MIN_APK_API_VERSION = 1
 _ZIP_FIXED_TIME = (2025, 1, 1, 0, 0, 0)
@@ -73,6 +76,7 @@ MOBILE_CORE_MODULES: tuple[str, ...] = (
     "holodreams_auto.profiles",
     "holodreams_auto.runner",
     "holodreams_auto.board_optimizer",
+    "holodreams_auto.minigames",
     "holodreams_auto.player.chart",
     "holodreams_auto.player.chart_player",
     "holodreams_auto.player.chart_sync",
@@ -84,6 +88,7 @@ MOBILE_CORE_MODULES: tuple[str, ...] = (
     "holodreams_auto.nav.song_detect",
     "holodreams_auto.nav.navigator",
     "holodreams_auto.nav.daily",
+    "holodreams_auto.nav.park_mover",
     "holodreams_auto.device.base",
     "holodreams_auto.device.ppocr_onnx",
     "holodreams_auto.device.android_local",
@@ -144,8 +149,31 @@ def _collect_bundle_files(repo_root: Path = REPO_ROOT) -> list[tuple[str, Path]]
             arcname = fpath.relative_to(repo_root).as_posix()
             collected.append((arcname, fpath))
 
+    pause_tpl = repo_root / "resource" / "image" / "play_pause.png"
+    if pause_tpl.is_file():
+        pause_arcname = "holodreams_auto/assets/play_pause.png"
+        if not any(existing == pause_arcname for existing, _ in collected):
+            collected.append((pause_arcname, pause_tpl))
+
     collected.sort(key=lambda item: item[0])
     return collected
+
+
+def _read_git_commit(repo_root: Path = REPO_ROOT) -> str:
+    try:
+        proc = subprocess.run(
+            ["git", "rev-parse", "--short", "HEAD"],
+            cwd=str(repo_root),
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        if proc.returncode == 0:
+            return proc.stdout.strip()
+    except Exception:
+        pass
+    return ""
 
 
 def build_core_bundle(
@@ -153,8 +181,9 @@ def build_core_bundle(
     *,
     repo_root: Path = REPO_ROOT,
     max_bytes: int = MAX_BUNDLE_BYTES,
+    download_url: str = DEFAULT_DOWNLOAD_URL,
 ) -> dict[str, Any]:
-    """构建确定性 <1MB 移动端核心热更包及同名 .sha256 文件。"""
+    """构建确定性 <1MB 移动端核心热更包、同名 .sha256 及 core-latest.json 元数据。"""
     out_path = Path(out_dir)
     if not out_path.is_absolute():
         out_path = (repo_root / out_path).resolve()
@@ -215,9 +244,26 @@ def build_core_bundle(
     sha_line = f"{bundle_sha256}  {BUNDLE_NAME}\n".encode("utf-8")
     _atomic_write_bytes(sha_target, sha_line)
 
+    latest_target = out_path / LATEST_META_NAME
+    latest_meta = {
+        "version": manifest["version"],
+        "min_apk_api_version": MIN_APK_API_VERSION,
+        "file_count": len(file_payloads),
+        "size_bytes": size_bytes,
+        "bundle_name": BUNDLE_NAME,
+        "bundle_sha256": bundle_sha256,
+        "git_commit": _read_git_commit(repo_root),
+        "built_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "download_url": str(download_url or DEFAULT_DOWNLOAD_URL),
+    }
+    latest_bytes = (json.dumps(latest_meta, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    _atomic_write_bytes(latest_target, latest_bytes)
+
     return {
         "zip_path": zip_target,
         "sha256_path": sha_target,
+        "latest_meta_path": latest_target,
+        "latest_meta": latest_meta,
         "sha256": bundle_sha256,
         "size_bytes": size_bytes,
         "file_count": len(file_payloads),

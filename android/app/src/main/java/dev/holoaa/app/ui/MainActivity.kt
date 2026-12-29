@@ -196,7 +196,7 @@ class MainActivity : AppCompatActivity() {
             setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
         }
         binding.spinnerFarmLbCost.adapter = farmLbAdapter
-        binding.spinnerFarmLbCost.setSelection(0)
+        binding.spinnerFarmLbCost.setSelection(lbOptions.indexOf("自动").coerceAtLeast(0))
 
         val apsLbAdapter = ArrayAdapter(this, android.R.layout.simple_spinner_item, lbOptions).apply {
             setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
@@ -331,7 +331,17 @@ class MainActivity : AppCompatActivity() {
                     val farmSong = songLabelToQuery[farmSongRaw] ?: farmSongRaw
                     val farmDiff = binding.spinnerFarmDifficulty.selectedItem?.toString() ?: "expert"
                     val farmRuns = binding.editFarmRuns.text?.toString()?.trim()?.toIntOrNull()?.coerceAtLeast(0) ?: 0
-                    val lbSel = binding.spinnerFarmLbCost.selectedItem?.toString() ?: "0"
+                    var lbSel = binding.spinnerFarmLbCost.selectedItem?.toString() ?: "自动"
+                    if (taskMode == "clear_boost" && lbSel == "0") {
+                        lbSel = "自动"
+                        val autoIdx = (0 until binding.spinnerFarmLbCost.count)
+                            .firstOrNull { binding.spinnerFarmLbCost.getItemAtPosition(it)?.toString() == "自动" }
+                        if (autoIdx != null) {
+                            binding.spinnerFarmLbCost.setSelection(autoIdx)
+                        }
+                        Toast.makeText(this, "清体力模式不能使用 0 能耗，已自动切换为「自动」", Toast.LENGTH_LONG).show()
+                        appendLog("WARNING", "清体力模式检测到能耗为 0，已自动切换为「自动」")
+                    }
 
                     payload.put("mode", taskMode)
                     payload.put("target_score", targetScore)

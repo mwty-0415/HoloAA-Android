@@ -784,7 +784,7 @@ def start_standalone_play(
                                 guard_lost_s=3.5,
                                 check_life_zero=True,
                                 raise_visual_priority=False,
-                                post_lock_yield_s=0.012,
+                                post_lock_yield_s=0.004,
                                 disable_gc=True,
                             )
                             sync_locked = bool(stats.sync_summary.get("locked", False))

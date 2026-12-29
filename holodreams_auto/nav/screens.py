@@ -672,7 +672,20 @@ def classify(items: list[OcrItem]) -> Screen:
         or any(_compact(it.text).lower() in ("result", "multiscore") and in_roi(it, TITLE_ROI) for it in items)
         or (
             next_button(items) is not None
-            and any(find(items, k) is not None for k in ("成员成绩", "成员EXP", "分数奖励", "活动Pt", "活动徽章"))
+            and any(
+                find(items, k) is not None
+                for k in (
+                    "成员成绩",
+                    "成员EXP",
+                    "分数奖励",
+                    "活动Pt",
+                    "活动徽章",
+                    "获得EXP",
+                    "乐曲长度加成",
+                    "课程Pt",
+                    "梦幻Rank",
+                )
+            )
         )
     ):
         if find(items, "再次演出"):
@@ -685,9 +698,16 @@ def classify(items: list[OcrItem]) -> Screen:
             or find(items, "活动Pt")
             or find(items, "活动徽章")
             or find(items, "玩家等级")
+            or find(items, "课程Pt")
+            or find(items, "梦幻Rank")
         ):
             return Screen.RESULT_REWARD
-        if find(items, "成员EXP") or (next_button(items) and (find(items, "详情") or find(items, "绊EXP"))):
+        if (
+            find(items, "成员EXP")
+            or find(items, "获得EXP")
+            or find(items, "乐曲长度加成")
+            or (next_button(items) and (find(items, "详情") or find(items, "绊EXP")))
+        ):
             return Screen.RESULT_EXP_NEXT
         return Screen.RESULT_OTHER
     if find(items, "要继续玩吗") and any(
@@ -1202,10 +1222,46 @@ def _crop_design(frame: np.ndarray, roi: Rect) -> np.ndarray:
     return frame[y0:y1, x0:x1]
 
 
+def song_select_white_card_x_span(frame: np.ndarray | None) -> tuple[float, float] | None:
+    """扫描乐曲选择列表视图选中白色大卡片（y=395..408、左侧 0..900px 等高区间）的水平跨度，返回 1280 设计坐标系下的 ``(x0, x1)``。"""
+    if not isinstance(frame, np.ndarray) or frame.size == 0 or frame.ndim < 3:
+        return None
+    fh, fw = frame.shape[:2]
+    y0 = max(0, min(fh - 1, round(395.0 * fh / _SONG_DESIGN_H)))
+    y1 = max(y0 + 1, min(fh, round(408.0 * fh / _SONG_DESIGN_H)))
+    x_lim = min(fw, max(1, round(900.0 * fh / _SONG_DESIGN_H)))
+    strip = frame[y0:y1, 0:x_lim]
+    if strip.size == 0:
+        return None
+    hsv = cv2.cvtColor(strip, cv2.COLOR_BGR2HSV)
+    col_white = ((hsv[:, :, 1] <= 18) & (hsv[:, :, 2] >= 235)).mean(axis=0) > 0.70
+    best_l, best_r = -1, -1
+    cur_l = -1
+    n = int(col_white.shape[0])
+    for x in range(n):
+        if col_white[x]:
+            if cur_l < 0:
+                cur_l = x
+        elif cur_l >= 0:
+            if (x - cur_l) > (best_r - best_l):
+                best_l, best_r = cur_l, x
+            cur_l = -1
+    if cur_l >= 0 and (n - cur_l) > (best_r - best_l):
+        best_l, best_r = cur_l, n
+    min_px = max(60, round(150.0 * fh / _SONG_DESIGN_H))
+    if best_l < 0 or (best_r - best_l) < min_px:
+        return None
+    return (best_l * _SONG_DESIGN_W / float(fw), best_r * _SONG_DESIGN_W / float(fw))
+
+
 def song_select_has_selected_card(frame: np.ndarray | None) -> bool:
     """检查乐曲选择列表视图中间固定位置的白色选中曲目卡片是否存在。"""
     if not isinstance(frame, np.ndarray) or frame.size == 0:
         return False
+    fh, fw = frame.shape[:2]
+    if is_wide_aspect(fw, fh):
+        if song_select_white_card_x_span(frame) is not None:
+            return True
     bar = _crop_design(frame, (95, 412, 115, 32))
     body = _crop_design(frame, (110, 325, 340, 70))
     if bar.size == 0 or body.size == 0:
@@ -1215,22 +1271,50 @@ def song_select_has_selected_card(frame: np.ndarray | None) -> bool:
 
 def song_select_in_list_view(items: list[OcrItem], frame: np.ndarray | None = None) -> bool:
     """判断乐曲选择页当前是否处于「列表」视图（左上角按钮显示「封面」或中间存在白色选中卡）。"""
-    if find(items, "封面", SONG_VIEW_TOGGLE_ROI) is not None:
+    wide = isinstance(frame, np.ndarray) and frame.size > 0 and is_wide_aspect(frame.shape[1], frame.shape[0])
+    toggle_roi: Rect = (20, 20, 220, 65) if (wide or frame is None) else SONG_VIEW_TOGGLE_ROI
+    if find(items, "封面", toggle_roi) is not None:
         return True
-    if find(items, "列表", SONG_VIEW_TOGGLE_ROI) is not None:
+    if find(items, "列表", toggle_roi) is not None:
         return False
     return song_select_has_selected_card(frame)
 
 
-def song_select_selected_title(items: list[OcrItem]) -> str:
-    """读取列表视图当前选中曲目卡片中的曲名。"""
+def song_select_selected_title(items: list[OcrItem], frame: np.ndarray | None = None) -> str:
+    """读取列表视图当前选中曲目卡片中的曲名（兼容 16:9 与 20:9/21:9 宽屏，自动过滤白卡左端误识音符图标）。"""
+    wide = isinstance(frame, np.ndarray) and frame.size > 0 and is_wide_aspect(frame.shape[1], frame.shape[0])
+    span = song_select_white_card_x_span(frame) if wide else None
+    sx = wide_x_scale(frame.shape[1], frame.shape[0]) if wide else 1.0
+    if wide:
+        if span is not None:
+            x0 = max(80.0, span[0])
+            x1 = min(620.0, max(x0 + 120.0, span[1] - 56.0 * sx))
+            title_roi: Rect = (x0, 322.0, x1 - x0, 50.0)
+        else:
+            title_roi = (80.0, 322.0, 540.0, 50.0)
+    else:
+        title_roi = SONG_LIST_TITLE_ROI
+
     parts = [
         it
         for it in sorted(items, key=lambda i: (round(i.cy / 16), i.x))
-        if in_roi(it, SONG_LIST_TITLE_ROI)
+        if in_roi(it, title_roi)
     ]
-    raw = " ".join(it.text.strip() for it in parts if it.text.strip())
-    return re.sub(r"^[♪♫♬\s]+", "", raw).strip()
+    cleaned_tokens: list[str] = []
+    icon_x_lim = (span[0] + 40.0 * sx) if span is not None else (255.0 if wide else 130.0)
+    for idx_p, it in enumerate(parts):
+        txt = it.text.strip()
+        if not txt:
+            continue
+        # 白卡最左端音符图标常被 OCR 误识为孤立的 "F" / "♪" / "♫" / "♬"
+        if idx_p == 0 and it.x <= icon_x_lim and txt in ("F", "f", "♪", "♫", "♬", "♩"):
+            continue
+        cleaned_tokens.append(txt)
+    raw = " ".join(cleaned_tokens)
+    raw = re.sub(r"^[♪♫♬♩\s]+", "", raw).strip()
+    if re.match(r"^[Ff]\s+\S", raw) and parts and parts[0].x <= icon_x_lim:
+        raw = re.sub(r"^[Ff]\s+", "", raw).strip()
+    return raw
 
 
 SONG_LIST_ROW_ROI: Rect = (55, 10, 530, 705)
@@ -1378,15 +1462,46 @@ def multi_remaining_seconds(items: list[OcrItem]) -> int | None:
     return None
 
 
-def song_select_high_score(items: list[OcrItem]) -> int | None:
-    """读取乐曲选择页右侧「最高得分」数字（未游玩时为 0 / 00000000）。"""
+def song_select_high_score(items: list[OcrItem], frame: np.ndarray | None = None) -> int | None:
+    """读取乐曲选择页右侧「最高得分」数字（未游玩时为 0 / 00000000；兼容 16:9 与 20:9/21:9 宽屏右锚）。"""
+    wide = isinstance(frame, np.ndarray) and frame.size > 0 and is_wide_aspect(frame.shape[1], frame.shape[0])
+    if wide:
+        assert frame is not None
+        fh, fw = frame.shape[:2]
+        roi = wide_roi(SONG_HIGH_SCORE_ROI, fw, fh, anchor="right")
+        for it in items:
+            if not in_roi(it, roi):
+                continue
+            t = _digits(it.text)
+            m = re.search(r"\d{5,9}", t)
+            if m:
+                return int(m.group(0))
+    else:
+        for it in items:
+            if not in_roi(it, SONG_HIGH_SCORE_ROI):
+                continue
+            t = _digits(it.text)
+            m = re.search(r"\d{5,9}", t)
+            if m:
+                return int(m.group(0))
+
+    # 兜底：未传 frame 或宽屏微偏时，向右放宽至 x=980 并支持「最高得分」标签正下方匹配
+    fallback_roi: Rect = (685, 445, 295, 44)
     for it in items:
-        if not in_roi(it, SONG_HIGH_SCORE_ROI):
+        if not in_roi(it, fallback_roi):
             continue
         t = _digits(it.text)
         m = re.search(r"\d{5,9}", t)
         if m:
             return int(m.group(0))
+    hs_lbl = find(items, "最高得分", (640, 395, 380, 65))
+    if hs_lbl is not None:
+        for it in items:
+            if abs(it.x - hs_lbl.x) <= 90.0 and 0.0 <= (it.y - hs_lbl.y) <= 58.0:
+                t = _digits(it.text)
+                m = re.search(r"\d{5,9}", t)
+                if m:
+                    return int(m.group(0))
     return None
 
 
@@ -1488,8 +1603,22 @@ def song_select_dot_status(frame: np.ndarray | None, difficulty: str) -> str:
     diff = difficulty.lower()
     if not isinstance(frame, np.ndarray) or frame.size == 0 or diff not in SONG_LIST_DOT_CENTERS:
         return "unknown"
-    cx, cy = SONG_LIST_DOT_CENTERS[diff]
-    patch = _crop_design(frame, (cx - 7, cy - 7, 15, 15))
+    fh, fw = frame.shape[:2]
+    if is_wide_aspect(fw, fh):
+        sx = wide_x_scale(fw, fh)
+        idx = DIFFICULTIES.index(diff)
+        span = song_select_white_card_x_span(frame)
+        if span is not None:
+            cx = span[0] + (29.75 + idx * 26.67) * sx
+            cy = 430.5
+        else:
+            cx16, cy = SONG_LIST_DOT_CENTERS[diff]
+            cx = wide_x(cx16, fw, fh, anchor="center")
+        pw = 15.0 * sx
+        patch = _crop_design(frame, (cx - pw * 0.5, cy - 7.0, pw, 15.0))
+    else:
+        cx, cy = SONG_LIST_DOT_CENTERS[diff]
+        patch = _crop_design(frame, (cx - 7, cy - 7, 15, 15))
     if patch.size == 0:
         return "unknown"
     canon = cv2.resize(patch, (15, 15), interpolation=cv2.INTER_AREA)
@@ -1529,12 +1658,14 @@ def song_select_dot_statuses(frame: np.ndarray | None) -> dict[str, str]:
 def song_select_rank(frame: np.ndarray | None, items: list[OcrItem] | None = None) -> str:
     """识别乐曲选择页右侧当前难度的得分评级徽章：``S``（含 S/S+/S+N）/ ``A`` / ``B`` / ``C`` / ``none``。"""
     if items is not None:
-        hs = song_select_high_score(items)
+        hs = song_select_high_score(items, frame=frame)
         if hs == 0:
             return "none"
     if not isinstance(frame, np.ndarray) or frame.size == 0:
         return "unknown"
-    roi = _crop_design(frame, SONG_RANK_ROI)
+    fh, fw = frame.shape[:2]
+    rank_roi = wide_roi(SONG_RANK_ROI, fw, fh, anchor="right")
+    roi = _crop_design(frame, rank_roi)
     if roi.size == 0:
         return "unknown"
     canon = cv2.resize(roi, (88, 96), interpolation=cv2.INTER_AREA)
@@ -1577,9 +1708,9 @@ def song_select_rank_is_s(frame: np.ndarray | None, items: list[OcrItem] | None 
 
 
 def song_select_filter_drawer_open(items: list[OcrItem]) -> bool:
-    """判断乐曲选择页右侧「筛选」抽屉是否正处于打开状态。"""
+    """判断乐曲选择页右侧「筛选」抽屉是否正处于打开状态（兼容 16:9 与宽屏右锚位置）。"""
     return (
-        (find(items, "筛选", (800, 40, 420, 85)) is not None and find(items, "通关状态") is not None)
+        (find(items, "筛选", (800, 40, 460, 85)) is not None and find(items, "通关状态") is not None)
         or (find(items, "未达成AP") is not None and find(items, "未获得S评分") is not None)
         or (find(items, "选择全部") is not None and find(items, "重置") is not None)
     )
@@ -1589,8 +1720,9 @@ def song_select_filter_vinyl_tab_active(frame: np.ndarray | None) -> bool:
     """判断筛选抽屉底部左侧「乐曲/通关状态」分页（黑胶图标）是否处于激活状态。"""
     if not isinstance(frame, np.ndarray) or frame.size == 0:
         return False
-    lbar = _crop_design(frame, (830, 618, 160, 6))
-    rbar = _crop_design(frame, (1050, 618, 160, 6))
+    fh, fw = frame.shape[:2]
+    lbar = _crop_design(frame, wide_roi((830, 618, 160, 6), fw, fh, anchor="right"))
+    rbar = _crop_design(frame, wide_roi((1050, 618, 160, 6), fw, fh, anchor="right"))
     if lbar.size == 0 or rbar.size == 0:
         return False
     l_diff = float(lbar[:, :, 0].mean() - lbar[:, :, 2].mean())
@@ -1607,8 +1739,9 @@ def song_select_filter_chip_on(frame: np.ndarray | None, chip_key: str) -> bool:
         or not song_select_filter_vinyl_tab_active(frame)
     ):
         return False
+    fh, fw = frame.shape[:2]
     cx, cy = SONG_FILTER_CHIPS[chip_key]
-    patch = _crop_design(frame, (cx - 62, cy - 8, 16, 17))
+    patch = _crop_design(frame, wide_roi((cx - 62, cy - 8, 16, 17), fw, fh, anchor="right"))
     if patch.size == 0:
         return False
     return float(patch[:, :, 0].mean() - patch[:, :, 2].mean()) >= 60.0

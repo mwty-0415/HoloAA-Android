@@ -286,7 +286,7 @@ class FloatingControlService : Service() {
                         obj.put("offset_ms", offsetMs)
                         obj.put("note_speed", noteSpeed)
                         val res = bridge.startAutoTask(obj.toString(), logListener)
-                        handleStartResponse(res)
+                        handleStartResponse(res, autoCollapse = true)
                     } catch (t: Throwable) {
                         handleStartException(t)
                     }
@@ -300,7 +300,7 @@ class FloatingControlService : Service() {
                 Thread {
                     try {
                         val res = bridge.startBoardOptimize(taskPayloadJson, logListener)
-                        handleStartResponse(res)
+                        handleStartResponse(res, autoCollapse = true)
                     } catch (t: Throwable) {
                         handleStartException(t)
                     }
@@ -313,7 +313,7 @@ class FloatingControlService : Service() {
         }
     }
 
-    private fun handleStartResponse(res: String) {
+    private fun handleStartResponse(res: String, autoCollapse: Boolean = false) {
         val obj = JSONObject(res)
         if (!obj.optBoolean("ok", false)) {
             val err = obj.optString("error", "启动失败")
@@ -321,6 +321,10 @@ class FloatingControlService : Service() {
                 isPlaying = false
                 updateUiTexts()
                 txtStatusLine?.text = err
+            }
+        } else if (autoCollapse) {
+            mainHandler.post {
+                setCollapsed(true)
             }
         }
     }

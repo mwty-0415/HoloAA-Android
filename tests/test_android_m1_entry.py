@@ -269,7 +269,7 @@ class TestAndroidM1EntryAndProject(unittest.TestCase):
             run_kw = captured_run_kwargs[0]
             self.assertAlmostEqual(float(run_kw["guard_lost_s"]), 3.5, places=6)
             self.assertIs(run_kw["raise_visual_priority"], False)
-            self.assertAlmostEqual(float(run_kw["post_lock_yield_s"]), 0.012, places=6)
+            self.assertAlmostEqual(float(run_kw["post_lock_yield_s"]), 0.004, places=6)
             self.assertIs(run_kw["disable_gc"], True)
 
             # 校验关键日志均已实时回调（含退出原因与 4/10 总动作进度）
@@ -565,10 +565,12 @@ class TestAndroidM1EntryAndProject(unittest.TestCase):
             "btnImportBoardClipboard",
             "bridge.saveBoardPlanJson",
             "bridge.getSavedBoardPlanSummary",
+            'lbOptions.indexOf("自动")',
+            'taskMode == "clear_boost" && lbSel == "0"',
         ):
             self.assertIn(token, main_act_txt, f"MainActivity.kt 缺少关键逻辑: {token}")
 
-        # BoardWebViewActivity 与布局：域名白名单、受控 JS 桥、轮询 __HOLO_BOARD_JSON
+        # BoardWebViewActivity 与布局：域名白名单、受控 JS 桥、轮询 __HOLO_BOARD_JSON、文件选择与下载导出
         board_web_txt = (
             android_root
             / "app"
@@ -590,6 +592,12 @@ class TestAndroidM1EntryAndProject(unittest.TestCase):
             "__HOLO_BOARD_JSON",
             "bridge.getBoardExtractorJs()",
             "bridge.saveBoardPlanJson(",
+            "onShowFileChooser",
+            "ACTION_OPEN_DOCUMENT",
+            "setDownloadListener",
+            "DownloadManager",
+            "MediaStore.Downloads",
+            "onFileDownloaded",
         ):
             self.assertIn(token, board_web_txt, f"BoardWebViewActivity.kt 缺少关键逻辑: {token}")
 
@@ -620,6 +628,8 @@ class TestAndroidM1EntryAndProject(unittest.TestCase):
             "自动识曲中",
             "bridge.startAutoTask(",
             "bridge.startBoardOptimize(",
+            "autoCollapse = true",
+            "setCollapsed(true)",
         ):
             self.assertIn(token, floating_txt, f"FloatingControlService.kt 缺少多模式逻辑: {token}")
 
@@ -1332,7 +1342,7 @@ class TestAndroidM1EntryAndProject(unittest.TestCase):
                 self.assertEqual(prio_entered["count"], 0, "android_local 不得进入外层 raised_thread_priority()")
                 self.assertGreaterEqual(float(kw["guard_lost_s"]), 3.5)
                 self.assertIs(kw["raise_visual_priority"], False)
-                self.assertAlmostEqual(float(kw["post_lock_yield_s"]), 0.012, places=6)
+                self.assertAlmostEqual(float(kw["post_lock_yield_s"]), 0.004, places=6)
                 self.assertIs(kw["disable_gc"], True)
             else:
                 self.assertEqual(prio_entered["count"], 1, "PC 端必须保留外层 raised_thread_priority()")

@@ -116,6 +116,7 @@ from .screens import (
     song_select_rank,
     song_select_selected_title,
     song_select_visible_rows,
+    song_select_white_card_x_span,
     song_title_matches,
     title_startable,
     unit_confirm_song,
@@ -123,6 +124,7 @@ from .screens import (
     wide_point,
     wide_roi,
     wide_x,
+    wide_x_scale,
 )
 
 logger = logging.getLogger(__name__)
@@ -2060,7 +2062,7 @@ class GameNavigator(DailyMixin):
             return None
         head = re.split(r"[|｜/的品盒赠]", compact, maxsplit=1)[0]
         if not head:
-            head = compact
+            return None
         head = re.sub(r"([x×*])o$", r"\g<1>0", head)
         m = re.search(r"[x×*](\d{1,2})", head)
         if m is None and (head != compact or re.fullmatch(r"\d{1,2}", head)):
@@ -2078,20 +2080,27 @@ class GameNavigator(DailyMixin):
         if is_multi:
             text_roi: Rect = (490, 582, 165, 42)
             left_max_x = 548.0
+            zero_max_x = left_max_x
         elif wide_solo:
             text_roi = wide_roi((835, 582, 185, 42), sw, sh, anchor="center")
-            left_max_x = wide_x(942.0, sw, sh, anchor="center")
+            left_max_x = wide_x(915.0, sw, sh, anchor="center")
+            # 单栏居中「×0」无右侧礼物图标，允许放宽至原居中界 942.0；非 0 消耗严格限 left_max_x=915.0 隔绝右侧礼物区
+            zero_max_x = wide_x(942.0, sw, sh, anchor="center")
         else:
             text_roi = (835, 582, 165, 42)
             left_max_x = 905.0
+            zero_max_x = left_max_x
         val: int | None = None
         for it in sorted(self._items or (), key=lambda i: i.x):
-            if not in_roi(it, text_roi) or it.x > left_max_x:
+            if not in_roi(it, text_roi) or it.x > zero_max_x:
                 continue
             parsed = self._parse_lb_pill_text(it.text)
-            if parsed is not None:
-                val = parsed
-                break
+            if parsed is None:
+                continue
+            if parsed > 0 and it.x > left_max_x:
+                continue
+            val = parsed
+            break
 
         has_frame = isinstance(self._frame, np.ndarray) and self._frame.size > 0
         if val is None and has_frame and self.ocr is not None and float(np.std(self._frame)) > 5.0:
@@ -2248,6 +2257,13 @@ class GameNavigator(DailyMixin):
         # 打开充能设定弹窗（始终按目标值 target 设置，绝不因剩余能量较少而降挡修改游戏内设定）
         is_multi = self.last_screen is Screen.MULTI_DIFFICULTY
         cost_btn = BTN_MULTI_LB_COST if is_multi else self._button(self._items, "消耗LB", self._solo_lb_cost_point())
+        logger.info(
+            "准备调整单局演出能量消耗：目标=×%d（当前显示=%s, 持有=%s, 按钮=%s）",
+            target,
+            f"×{disp}" if disp is not None else "未知",
+            held if held is not None else "未知",
+            cost_btn,
+        )
         self.tap(cost_btn, "充能设定")
         for poll_i in range(10):
             self._sleep(0.6)
@@ -2258,6 +2274,7 @@ class GameNavigator(DailyMixin):
                 self.tap(cost_btn, "充能设定(重试)")
                 continue
             if screen is Screen.LB_SETTING:
+                logger.info("已打开充能设定弹窗，正在调整单局消耗为 ×%d", target)
                 rows = lb_rows(items)
                 sw, sh = self._screen_size()
                 if rows and target in rows.y:
@@ -2923,6 +2940,7 @@ class GameNavigator(DailyMixin):
         self.last_event_rewards = getattr(self, "_read_result_event_rewards", None)
         self._read_result_event_rewards = None
         deadline = time.monotonic() + timeout_s
+        last_stuck_log = time.monotonic()
         while time.monotonic() < deadline:
             screen, items = self.look()
             if (
@@ -2946,15 +2964,42 @@ class GameNavigator(DailyMixin):
             ):
                 return screen
             if self._dismiss(screen, items) or self._common_step(screen, items):
+                last_stuck_log = time.monotonic()
                 self._sleep(self.settle_s)
-            elif (
-                screen is Screen.UNKNOWN
-                and not self._is_active_gameplay(items)
-                and (modal_pt := self._detect_modal_close()) is not None
-            ):
-                self.tap(modal_pt, "关闭结算浮层弹窗")
-                self._sleep(0.9)
+            elif screen is Screen.UNKNOWN and not self._is_active_gameplay(items):
+                nb = next_button(items)
+                ag = find(items, "再次演出")
+                if nb is not None:
+                    self.tap(center(nb), "下一步（结算兜底）")
+                    last_stuck_log = time.monotonic()
+                    self._sleep(self.settle_s)
+                elif ag is not None:
+                    self.tap(center(ag), "再次演出（结算兜底）")
+                    last_stuck_log = time.monotonic()
+                    self._sleep(self.settle_s)
+                elif (modal_pt := self._detect_modal_close()) is not None:
+                    self.tap(modal_pt, "关闭结算浮层弹窗")
+                    last_stuck_log = time.monotonic()
+                    self._sleep(0.9)
+                else:
+                    now_m = time.monotonic()
+                    if now_m - last_stuck_log >= 5.0:
+                        logger.info(
+                            "leave_result 仍在等待离开结算画面（当前=%s，文本样本=%s）",
+                            screen.value,
+                            [it.text for it in items[:6]],
+                        )
+                        last_stuck_log = now_m
+                    self._sleep(0.8)
             else:
+                now_m = time.monotonic()
+                if now_m - last_stuck_log >= 5.0:
+                    logger.info(
+                        "leave_result 仍在等待离开结算画面（当前=%s，文本样本=%s）",
+                        screen.value,
+                        [it.text for it in items[:6]],
+                    )
+                    last_stuck_log = now_m
                 self._sleep(0.8)
         raise self._fail(f"{timeout_s:.0f}s 内未能离开结算画面")
 
@@ -2992,6 +3037,14 @@ class GameNavigator(DailyMixin):
 
     # ------------------------------------------------------------ 补 AP / S 选曲扫描
 
+    def _song_filter_close_point(self, items: list[OcrItem]) -> tuple[int, int]:
+        sw, sh = self._screen_size()
+        close_roi = wide_roi((1180, 20, 95, 75), sw, sh, anchor="right")
+        close_it = find(items, "×", close_roi) or find(items, "X", close_roi, exact=True)
+        if close_it is not None:
+            return center(close_it)
+        return wide_point(BTN_SONG_FILTER_CLOSE, sw, sh, anchor="right")
+
     def ensure_song_select(self, timeout_s: float = 90.0) -> list[OcrItem]:
         """从任意游戏内界面（主页/乐园/编队确认/结算/筛选抽屉/小游戏等）导航至个人演出「乐曲选择」页。"""
         deadline = time.monotonic() + timeout_s
@@ -3004,7 +3057,7 @@ class GameNavigator(DailyMixin):
             if screen is Screen.SONG_SELECT:
                 return items
             if song_select_filter_drawer_open(items):
-                self.tap(BTN_SONG_FILTER_CLOSE, "关闭筛选抽屉")
+                self.tap(self._song_filter_close_point(items), "关闭筛选抽屉")
                 self._sleep(0.6)
                 continue
             if screen in (Screen.UNIT_CONFIRM, Screen.MULTI_TOP, Screen.MAP):
@@ -3025,13 +3078,55 @@ class GameNavigator(DailyMixin):
     def ensure_song_select_list_view(self) -> list[OcrItem]:
         """确保乐曲选择页处于「列表」视图（固定白色选中卡 + 4 难度圆点），便于稳定识别 AP 与曲名。"""
         items = self._items
+        sw, sh = self._screen_size()
+        toggle_roi: Rect = (20, 20, 220, 65) if is_wide_aspect(sw, sh) else (20, 20, 175, 65)
         for _ in range(3):
             if song_select_in_list_view(items, self._frame):
                 return items
-            btn = find(items, "列表", (20, 20, 175, 65))
+            btn = find(items, "列表", toggle_roi)
             self.tap(center(btn) if btn is not None else BTN_SONG_VIEW_TOGGLE, "切换列表视图")
             self._sleep(0.8)
             _, items = self.look()
+        return items
+
+    def ensure_song_category_all(self) -> list[OcrItem]:
+        """确保选曲页左下角分类处于「全部」（自动从喜爱/课题曲/原创/翻唱等分类切回全部，兼容 16:9 与宽屏左挖孔）。"""
+        items = self._items
+        sw, sh = self._screen_size()
+        wide = is_wide_aspect(sw, sh)
+        cat_roi: Rect = (25, 555, 215, 130) if wide else SONG_COUNT_ROI
+        fallback_pt = (135, 625) if wide else BTN_SONG_CATEGORY_CYCLE
+        if find(items, "全部", cat_roi) is not None:
+            return items
+        for step_i in range(6):
+            if self.stop.is_set():
+                return items
+            cat_it = None
+            for kw in ("喜爱", "课题曲", "原创", "翻唱", "活动", "其他", "限定"):
+                cat_it = find(items, kw, cat_roi)
+                if cat_it is not None:
+                    break
+            if cat_it is None:
+                for it in items:
+                    if not in_roi(it, cat_roi):
+                        continue
+                    txt = it.text.strip()
+                    if txt and not re.fullmatch(r"\d{1,4}", txt):
+                        cat_it = it
+                        break
+            pt = center(cat_it) if cat_it is not None else fallback_pt
+            logger.info(
+                "选曲页左下角分类非「全部」（当前=%s），第 %d/6 次点击切换分类 %s",
+                cat_it.text.strip() if cat_it is not None else "未识别",
+                step_i + 1,
+                pt,
+            )
+            self.tap(pt, "切换曲目分类至全部")
+            self._sleep(0.55)
+            _, items = self.look()
+            if find(items, "全部", cat_roi) is not None:
+                logger.info("已将选曲页左下角分类切换至「全部」")
+                return items
         return items
 
     def select_song_difficulty(self, difficulty: str) -> list[OcrItem]:
@@ -3051,26 +3146,39 @@ class GameNavigator(DailyMixin):
         _, items = self.look()
         return items
 
+    def _song_filter_chip_point(self, key: str, label: str, items: list[OcrItem]) -> tuple[int, int]:
+        sw, sh = self._screen_size()
+        min_x = wide_x(820.0, sw, sh, anchor="right")
+        # 仅在右侧通关状态芯片区（y <= 480）匹配文字，避开下方 MV 区域的第二个「全部」
+        drawer_chip_roi: Rect = (min_x, 240.0, max(1.0, DESIGN_W - min_x), 240.0)
+        chip_it = find(items, label, drawer_chip_roi, exact=True) or find(items, label, drawer_chip_roi)
+        if chip_it is not None:
+            return center(chip_it)
+        return wide_point(SONG_FILTER_CHIPS[key], sw, sh, anchor="right")
+
     def apply_song_clear_filter(self, require_ap: bool, require_s: bool) -> bool:
         """在乐曲选择页通过游戏内置「筛选 → 通关状态」设置未达成AP / 未获得S评分，不改动成员与等级筛选。"""
-        self.tap(BTN_SONG_FILTER, "打开曲目筛选")
+        sw, sh = self._screen_size()
+        filter_btn = wide_point(BTN_SONG_FILTER, sw, sh, anchor="right")
+        vinyl_tab_btn = wide_point(BTN_SONG_FILTER_VINYL_TAB, sw, sh, anchor="right")
+        self.tap(filter_btn, "打开曲目筛选")
         self._sleep(0.85)
         _, items = self.look()
         if not song_select_filter_drawer_open(items) and not song_select_filter_vinyl_tab_active(self._frame):
             return False
 
         if not song_select_filter_vinyl_tab_active(self._frame):
-            self.tap(BTN_SONG_FILTER_VINYL_TAB, "筛选·通关状态分页")
+            self.tap(vinyl_tab_btn, "筛选·通关状态分页")
             self._sleep(0.65)
             _, items = self.look()
             if not song_select_filter_vinyl_tab_active(self._frame):
-                self.tap(BTN_SONG_FILTER_CLOSE, "关闭筛选")
+                self.tap(self._song_filter_close_point(items), "关闭筛选")
                 self._sleep(0.6)
                 return False
 
         # 若「全部」处于全选亮蓝状态，先点一次取消全选
         if song_select_filter_chip_on(self._frame, "all"):
-            self.tap(SONG_FILTER_CHIPS["all"], "取消通关状态全选")
+            self.tap(self._song_filter_chip_point("all", "全部", items), "取消通关状态全选")
             self._sleep(0.4)
             frame, _ = self.source.grab()
             self._frame = frame
@@ -3084,16 +3192,16 @@ class GameNavigator(DailyMixin):
         for key, want, label in desired:
             cur = song_select_filter_chip_on(self._frame, key)
             if cur != want:
-                self.tap(SONG_FILTER_CHIPS[key], f"筛选·{label}={'开' if want else '关'}")
+                self.tap(self._song_filter_chip_point(key, label, items), f"筛选·{label}={'开' if want else '关'}")
                 self._sleep(0.38)
                 frame, _ = self.source.grab()
                 self._frame = frame
 
-        self.tap(BTN_SONG_FILTER_CLOSE, "关闭筛选抽屉")
+        self.tap(self._song_filter_close_point(items), "关闭筛选抽屉")
         self._sleep(0.65)
         screen, items = self.look()
         if screen is not Screen.SONG_SELECT and song_select_filter_drawer_open(items):
-            self.tap(BTN_SONG_FILTER_CLOSE, "再次关闭筛选抽屉")
+            self.tap(self._song_filter_close_point(items), "再次关闭筛选抽屉")
             self._sleep(0.6)
             screen, _ = self.look()
         ok = screen is Screen.SONG_SELECT
@@ -3115,7 +3223,7 @@ class GameNavigator(DailyMixin):
             logger.debug("清理通关状态筛选时忽略异常：%s", e)
 
     def _read_selected_song_title(self, items: list[OcrItem]) -> str:
-        """读取列表视图当前选中曲目的曲名（优先按跳过音符图标的裁剪区识别）。"""
+        """读取列表视图当前选中曲目的曲名（优先按跳过音符图标的裁剪区识别，兼容宽屏白卡）。"""
         title = ""
         if (
             self.ocr is not None
@@ -3123,8 +3231,21 @@ class GameNavigator(DailyMixin):
             and self._frame.size > 0
             and bool(self._frame.any())
         ):
-            title = self.ocr.read_text(self._frame, SONG_LIST_TITLE_CROP_ROI).strip()
-        return title or song_select_selected_title(items)
+            fh, fw = self._frame.shape[:2]
+            if is_wide_aspect(fw, fh):
+                span = song_select_white_card_x_span(self._frame)
+                sx = wide_x_scale(fw, fh)
+                if span is not None:
+                    cx0 = span[0] + 44.0 * sx
+                    cx1 = min(620.0, max(cx0 + 120.0, span[1]))
+                    crop_roi: Rect = (cx0, 324.0, cx1 - cx0, 48.0)
+                else:
+                    crop_roi = (124.0, 324.0, 496.0, 48.0)
+            else:
+                crop_roi = SONG_LIST_TITLE_CROP_ROI
+            raw_t = self.ocr.read_text(self._frame, crop_roi).strip()
+            title = re.sub(r"^[♪♫♬♩\s]+", "", raw_t).strip()
+        return title or song_select_selected_title(items, frame=self._frame)
 
     def _try_select_visible_song(
         self,
@@ -3327,7 +3448,7 @@ class GameNavigator(DailyMixin):
         title = self._read_selected_song_title(items) or "未知曲目"
         if active == diff or active is None:
             rank = song_select_rank(self._frame, items)
-            high_score = song_select_high_score(items)
+            high_score = song_select_high_score(items, frame=self._frame)
         else:
             rank = "unknown"
             high_score = None
@@ -3375,6 +3496,7 @@ class GameNavigator(DailyMixin):
 
         items = self.ensure_song_select()
         items = self.ensure_song_select_list_view()
+        items = self.ensure_song_category_all()
 
         if use_filter and not self._ap_s_filter_applied:
             applied = self.apply_song_clear_filter(require_ap=require_ap, require_s=require_s)
@@ -3394,7 +3516,7 @@ class GameNavigator(DailyMixin):
             items = self.select_song_difficulty(diff)
             cnt = song_select_count(items)
             has_card = song_select_has_selected_card(self._frame)
-            cur_title = song_select_selected_title(items)
+            cur_title = song_select_selected_title(items, frame=self._frame)
             if cnt == 0 or (not has_card and not cur_title):
                 logger.info("难度 [%s] 无待补打曲目（列表数=%s），该难度已全部达标", diff.upper(), cnt if cnt is not None else 0)
                 finished_diffs.add(diff)
@@ -3460,8 +3582,15 @@ class GameNavigator(DailyMixin):
                     break
                 seen_sigs.add(sig)
 
-                # 点击下一首（选中白色卡片下方第一行）
-                self.tap(BTN_SONG_LIST_NEXT, "下一首曲目")
+                # 点击下一首（选中白色卡片下方第一行；宽屏按白卡中心 x 定位）
+                sw, sh = self._screen_size()
+                if is_wide_aspect(sw, sh):
+                    span_next = song_select_white_card_x_span(self._frame)
+                    next_x = round((span_next[0] + span_next[1]) * 0.5) if span_next is not None else 380
+                    next_pt = (next_x, 508)
+                else:
+                    next_pt = BTN_SONG_LIST_NEXT
+                self.tap(next_pt, "下一首曲目")
                 self._sleep(0.55)
                 scr, items = self.look()
                 if scr is not Screen.SONG_SELECT:

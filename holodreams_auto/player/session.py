@@ -288,7 +288,7 @@ class PlaySession:
         if is_android_local:
             run_kwargs.update(
                 raise_visual_priority=False,
-                post_lock_yield_s=0.012,
+                post_lock_yield_s=0.004,
                 disable_gc=True,
             )
         with priority_ctx:

@@ -2,16 +2,26 @@ package dev.holoaa.app.ui
 
 import android.annotation.SuppressLint
 import android.app.Activity
+import android.app.DownloadManager
+import android.content.ContentValues
+import android.content.Context
+import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
+import android.os.Environment
 import android.os.Handler
 import android.os.Looper
+import android.provider.MediaStore
+import android.util.Base64
 import android.webkit.JavascriptInterface
 import android.webkit.JsResult
+import android.webkit.URLUtil
+import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.Toast
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.lifecycle.lifecycleScope
 import dev.holoaa.app.bridge.AndroidHostBridge
@@ -44,6 +54,31 @@ class BoardWebViewActivity : AppCompatActivity() {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val extractPending = AtomicBoolean(false)
     private var pollAttempts = 0
+    private var filePathCallback: ValueCallback<Array<Uri>>? = null
+
+    private val fileChooserLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult(),
+    ) { result ->
+        val cb = filePathCallback
+        filePathCallback = null
+        if (cb == null) return@registerForActivityResult
+        val uris: Array<Uri>? = if (result.resultCode == Activity.RESULT_OK) {
+            val data = result.data
+            val single = data?.data
+            val clip = data?.clipData
+            when {
+                single != null -> arrayOf(single)
+                clip != null && clip.itemCount > 0 -> Array(clip.itemCount) { i -> clip.getItemAt(i).uri }
+                else -> null
+            }
+        } else {
+            null
+        }
+        try {
+            cb.onReceiveValue(uris)
+        } catch (_: Throwable) {
+        }
+    }
 
     private inner class HoloBoardBridge {
         @JavascriptInterface
@@ -63,6 +98,11 @@ class BoardWebViewActivity : AppCompatActivity() {
                 Toast.makeText(this@BoardWebViewActivity, msg, Toast.LENGTH_LONG).show()
                 bridge.recordLog("WARNING", "网页提取面板方案失败：$msg")
             }
+        }
+
+        @JavascriptInterface
+        fun onFileDownloaded(fileName: String, mimeType: String, base64Data: String) {
+            saveBase64Download(fileName, mimeType, base64Data)
         }
     }
 
@@ -114,6 +154,36 @@ class BoardWebViewActivity : AppCompatActivity() {
             }
         }
         binding.webBoard.webChromeClient = object : WebChromeClient() {
+            override fun onShowFileChooser(
+                webView: WebView?,
+                filePathCallback: ValueCallback<Array<Uri>>?,
+                fileChooserParams: FileChooserParams?,
+            ): Boolean {
+                this@BoardWebViewActivity.filePathCallback?.let { old ->
+                    try {
+                        old.onReceiveValue(null)
+                    } catch (_: Throwable) {
+                    }
+                }
+                this@BoardWebViewActivity.filePathCallback = filePathCallback
+                val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                    addCategory(Intent.CATEGORY_OPENABLE)
+                    type = "*/*"
+                }
+                return try {
+                    fileChooserLauncher.launch(intent)
+                    true
+                } catch (t: Throwable) {
+                    this@BoardWebViewActivity.filePathCallback = null
+                    try {
+                        filePathCallback?.onReceiveValue(null)
+                    } catch (_: Throwable) {
+                    }
+                    Toast.makeText(this@BoardWebViewActivity, "无法打开文件选择器：${t.message}", Toast.LENGTH_LONG).show()
+                    false
+                }
+            }
+
             override fun onJsAlert(view: WebView?, url: String?, message: String?, result: JsResult?): Boolean {
                 val msg = message.orEmpty()
                 if (msg.isNotBlank()) {
@@ -127,6 +197,10 @@ class BoardWebViewActivity : AppCompatActivity() {
                 result?.confirm()
                 return true
             }
+        }
+
+        binding.webBoard.setDownloadListener { url, userAgent, contentDisposition, mimeType, _ ->
+            handleWebDownload(url, userAgent, contentDisposition, mimeType)
         }
 
         binding.btnBoardBack.setOnClickListener {
@@ -231,9 +305,156 @@ class BoardWebViewActivity : AppCompatActivity() {
         }
     }
 
+    private fun resolveDownloadFileName(url: String, contentDisposition: String?, mimeType: String?): String {
+        val rawName = if (!contentDisposition.isNullOrBlank()) {
+            val match = Regex("filename\\*?=(?:UTF-8''|\"?)([^\";\\r\\n]+)", RegexOption.IGNORE_CASE)
+                .find(contentDisposition)
+            match?.groupValues?.getOrNull(1)?.trim()?.trim('"')
+        } else {
+            null
+        }
+        val guessed = rawName?.takeIf { it.isNotBlank() }
+            ?: if (url.startsWith("http://", ignoreCase = true) || url.startsWith("https://", ignoreCase = true)) {
+                URLUtil.guessFileName(url, contentDisposition, mimeType)
+            } else {
+                val ext = if ((mimeType ?: "").contains("json", ignoreCase = true)) "json" else "hdbest"
+                "holodori_export_${System.currentTimeMillis()}.$ext"
+            }
+        val safe = guessed.replace(Regex("[\\\\/:*?\"<>|]"), "_").trim()
+        return safe.ifBlank { "holodori_export_${System.currentTimeMillis()}.json" }
+    }
+
+    private fun handleWebDownload(
+        url: String?,
+        userAgent: String?,
+        contentDisposition: String?,
+        mimeType: String?,
+    ) {
+        if (url.isNullOrBlank()) return
+        val fileName = resolveDownloadFileName(url, contentDisposition, mimeType)
+        val safeMime = mimeType?.takeIf { it.isNotBlank() } ?: "application/octet-stream"
+        when {
+            url.startsWith("http://", ignoreCase = true) || url.startsWith("https://", ignoreCase = true) -> {
+                try {
+                    val req = DownloadManager.Request(Uri.parse(url)).apply {
+                        setTitle(fileName)
+                        setDescription("HoloAA 面板文件下载")
+                        if (!userAgent.isNullOrBlank()) {
+                            addRequestHeader("User-Agent", userAgent)
+                        }
+                        setMimeType(safeMime)
+                        setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
+                        setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, "HoloAA/$fileName")
+                    }
+                    val dm = getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
+                    dm.enqueue(req)
+                    val tip = "已开始下载到 Download/HoloAA/$fileName"
+                    binding.txtBoardWebStatus.text = tip
+                    Toast.makeText(this, tip, Toast.LENGTH_LONG).show()
+                    bridge.recordLog("INFO", tip)
+                } catch (t: Throwable) {
+                    val err = "下载文件失败：${t.message}"
+                    binding.txtBoardWebStatus.text = err
+                    Toast.makeText(this, err, Toast.LENGTH_LONG).show()
+                }
+            }
+
+            url.startsWith("data:", ignoreCase = true) -> {
+                saveBase64Download(fileName, safeMime, url)
+            }
+
+            url.startsWith("blob:", ignoreCase = true) -> {
+                val js = """
+                    (function(){
+                        fetch(${JSONObject.quote(url)})
+                            .then(function(r){ return r.blob(); })
+                            .then(function(b){
+                                var rd = new FileReader();
+                                rd.onloadend = function(){
+                                    try {
+                                        window.$JS_BRIDGE_NAME.onFileDownloaded(
+                                            ${JSONObject.quote(fileName)},
+                                            b.type || ${JSONObject.quote(safeMime)},
+                                            String(rd.result || '')
+                                        );
+                                    } catch (e) {}
+                                };
+                                rd.readAsDataURL(b);
+                            })
+                            .catch(function(e){
+                                try { window.$JS_BRIDGE_NAME.onError('导出文件失败: ' + e); } catch (_) {}
+                            });
+                    })();
+                """.trimIndent()
+                binding.webBoard.evaluateJavascript(js, null)
+            }
+        }
+    }
+
+    private fun saveBase64Download(fileName: String, mimeType: String, base64Data: String) {
+        lifecycleScope.launch(Dispatchers.IO) {
+            val safeName = fileName.replace(Regex("[\\\\/:*?\"<>|]"), "_").trim()
+                .ifBlank { "holodori_export_${System.currentTimeMillis()}.json" }
+            val safeMime = mimeType.trim().ifBlank { "application/octet-stream" }
+            var insertedUri: Uri? = null
+            try {
+                val commaIdx = base64Data.indexOf(',')
+                val payloadB64 = if (commaIdx >= 0) base64Data.substring(commaIdx + 1) else base64Data
+                val bytes = Base64.decode(payloadB64, Base64.DEFAULT)
+
+                val values = ContentValues().apply {
+                    put(MediaStore.Downloads.DISPLAY_NAME, safeName)
+                    put(MediaStore.Downloads.MIME_TYPE, safeMime)
+                    put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/HoloAA")
+                    put(MediaStore.Downloads.IS_PENDING, 1)
+                }
+                val resolver = contentResolver
+                val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                    ?: throw IllegalStateException("MediaStore.Downloads 创建文件失败")
+                insertedUri = uri
+                resolver.openOutputStream(uri)?.use { out ->
+                    out.write(bytes)
+                    out.flush()
+                } ?: throw IllegalStateException("无法打开下载文件输出流")
+
+                val doneValues = ContentValues().apply {
+                    put(MediaStore.Downloads.IS_PENDING, 0)
+                }
+                resolver.update(uri, doneValues, null, null)
+
+                withContext(Dispatchers.Main) {
+                    val okMsg = "已保存导出文件：Download/HoloAA/$safeName"
+                    binding.txtBoardWebStatus.text = okMsg
+                    bridge.recordLog("INFO", okMsg)
+                    Toast.makeText(this@BoardWebViewActivity, okMsg, Toast.LENGTH_LONG).show()
+                }
+            } catch (t: Throwable) {
+                insertedUri?.let { uri ->
+                    try {
+                        contentResolver.delete(uri, null, null)
+                    } catch (_: Throwable) {
+                    }
+                }
+                withContext(Dispatchers.Main) {
+                    val err = "保存导出文件失败：${t.message}"
+                    binding.txtBoardWebStatus.text = err
+                    bridge.recordLog("WARNING", err)
+                    Toast.makeText(this@BoardWebViewActivity, err, Toast.LENGTH_LONG).show()
+                }
+            }
+        }
+    }
+
     override fun onDestroy() {
         extractPending.set(false)
         mainHandler.removeCallbacks(pollRunnable)
+        filePathCallback?.let { cb ->
+            filePathCallback = null
+            try {
+                cb.onReceiveValue(null)
+            } catch (_: Throwable) {
+            }
+        }
         try {
             binding.webBoard.removeJavascriptInterface(JS_BRIDGE_NAME)
             binding.webBoard.destroy()

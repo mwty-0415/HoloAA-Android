@@ -489,6 +489,31 @@ class VisualSync:
             first_t = self.state.t0 + self._early_clusters[0][0]
             second_t = self.state.t0 + self._early_clusters[1][0]
             timeout_t = max(second_t + 0.25, first_t + 0.65)
+            # 稀疏长条开局宽容保护（如 m0342 We are GAMERS !!!!：第 0 簇长条 1.364s、第 1 簇孤立宽滑键 2.727s、第 2 簇密集流 4.773s）：
+            # 若第 0 簇为长条且第 0->1 簇间距 >= 1.0s，且自锁定以来不存在任何与当前 t0 冲突的非长条观测，
+            # 则放宽超时至覆盖第 2 簇，避免第 1 簇单颗漏检误杀已锁准的 t0
+            if (
+                len(self._early_clusters) >= 3
+                and self._early_clusters[0][2] in ("hold", "hold_start")
+                and (self._early_clusters[1][0] - self._early_clusters[0][0]) >= 1.0
+                and (self._early_clusters[2][0] - self._early_clusters[1][0]) >= 0.8
+            ):
+                has_conflict = False
+                for ob in self._early_obs:
+                    if ob.t_detect < self.state.lock_time_s or ob.is_hold:
+                        continue
+                    ct_est = ob.t_arrive - self.state.t0
+                    if self._is_in_active_slide(ct_est, lane=ob.lane):
+                        continue
+                    matched_any = any(
+                        abs(ob.t_arrive - (self.state.t0 + c_t)) <= self.lock_tol_s
+                        for c_t, _ks, _ck in self._early_clusters
+                    )
+                    if not matched_any:
+                        has_conflict = True
+                        break
+                if not has_conflict:
+                    timeout_t = max(timeout_t, self.state.t0 + self._early_clusters[2][0] + 0.25)
             if t_frame > timeout_t and len(self._confirm_cluster_ids) < 2:
                 has_recent_stream = bool(
                     self.observations and (t_frame - self.observations[-1].t_detect) <= 0.45

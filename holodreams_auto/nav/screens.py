@@ -123,15 +123,11 @@ def result_combo_roi(width: int, height: int) -> Rect:
     return wide_roi(RESULT_COMBO_ROI, width, height, anchor="center")
 
 
-def detect_lb_slider_buttons(
+def detect_lb_slider_all_buttons(
     frame: np.ndarray | None,
     items: list[OcrItem] | None = None,
-) -> tuple[tuple[int, int], tuple[int, int]] | None:
-    """在充能设定右侧抽屉中视觉定位「演出能量」下方同排 4 个青色圆按钮，返回 ``(btn_min(<<), btn_plus(+))``。
-
-    仅当清晰检出同排 4 个符合颜色（``B>190, G>140, R<100``）与圆形连通域面积条件的按钮时返回，
-    否则返回 ``None`` 交由调用方回退到锚点坐标；绝不触碰抽屉顶部钻石区或底部恢复/决定按钮。
-    """
+) -> tuple[tuple[int, int], tuple[int, int], tuple[int, int], tuple[int, int]] | None:
+    """在充能设定/道具回体右侧抽屉中视觉定位同排 4 个青色圆按钮 ``(<<, -, +, >>)``。"""
     if not isinstance(frame, np.ndarray) or frame.size == 0 or frame.ndim < 3:
         return None
     fh, fw = frame.shape[:2]
@@ -210,10 +206,76 @@ def detect_lb_slider_buttons(
             continue
         if any((picked[k + 1][0] - picked[k][0]) < 15.0 * sx for k in range(3)):
             continue
-        btn_min = (round(picked[0][0]), round(picked[0][1]))
-        btn_plus = (round(picked[2][0]), round(picked[2][1]))
-        return btn_min, btn_plus
+        return (
+            (round(picked[0][0]), round(picked[0][1])),
+            (round(picked[1][0]), round(picked[1][1])),
+            (round(picked[2][0]), round(picked[2][1])),
+            (round(picked[3][0]), round(picked[3][1])),
+        )
     return None
+
+
+def detect_lb_slider_buttons(
+    frame: np.ndarray | None,
+    items: list[OcrItem] | None = None,
+) -> tuple[tuple[int, int], tuple[int, int]] | None:
+    """在充能设定右侧抽屉中视觉定位「演出能量」下方同排 4 个青色圆按钮，返回 ``(btn_min(<<), btn_plus(+))``。
+
+    仅当清晰检出同排 4 个符合颜色（``B>190, G>140, R<100``）与圆形连通域面积条件的按钮时返回，
+    否则返回 ``None`` 交由调用方回退到锚点坐标；绝不触碰抽屉顶部钻石区或底部恢复/决定按钮。
+    """
+    all_btns = detect_lb_slider_all_buttons(frame, items)
+    if all_btns is None:
+        return None
+    return all_btns[0], all_btns[2]
+
+
+def detect_multi_lb_flame_button(frame: np.ndarray | None) -> tuple[int, int] | None:
+    """在共同演出难度页底栏（y∈[615..695], x∈[280..920]）视觉定位橙红火焰圆形充能按钮，返回 1280×720 归一化中心 ``(fx, fy)``。"""
+    if not isinstance(frame, np.ndarray) or frame.size == 0 or frame.ndim < 3:
+        return None
+    fh, fw = frame.shape[:2]
+    if fh < 60 or fw < 100:
+        return None
+    px0 = max(0, min(fw - 1, round(280.0 * fw / DESIGN_W)))
+    px1 = max(px0 + 1, min(fw, round(920.0 * fw / DESIGN_W)))
+    py0 = max(0, min(fh - 1, round(615.0 * fh / DESIGN_H)))
+    py1 = max(py0 + 1, min(fh, round(695.0 * fh / DESIGN_H)))
+    sub = frame[py0:py1, px0:px1]
+    if sub.size == 0:
+        return None
+    b = sub[:, :, 0]
+    g = sub[:, :, 1]
+    r = sub[:, :, 2]
+    mask = ((r >= 200) & (g >= 65) & (g <= 175) & (b <= 85)).astype(np.uint8)
+    if int(mask.sum()) < 40:
+        return None
+    num_labels, _, stats, centroids = cv2.connectedComponentsWithStats(mask, connectivity=8)
+    if num_labels <= 1:
+        return None
+    scale = fh / DESIGN_H
+    area_scale = scale * scale
+    best: tuple[float, int, int] | None = None
+    for i in range(1, num_labels):
+        bw = float(stats[i, cv2.CC_STAT_WIDTH])
+        bh = float(stats[i, cv2.CC_STAT_HEIGHT])
+        area = float(stats[i, cv2.CC_STAT_AREA])
+        if bw <= 0.0 or bh <= 0.0:
+            continue
+        bw_720 = bw / scale
+        bh_720 = bh / scale
+        area_720 = area / area_scale
+        if not (16.0 <= bw_720 <= 90.0 and 16.0 <= bh_720 <= 90.0):
+            continue
+        if min(bw, bh) / max(bw, bh) < 0.60:
+            continue
+        if not (180.0 <= area_720 <= 5600.0):
+            continue
+        cx_d = (px0 + float(centroids[i, 0])) * (DESIGN_W / fw)
+        cy_d = (py0 + float(centroids[i, 1])) * (DESIGN_H / fh)
+        if best is None or area_720 > best[0]:
+            best = (area_720, round(cx_d), round(cy_d))
+    return (best[1], best[2]) if best is not None else None
 
 
 class Screen(StrEnum):
@@ -608,7 +670,7 @@ def classify(items: list[OcrItem]) -> Screen:
         return Screen.UNKNOWN
 
     if (find(items, "用道具") and (find(items, "用钻石") or find(items, "转换"))) or (
-        find(items, "道具", LB_TABS_ROI, exact=True) and find(items, "观看广告", LB_TABS_ROI, exact=True)
+        find(items, "道具", (740, 95, 520, 65), exact=True) and find(items, "观看广告", (740, 95, 520, 65), exact=True)
     ):
         return Screen.LB_RECOVER
     if (find(items, "默认组合") or find(items, "音符速度") or find(items, "特效设置")) and find(items, "取消"):
@@ -999,9 +1061,11 @@ def lb_held(items: list[OcrItem]) -> int | None:
     return None
 
 
-def lb_bar_held(items: list[OcrItem]) -> int | None:
+def lb_bar_held(items: list[OcrItem], frame: np.ndarray | None = None) -> int | None:
+    fw, fh = frame_size(frame)
+    roi = wide_roi(LB_BAR_ROI, fw, fh, anchor="right")
     for it in items:
-        if not in_roi(it, LB_BAR_ROI):
+        if not in_roi(it, roi):
             continue
         m = re.search(r"(\d{1,3})/\d{1,3}", _digits(it.text))
         if m:
@@ -1009,9 +1073,11 @@ def lb_bar_held(items: list[OcrItem]) -> int | None:
     return None
 
 
-def lb_bar_timer(items: list[OcrItem]) -> int | None:
+def lb_bar_timer(items: list[OcrItem], frame: np.ndarray | None = None) -> int | None:
+    fw, fh = frame_size(frame)
+    roi = wide_roi(LB_TIMER_ROI, fw, fh, anchor="right")
     for it in items:
-        if not in_roi(it, LB_TIMER_ROI):
+        if not in_roi(it, roi):
             continue
         t = _digits(it.text)
         m = re.search(r"(\d{1,2})[:：;](\d{2})$", t)
@@ -1069,10 +1135,12 @@ def lb_drinks(items: list[OcrItem]) -> list[LbDrink]:
     return sorted(drinks, key=lambda d: d.y)
 
 
-def lb_item_owned(items: list[OcrItem]) -> int | None:
-    """读取《hololive Dreams》「用道具」弹窗左侧恢复药瓶的当前持有数量（如 ``409`` 或 ``409/1``）。"""
+def lb_item_owned(items: list[OcrItem], frame: np.ndarray | None = None) -> int | None:
+    """读取《hololive Dreams》「用道具」弹窗左侧恢复药瓶的当前持有数量（如 ``409`` 或 ``409/1``；兼容 16:9 与宽屏右锚）。"""
+    fw, fh = frame_size(frame)
+    roi = wide_roi(LB_ITEM_COUNT_ROI, fw, fh, anchor="right")
     for it in items:
-        if not in_roi(it, LB_ITEM_COUNT_ROI):
+        if not in_roi(it, roi):
             continue
         t = _digits(it.text)
         m = re.fullmatch(r"(\d+)\s*/\s*\d+|(\d{1,5})", t)
@@ -1081,10 +1149,14 @@ def lb_item_owned(items: list[OcrItem]) -> int | None:
     return None
 
 
-def lb_preview(items: list[OcrItem]) -> tuple[int | None, int | None] | None:
+def lb_preview(items: list[OcrItem], frame: np.ndarray | None = None) -> tuple[int | None, int | None] | None:
+    fw, fh = frame_size(frame)
+    roi = wide_roi(LB_PREVIEW_ROI, fw, fh, anchor="right")
+    arrow_x = wide_x(LB_PREVIEW_ARROW_X, fw, fh, anchor="right")
+    margin = wide_dx(30.0, fw, fh)
     before = after = None
     for it in items:
-        if not in_roi(it, LB_PREVIEW_ROI):
+        if not in_roi(it, roi):
             continue
         t = _digits(it.text)
         m = re.search(r"(\d{1,3})\s*[>→]+\s*(\d{1,3})", t)
@@ -1093,9 +1165,9 @@ def lb_preview(items: list[OcrItem]) -> tuple[int | None, int | None] | None:
         if re.fullmatch(r"\d{1,3}", t):
             n = int(t)
             cx = it.x + it.w / 2
-            if cx < LB_PREVIEW_ARROW_X - 30:
+            if cx < arrow_x - margin:
                 before = n
-            elif cx > LB_PREVIEW_ARROW_X + 30:
+            elif cx > arrow_x + margin:
                 after = n
     if before is None and after is None:
         return None
@@ -1450,10 +1522,12 @@ def song_select_visible_rows(items: list[OcrItem]) -> list[tuple[str, int, int]]
     return rows
 
 
-def multi_remaining_seconds(items: list[OcrItem]) -> int | None:
-    """读取共同演出选曲/难度页右上角倒计时剩余秒数（如 19 / 4）。"""
+def multi_remaining_seconds(items: list[OcrItem], frame: np.ndarray | None = None) -> int | None:
+    """读取共同演出选曲/难度页右上角倒计时剩余秒数（如 19 / 4；兼容 16:9 与宽屏右锚）。"""
+    fw, fh = frame_size(frame)
+    roi = wide_roi(MULTI_TIMER_ROI, fw, fh, anchor="right")
     for it in items:
-        if not in_roi(it, MULTI_TIMER_ROI):
+        if not in_roi(it, roi):
             continue
         t = _digits(it.text)
         m = re.fullmatch(r"(\d{1,2})", t)
@@ -1568,23 +1642,32 @@ def multi_diff_active_difficulty(
     frame: np.ndarray | None,
     items: list[OcrItem] | None = None,
 ) -> str | None:
-    """根据共同演出难度选择页底栏白色选中高亮椭圆判断当前已选中的难度。"""
+    """根据共同演出难度选择页底栏白色选中高亮椭圆判断当前已选中的难度（兼容 16:9 与 20:9/21:9 宽屏右锚）。"""
     if not isinstance(frame, np.ndarray) or frame.size == 0:
         return None
-    centers = dict(MULTI_DIFF_PILL_CENTERS)
+    fh, fw = frame.shape[:2]
+    wide = is_wide_aspect(fw, fh)
+    sx = wide_x_scale(fw, fh)
+    centers: dict[str, tuple[float, float]] = {
+        d: (wide_x(cx, fw, fh, anchor="right"), cy) for d, (cx, cy) in MULTI_DIFF_PILL_CENTERS.items()
+    }
+    x_min, x_max = (640.0, 1120.0) if wide else (680.0, 1040.0)
+    pair_min_w = 100.0 * sx if wide else 100.0
     if items:
         for it in items:
-            if not (680 <= it.x + it.w / 2 <= 1040 and it.cy >= 610):
+            if not (x_min <= it.x + it.w / 2 <= x_max and it.cy >= 610):
                 continue
             txt = it.text.strip().upper()
             if txt in ("EASY", "NORMAL", "HARD", "EXPERT"):
                 centers[txt.lower()] = (float(it.x + it.w / 2), 640.0)
-            elif "EASY" in txt and "NORMAL" in txt and it.w >= 100:
+            elif "EASY" in txt and "NORMAL" in txt and it.w >= pair_min_w:
                 centers["easy"] = (float(it.x + it.w * 0.25), 640.0)
                 centers["normal"] = (float(it.x + it.w * 0.75), 640.0)
+    half_w = 28.0 * sx if wide else 28.0
+    patch_w = 57.0 * sx if wide else 57.0
     scores: list[tuple[float, str]] = []
     for diff, (cx, cy) in centers.items():
-        patch = _crop_design(frame, (cx - 28, cy - 16, 57, 36))
+        patch = _crop_design(frame, (cx - half_w, cy - 16.0, patch_w, 36.0))
         if patch.size == 0:
             continue
         hsv = cv2.cvtColor(patch, cv2.COLOR_BGR2HSV)

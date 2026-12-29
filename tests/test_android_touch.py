@@ -2713,6 +2713,162 @@ class TestWideBoardOptimizer(unittest.TestCase):
         ]
         self.assertEqual(song_select_selected_title(noisy_title_items, frame=frame), "Color Rise Harmony")
 
+    def test_v81_wide_20_9_multi_lb_recover_daily_and_minigames_with_16_9_identity(self) -> None:
+        """v8.1 20:9 (1600x720) 全链路宽屏回归：共同演出火焰钮/胶囊、道具回体右锚抽屉、一键日常与电玩城地图（含 16:9 恒等）。"""
+        from holodreams_auto.config import Config
+        from holodreams_auto.minigames import (
+            BTN_HOME_MAP,
+            BTN_MAP_FLOOR_LOBBY,
+            BTN_MAP_FLOOR_PLAY,
+            BTN_MAP_PIN_ARCADE_LEVER,
+            BTN_MAP_PIN_HIGH_LOW,
+            BTN_MAP_ZOOM_MIN,
+            _map_fixed_pin_candidates,
+            _map_floor_btn,
+            _map_home_btn,
+            _map_zoom_min_btn,
+        )
+        from holodreams_auto.nav.daily import (
+            BTN_EVENT_GO,
+            BTN_EVENT_MISSION,
+            BTN_HOME_MENU,
+            BTN_PASS_MISSIONS,
+            HOME_ENTRIES,
+            PASS_MISSIONS_ROI,
+            DailyMixin,
+            free_buys,
+            gem_balance,
+            pass_banners,
+        )
+        from holodreams_auto.nav.navigator import BTN_LB_RECOVER_OK, GameNavigator
+        from holodreams_auto.nav.screens import (
+            Screen,
+            detect_lb_slider_all_buttons,
+            detect_multi_lb_flame_button,
+            lb_bar_held,
+            lb_item_owned,
+            lb_preview,
+            wide_point,
+            wide_x,
+        )
+        from holodreams_auto.result_reader import OcrItem
+
+        fw20, fh20 = 1600, 720
+        fw16, fh16 = 1280, 720
+        frame20 = np.full((fh20, fw20, 3), 25, dtype=np.uint8)
+        frame16 = np.full((fh16, fw16, 3), 25, dtype=np.uint8)
+
+        # 1) 共同演出橙红火焰钮视觉检测 + 上方充能胶囊读取
+        multi_frm = frame20.copy()
+        flame_cx_d, flame_cy_d = 576, 654  # 20:9 实测居中附近位置
+        fx_px = round(flame_cx_d * fw20 / 1280.0)
+        fy_px = round(flame_cy_d * fh20 / 720.0)
+        cv2.circle(multi_frm, (fx_px, fy_px), 20, (40, 120, 235), -1)  # BGR: R=235, G=120, B=40
+        det_flame = detect_multi_lb_flame_button(multi_frm)
+        self.assertIsNotNone(det_flame)
+        assert det_flame is not None
+        self.assertLessEqual(abs(det_flame[0] - flame_cx_d), 3)
+        self.assertLessEqual(abs(det_flame[1] - flame_cy_d), 3)
+        self.assertIsNone(detect_multi_lb_flame_button(frame20))
+
+        class _StubSrc:
+            def __init__(self, f: np.ndarray) -> None:
+                self._f = f
+                self.size = (int(f.shape[1]), int(f.shape[0]))
+
+            def grab(self):
+                return self._f, 1.0
+
+        class _StubTouch:
+            def down(self, f, x, y):
+                pass
+
+            def move(self, f, x, y):
+                pass
+
+            def up(self, f):
+                pass
+
+            def flush(self):
+                pass
+
+            def release_all(self):
+                pass
+
+        nav_m = GameNavigator(Config(), _StubSrc(multi_frm), _StubTouch(), ocr=None)  # type: ignore[arg-type]
+        nav_m.last_screen = Screen.MULTI_DIFFICULTY
+        nav_m._frame = multi_frm
+        nav_m._items = [OcrItem(flame_cx_d - 32.0, flame_cy_d - 60.0, 56.0, 22.0, "×3 | 🎁×17")]
+        val_m, _ = nav_m._displayed_lb_cost()
+        self.assertEqual(val_m, 3)
+
+        # 2) 道具回体右锚抽屉：LB_BAR / LB_ITEM_COUNT / LB_PREVIEW 与 4 颗青色圆按钮视觉定位
+        recover_frm = frame20.copy()
+        for cx16 in (779, 847, 1127, 1195):
+            cx_d = wide_x(cx16, fw20, fh20, anchor="right")
+            cv2.circle(recover_frm, (round(cx_d * fw20 / 1280.0), 462), 16, (235, 195, 45), -1)
+        all_btns = detect_lb_slider_all_buttons(recover_frm)
+        self.assertIsNotNone(all_btns)
+        assert all_btns is not None
+        self.assertEqual(len(all_btns), 4)
+        self.assertLess(all_btns[0][0], all_btns[1][0])
+        self.assertLess(all_btns[1][0], all_btns[2][0])
+        self.assertLess(all_btns[2][0], all_btns[3][0])
+
+        recover_items_20 = [
+            OcrItem(1080.0, 34.0, 68.0, 26.0, "5/10"),
+            OcrItem(920.0, 326.0, 60.0, 24.0, "590/1"),
+            OcrItem(900.0, 560.0, 96.0, 26.0, "5 > 10"),
+        ]
+        self.assertEqual(lb_bar_held(recover_items_20, frame=frame20), 5)
+        self.assertEqual(lb_item_owned(recover_items_20, frame=frame20), 590)
+        self.assertEqual(lb_preview(recover_items_20, frame=frame20), (5, 10))
+        self.assertEqual(wide_point(BTN_LB_RECOVER_OK, fw16, fh16, anchor="right"), BTN_LB_RECOVER_OK)
+
+        # 3) daily.py：主页顶栏右锚、商店 GEM_ROI 红钻 996/蓝钻 1155、任务通行证 x=308 TAB_ROI & x=481 任务页签、活动 GO/任务 + 16:9 恒等
+        class _DummyDaily(DailyMixin):
+            def __init__(self, f: np.ndarray) -> None:
+                self._frame = f
+                self.source = _StubSrc(f)
+
+        d20 = _DummyDaily(frame20)
+        d16 = _DummyDaily(frame16)
+        self.assertAlmostEqual(d20._wp(HOME_ENTRIES["活动"], "right")[0], 854, delta=6)
+        self.assertAlmostEqual(d20._wp(HOME_ENTRIES["任务"], "right")[0], 1039, delta=2)
+        self.assertAlmostEqual(d20._wp(BTN_HOME_MENU, "right")[0], 1229, delta=2)
+        self.assertAlmostEqual(d20._wp(BTN_EVENT_GO, "right")[0], 1148, delta=4)
+        self.assertAlmostEqual(d20._wp(BTN_EVENT_MISSION, "right")[0], 1229, delta=2)
+        self.assertEqual(d16._wp(HOME_ENTRIES["任务"], "right"), HOME_ENTRIES["任务"])
+
+        gem_items_20 = [OcrItem(980.0, 22.0, 64.0, 24.0, "12,345"), OcrItem(1135.0, 22.0, 64.0, 24.0, "6,789")]
+        self.assertEqual(gem_balance(gem_items_20, frame=frame20), 12345)
+        free_items_20 = [OcrItem(420.0, 360.0, 60.0, 24.0, "免费"), OcrItem(420.0, 405.0, 60.0, 24.0, "购买")]
+        self.assertEqual(free_buys(free_items_20, frame=frame20), [(450, 417)])
+
+        pm_roi_20, pm_pt_20 = d20._pass_missions_roi_and_pt()
+        self.assertTrue(pm_roi_20[0] <= 481.3 <= pm_roi_20[0] + pm_roi_20[2])
+        self.assertEqual(pm_pt_20, (481, 160))
+        self.assertEqual(d16._pass_missions_roi_and_pt(), (PASS_MISSIONS_ROI, BTN_PASS_MISSIONS))
+
+        pass_items_20 = [OcrItem(290.0, 260.0, 80.0, 22.0, "2026/12/31")]
+        self.assertEqual(len(pass_banners(pass_items_20, frame=frame20)), 1)
+
+        # 4) minigames.py：20:9 地图缩放 1080、大厅/游玩区域与 +24px 挖孔点位映射 + 16:9 恒等
+        self.assertEqual(_map_home_btn(fw20, fh20), (162, 118))
+        self.assertEqual(_map_home_btn(fw16, fh16), BTN_HOME_MAP)
+        self.assertEqual(_map_zoom_min_btn(fw20, fh20), (1080, 666))
+        self.assertEqual(_map_zoom_min_btn(fw16, fh16), BTN_MAP_ZOOM_MIN)
+        self.assertEqual(_map_floor_btn(True, fw20, fh20), (225, 662))
+        self.assertEqual(_map_floor_btn(False, fw20, fh20), (319, 662))
+        self.assertEqual(_map_floor_btn(True, fw16, fh16), BTN_MAP_FLOOR_LOBBY)
+        self.assertEqual(_map_floor_btn(False, fw16, fh16), BTN_MAP_FLOOR_PLAY)
+
+        lever_20 = _map_fixed_pin_candidates(BTN_MAP_PIN_ARCADE_LEVER, fw20, fh20)
+        hl_20 = _map_fixed_pin_candidates(BTN_MAP_PIN_HIGH_LOW, fw20, fh20)
+        self.assertEqual(lever_20, [(688, 204), (664, 204), (640, 204)])
+        self.assertEqual(hl_20, [(851, 253), (827, 253), (803, 253)])
+        self.assertEqual(_map_fixed_pin_candidates(BTN_MAP_PIN_ARCADE_LEVER, fw16, fh16), [BTN_MAP_PIN_ARCADE_LEVER])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -77,7 +77,9 @@ from .screens import (
     SongSelectStatus,
     center,
     classify,
+    detect_lb_slider_all_buttons,
     detect_lb_slider_buttons,
+    detect_multi_lb_flame_button,
     find,
     frame_size,
     in_roi,
@@ -951,20 +953,32 @@ class GameNavigator(DailyMixin):
             self.tap(self._button(items, "SOLO", self._button(items, "个人演出", BTN_FREE_LIVE)), "SOLO MODE")
             self._sleep(1.5)
         elif screen is Screen.MULTI_CONTINUE:
+            sw, sh = self._screen_size()
             if self.cfg.game.live_mode == "multi_party":
+                cont_roi = wide_roi((330, 350, 320, 140), sw, sh, anchor="center")
                 cont_btn = (
-                    find(items, "玩同一个游戏", (330, 350, 320, 140))
-                    or find(items, "再次演出", (330, 350, 320, 140))
-                    or find(items, "继续", (330, 350, 320, 140))
+                    find(items, "玩同一个游戏", cont_roi)
+                    or find(items, "再次演出", cont_roi)
+                    or find(items, "继续", cont_roi)
+                    or find(items, "玩同一个游戏")
+                    or find(items, "再次演出")
                 )
-                self.tap(center(cont_btn) if cont_btn is not None else BTN_MULTI_CONTINUE, "继续组排")
+                self.tap(
+                    center(cont_btn) if cont_btn is not None else wide_point(BTN_MULTI_CONTINUE, sw, sh, anchor="center"),
+                    "继续组排",
+                )
             else:
+                end_roi = wide_roi((620, 350, 340, 140), sw, sh, anchor="center")
                 end_btn = (
-                    find(items, "结束游戏", (620, 350, 340, 140))
-                    or find(items, "退出", (620, 350, 340, 140))
-                    or find(items, "结束", (620, 350, 340, 140))
+                    find(items, "结束游戏", end_roi)
+                    or find(items, "退出", end_roi)
+                    or find(items, "结束", end_roi)
+                    or find(items, "结束游戏")
                 )
-                self.tap(center(end_btn) if end_btn is not None else BTN_MULTI_END, "结束游戏")
+                self.tap(
+                    center(end_btn) if end_btn is not None else wide_point(BTN_MULTI_END, sw, sh, anchor="center"),
+                    "结束游戏",
+                )
         elif screen is Screen.DATE_CHANGE:
             logger.warning("游戏日期变更，点击右下角 OK 回到标题画面重新登录")
             ok_btn = (
@@ -1146,11 +1160,13 @@ class GameNavigator(DailyMixin):
     # ------------------------------------------------------------ 选曲、编队确认与打歌
 
     def _multi_include_auto_on(self, items: list[OcrItem]) -> bool | None:
-        it = find(items, "包括AUTO", MULTI_AUTO_TOGGLE_ROI)
+        sw, sh = self._screen_size()
+        auto_roi = wide_roi(MULTI_AUTO_TOGGLE_ROI, sw, sh, anchor="center")
+        it = find(items, "包括AUTO", auto_roi)
         pt = (
-            (round(it.x - 28), round(it.cy))
+            (round(it.x - wide_dx(28.0, sw, sh)), round(it.cy))
             if (it is not None and it.cy <= 132)
-            else MULTI_AUTO_CHECK_PT
+            else wide_point(MULTI_AUTO_CHECK_PT, sw, sh, anchor="center")
         )
         patch = self._patch(pt, radius=7)
         if not isinstance(self._frame, np.ndarray) or patch.size == 0:
@@ -1563,12 +1579,18 @@ class GameNavigator(DailyMixin):
                     return title, diff, lv
 
                 if screen is Screen.LIVE_TOP:
-                    pt = self._button(items, "MULTI", self._button(items, "共同演出", BTN_MULTI_LIVE))
+                    sw, sh = self._screen_size()
+                    pt = self._button(
+                        items,
+                        "MULTI",
+                        self._button(items, "共同演出", wide_point(BTN_MULTI_LIVE, sw, sh, anchor="center")),
+                    )
                     self.tap(pt, "MULTI MODE")
                     self._sleep(1.5)
                     continue
 
                 if screen is Screen.MULTI_TOP:
+                    sw, sh = self._screen_size()
                     multi_picked = False
                     multi_song_done = False
                     picked_random = False
@@ -1582,17 +1604,19 @@ class GameNavigator(DailyMixin):
                         continue
                     matching_logged = False
                     if find(items, "房间ID") or find(items, "取消"):
-                        self.tap(self._button(items, "取消", (842, 660)), "取消")
+                        self.tap(self._button(items, "取消", wide_point((842, 660), sw, sh, anchor="right")), "取消")
                         self._sleep(0.8)
                         continue
                     self._prepare_multi_boost(boost_cost)
+                    auto_roi = wide_roi(MULTI_AUTO_TOGGLE_ROI, sw, sh, anchor="center")
+                    auto_check_fb = wide_point(MULTI_AUTO_CHECK_PT, sw, sh, anchor="center")
                     auto_on = self._multi_include_auto_on(items)
                     if auto_live and auto_on is False:
-                        it_auto = find(items, "包括AUTO", MULTI_AUTO_TOGGLE_ROI)
+                        it_auto = find(items, "包括AUTO", auto_roi)
                         pt_auto = (
-                            (round(it_auto.x - 28), round(it_auto.cy))
+                            (round(it_auto.x - wide_dx(28.0, sw, sh)), round(it_auto.cy))
                             if (it_auto is not None and it_auto.cy <= 132)
-                            else MULTI_AUTO_CHECK_PT
+                            else auto_check_fb
                         )
                         self.tap(pt_auto, "共同演出·包括AUTO")
                         self._sleep(0.5)
@@ -1600,11 +1624,11 @@ class GameNavigator(DailyMixin):
                     elif (not auto_live) and auto_on is True:
                         # 看谱/实时视觉模式严禁残留勾选「包括AUTO」，点击取消并重扫确认（最多重试 1 次）
                         for attempt in range(2):
-                            it_auto = find(items, "包括AUTO", MULTI_AUTO_TOGGLE_ROI)
+                            it_auto = find(items, "包括AUTO", auto_roi)
                             pt_auto = (
-                                (round(it_auto.x - 28), round(it_auto.cy))
+                                (round(it_auto.x - wide_dx(28.0, sw, sh)), round(it_auto.cy))
                                 if (it_auto is not None and it_auto.cy <= 132)
-                                else MULTI_AUTO_CHECK_PT
+                                else auto_check_fb
                             )
                             self.tap(
                                 pt_auto,
@@ -1619,11 +1643,15 @@ class GameNavigator(DailyMixin):
                         if self.last_screen is not Screen.MULTI_TOP:
                             continue
                     grade_it = find(items, "GRADE") or find(items, "与得分接近的玩家")
-                    self.tap(center(grade_it) if grade_it is not None else BTN_MULTI_GRADE, "GRADE MODE（与得分接近的玩家）")
+                    self.tap(
+                        center(grade_it) if grade_it is not None else wide_point(BTN_MULTI_GRADE, sw, sh, anchor="center"),
+                        "GRADE MODE（与得分接近的玩家）",
+                    )
                     self._sleep(1.5)
                     continue
 
                 if screen is Screen.MULTI_CONTINUE:
+                    sw, sh = self._screen_size()
                     multi_picked = False
                     multi_song_done = False
                     picked_random = False
@@ -1634,20 +1662,31 @@ class GameNavigator(DailyMixin):
                     if not is_party and need_pos_lb:
                         # 野排清体力/正消耗模式：绝不直接点「玩同一个游戏」跳过体力检测，
                         # 必须先点「结束游戏」退回共同演出大厅，由 _prepare_multi_boost 核验余体（为 0 则立刻停机）
+                        end_roi = wide_roi((620, 350, 340, 140), sw, sh, anchor="center")
                         end_btn = (
-                            find(items, "结束游戏", (620, 350, 340, 140))
-                            or find(items, "退出", (620, 350, 340, 140))
-                            or find(items, "结束", (620, 350, 340, 140))
+                            find(items, "结束游戏", end_roi)
+                            or find(items, "退出", end_roi)
+                            or find(items, "结束", end_roi)
+                            or find(items, "结束游戏")
                         )
-                        self.tap(center(end_btn) if end_btn is not None else BTN_MULTI_END, "结束游戏（返回核验体力）")
+                        self.tap(
+                            center(end_btn) if end_btn is not None else wide_point(BTN_MULTI_END, sw, sh, anchor="center"),
+                            "结束游戏（返回核验体力）",
+                        )
                         self._sleep(1.2)
                         continue
+                    cont_roi = wide_roi((330, 350, 320, 140), sw, sh, anchor="center")
                     cont_btn = (
-                        find(items, "玩同一个游戏", (330, 350, 320, 140))
-                        or find(items, "再次演出", (330, 350, 320, 140))
-                        or find(items, "继续", (330, 350, 320, 140))
+                        find(items, "玩同一个游戏", cont_roi)
+                        or find(items, "再次演出", cont_roi)
+                        or find(items, "继续", cont_roi)
+                        or find(items, "玩同一个游戏")
+                        or find(items, "再次演出")
                     )
-                    self.tap(center(cont_btn) if cont_btn is not None else BTN_MULTI_CONTINUE, "玩同一个游戏")
+                    self.tap(
+                        center(cont_btn) if cont_btn is not None else wide_point(BTN_MULTI_CONTINUE, sw, sh, anchor="center"),
+                        "玩同一个游戏",
+                    )
                     self._sleep(1.2)
                     continue
 
@@ -1662,19 +1701,26 @@ class GameNavigator(DailyMixin):
                     continue
 
                 if screen is Screen.MULTI_SONG_SELECT:
+                    sw, sh = self._screen_size()
                     matching_logged = False
                     if not multi_picked or (time.monotonic() - picked_at) > 6.0:
+                        pickup_roi = wide_roi(MULTI_PICKUP_BTN_ROI, sw, sh, anchor="right")
+                        sysgen_roi = wide_roi(MULTI_SYSTEM_GEN_ROI, sw, sh, anchor="center")
+                        decide_roi = wide_roi((1000, 570, 280, 140), sw, sh, anchor="right")
                         if use_pickup:
-                            pickup = find(items, "Pickup", MULTI_PICKUP_BTN_ROI)
+                            pickup = find(items, "Pickup", pickup_roi) or find(items, "Pickup")
                             if (
                                 pickup is None
-                                and find(items, "系统生成", MULTI_SYSTEM_GEN_ROI) is None
-                                and find(items, "决定", (1000, 570, 280, 140)) is None
-                                and find(items, "确定", (1000, 570, 280, 140)) is None
+                                and find(items, "系统生成", sysgen_roi) is None
+                                and find(items, "决定", decide_roi) is None
+                                and find(items, "确定", decide_roi) is None
                             ):
                                 self._sleep(0.5)
                                 continue
-                            self.tap(center(pickup) if pickup is not None else BTN_MULTI_PICKUP, "共同演出选曲·Pickup")
+                            self.tap(
+                                center(pickup) if pickup is not None else wide_point(BTN_MULTI_PICKUP, sw, sh, anchor="right"),
+                                "共同演出选曲·Pickup",
+                            )
                             self._sleep(0.45)
                         elif is_party:
                             # 组排模式关闭 Pickup 时：直接确认当前选中曲目
@@ -1691,7 +1737,9 @@ class GameNavigator(DailyMixin):
                             elif random_each and not picked_random:
                                 rnd_it = find(items, "随机选曲") or find(items, "随机")
                                 self.tap(
-                                    center(rnd_it) if rnd_it is not None else BTN_MULTI_RANDOM_SONG,
+                                    center(rnd_it)
+                                    if rnd_it is not None
+                                    else wide_point(BTN_MULTI_RANDOM_SONG, sw, sh, anchor="right"),
                                     "共同演出选曲·随机",
                                 )
                                 picked_random = True
@@ -1700,13 +1748,13 @@ class GameNavigator(DailyMixin):
                                 if scr_after is not Screen.MULTI_SONG_SELECT:
                                     continue
                         decide = (
-                            find(items, "决定", (1000, 570, 280, 140))
-                            or find(items, "确定", (1000, 570, 280, 140))
+                            find(items, "决定", decide_roi)
+                            or find(items, "确定", decide_roi)
                             or find(items, "决定")
                             or find(items, "确定")
                         )
                         self.tap(
-                            center(decide) if decide is not None else BTN_MULTI_SONG_OK,
+                            center(decide) if decide is not None else wide_point(BTN_MULTI_SONG_OK, sw, sh, anchor="right"),
                             "组排选曲·决定当前曲目" if (is_party and not use_pickup) else "共同演出选曲·决定",
                         )
                         multi_picked = True
@@ -1807,21 +1855,30 @@ class GameNavigator(DailyMixin):
                 self._sleep(1.0)
 
     @staticmethod
-    def _multi_diff_tap_point(diff: str, items: list[OcrItem]) -> tuple[float, float]:
-        """定位共同演出底栏目标难度按钮坐标（兼容 OCR 将 EASY NORMAL 合并成一个框的情况）。"""
+    def _multi_diff_tap_point(
+        diff: str,
+        items: list[OcrItem],
+        frame_size_wh: tuple[int, int] | None = None,
+    ) -> tuple[float, float]:
+        """定位共同演出底栏目标难度按钮坐标（兼容 OCR 将 EASY NORMAL 合并成一个框及 20:9/21:9 宽屏右锚）。"""
         target = diff.upper()
+        sw, sh = frame_size_wh if frame_size_wh is not None else (1280, 720)
+        wide = is_wide_aspect(sw, sh)
+        sx = wide_x_scale(sw, sh)
+        x_min, x_max = (640.0, 1120.0) if wide else (680.0, 1040.0)
+        pair_min_w = 100.0 * sx if wide else 100.0
         for it in items:
-            if not (680 <= it.x + it.w / 2 <= 1040 and it.cy >= 610):
+            if not (x_min <= it.x + it.w / 2 <= x_max and it.cy >= 610):
                 continue
             txt = it.text.strip().upper()
             if txt == target:
                 return (center(it)[0], 654.0)
-            if "EASY" in txt and "NORMAL" in txt and it.w >= 100:
+            if "EASY" in txt and "NORMAL" in txt and it.w >= pair_min_w:
                 if target == "EASY":
                     return (float(it.x + it.w * 0.25), 654.0)
                 if target == "NORMAL":
                     return (float(it.x + it.w * 0.75), 654.0)
-        return BTN_MULTI_DIFFICULTIES[diff]
+        return wide_point(BTN_MULTI_DIFFICULTIES[diff], sw, sh, anchor="right")
 
     def _select_multi_difficulty(
         self, diff: str, items: list[OcrItem], *, settle_s: float = 0.45
@@ -1835,7 +1892,7 @@ class GameNavigator(DailyMixin):
         if active == diff:
             return items
         for attempt in range(3):
-            pt = self._multi_diff_tap_point(diff, items)
+            pt = self._multi_diff_tap_point(diff, items, self._screen_size())
             self.tap(pt, f"共同演出难度·{diff.upper()}")
             self._sleep(0.40)
             scr, items = self.look()
@@ -1871,27 +1928,37 @@ class GameNavigator(DailyMixin):
             else:
                 break
         if screen is Screen.MULTI_DIFFICULTY:
-            if enabled and find(items, "不可AUTO", MULTI_DIFF_AUTO_ROI) is not None:
+            sw, sh = self._screen_size()
+            wide = is_wide_aspect(sw, sh)
+            md_auto_roi: Rect = (60, 615, 380, 80) if wide else MULTI_DIFF_AUTO_ROI
+            if enabled and find(items, "不可AUTO", md_auto_roi) is not None:
                 logger.warning("共同演出：本局提示「不可AUTO」（自动券不足或队友未勾包括AUTO），本局改为视觉打歌")
                 return False
-            auto_it = find(items, "AUTO", MULTI_DIFF_AUTO_ROI)
+            auto_it = find(items, "AUTO", md_auto_roi)
             if auto_it is None:
                 self._sleep(0.35)
                 screen, items = self.look()
                 if screen is not Screen.MULTI_DIFFICULTY:
                     return False
-                if enabled and find(items, "不可AUTO", MULTI_DIFF_AUTO_ROI) is not None:
+                if enabled and find(items, "不可AUTO", md_auto_roi) is not None:
                     logger.warning("共同演出：本局提示「不可AUTO」（自动券不足或队友未勾包括AUTO），本局改为视觉打歌")
                     return False
-                auto_it = find(items, "AUTO", MULTI_DIFF_AUTO_ROI)
+                auto_it = find(items, "AUTO", md_auto_roi)
             if auto_it is None:
                 return False
-            pt = BTN_MULTI_AUTO_TOGGLE
+            pt = wide_point(BTN_MULTI_AUTO_TOGGLE, sw, sh, anchor="left") if wide else BTN_MULTI_AUTO_TOGGLE
             cy = round(auto_it.cy)
-            sx0 = round(auto_it.x + auto_it.w + 10)
-            sx1 = min(318, sx0 + 82)
-            if sx1 - sx0 < 40:
-                sx0, sx1 = 224, 306
+            if wide:
+                sx0 = round(auto_it.x + auto_it.w + wide_dx(10.0, sw, sh))
+                sx1 = min(440, round(sx0 + wide_dx(82.0, sw, sh)))
+                if sx1 - sx0 < round(wide_dx(40.0, sw, sh)):
+                    sx0 = round(wide_x(224.0, sw, sh, anchor="left"))
+                    sx1 = round(sx0 + wide_dx(82.0, sw, sh))
+            else:
+                sx0 = round(auto_it.x + auto_it.w + 10)
+                sx1 = min(318, sx0 + 82)
+                if sx1 - sx0 < 40:
+                    sx0, sx1 = 224, 306
             mid = (sx0 + sx1) // 2
 
             def _multi_auto_state() -> tuple[bool, float, float, float]:
@@ -2039,7 +2106,7 @@ class GameNavigator(DailyMixin):
     def lb_status(self) -> tuple[int | None, int | None]:
         """在编队确认页/难度页读取顶栏 ``(当前持有演出能量, 下一点恢复秒数)``。"""
         _, items = self.look()
-        return lb_bar_held(items), lb_bar_timer(items)
+        return lb_bar_held(items, frame=self._frame), lb_bar_timer(items, frame=self._frame)
 
     def _lb_status_fresh(self, reuse_fresh_s: float = 1.8) -> tuple[int | None, int | None]:
         """若 1.8s 内刚做过 OCR 且画面停留在编队/难度/等候室页，直接复用顶栏能量读数免去冗余 OCR。"""
@@ -2049,10 +2116,18 @@ class GameNavigator(DailyMixin):
             and (time.monotonic() - self._last_look_ts) <= reuse_fresh_s
             and self.last_screen in (Screen.UNIT_CONFIRM, Screen.MULTI_DIFFICULTY, Screen.MULTI_MATCHING, Screen.MULTI_TOP)
         ):
-            held_cached = lb_bar_held(self._items)
+            held_cached = lb_bar_held(self._items, frame=self._frame)
             if held_cached is not None:
-                return held_cached, lb_bar_timer(self._items)
+                return held_cached, lb_bar_timer(self._items, frame=self._frame)
         return self.lb_status()
+
+    def _multi_lb_cost_point(self) -> tuple[int, int]:
+        """共同演出难度页底部橙红火焰充能钮坐标：优先视觉检出火焰钮，未检出回退居中锚点（16:9 恒等）。"""
+        sw, sh = self._screen_size()
+        flame = detect_multi_lb_flame_button(self._frame)
+        if flame is not None:
+            return flame
+        return wide_point(BTN_MULTI_LB_COST, sw, sh, anchor="center")
 
     @staticmethod
     def _parse_lb_pill_text(text: str) -> int | None:
@@ -2076,10 +2151,21 @@ class GameNavigator(DailyMixin):
         """读取编队确认页/共同演出难度页底栏火焰图标上方当前显示的消耗数值及是否因能量不足标红截断。"""
         is_multi = self.last_screen is Screen.MULTI_DIFFICULTY
         sw, sh = self._screen_size()
-        wide_solo = (not is_multi) and is_wide_aspect(sw, sh)
+        wide = is_wide_aspect(sw, sh)
+        wide_solo = (not is_multi) and wide
+        multi_flame = detect_multi_lb_flame_button(self._frame) if (is_multi and wide) else None
         if is_multi:
-            text_roi: Rect = (490, 582, 165, 42)
-            left_max_x = 548.0
+            if multi_flame is not None:
+                fx, fy = multi_flame
+                sx = wide_x_scale(sw, sh)
+                text_roi: Rect = (fx - 65.0 * sx, fy - 72.0, 165.0 * sx, 40.0)
+                left_max_x = fx + 18.0 * sx
+            elif wide:
+                text_roi = wide_roi((490, 582, 165, 42), sw, sh, anchor="center")
+                left_max_x = wide_x(548.0, sw, sh, anchor="center")
+            else:
+                text_roi = (490, 582, 165, 42)
+                left_max_x = 548.0
             zero_max_x = left_max_x
         elif wide_solo:
             text_roi = wide_roi((835, 582, 185, 42), sw, sh, anchor="center")
@@ -2108,8 +2194,17 @@ class GameNavigator(DailyMixin):
 
             fh, fw = self._frame.shape[:2]
             if is_multi:
-                left_roi: Rect = (485, 585, 65, 38)
-                full_roi: Rect = (485, 585, 165, 38)
+                if multi_flame is not None:
+                    fx, fy = multi_flame
+                    sx_f = wide_x_scale(fw, fh)
+                    left_roi: Rect = (fx - 65.0 * sx_f, fy - 72.0, 83.0 * sx_f, 40.0)
+                    full_roi: Rect = (fx - 65.0 * sx_f, fy - 72.0, 165.0 * sx_f, 40.0)
+                elif is_wide_aspect(fw, fh):
+                    left_roi = wide_roi((485, 585, 65, 38), fw, fh, anchor="center")
+                    full_roi = wide_roi((485, 585, 165, 38), fw, fh, anchor="center")
+                else:
+                    left_roi = (485, 585, 65, 38)
+                    full_roi = (485, 585, 165, 38)
             elif is_wide_aspect(fw, fh):
                 left_roi = wide_roi((838, 585, 95, 38), fw, fh, anchor="center")
                 full_roi = wide_roi((838, 585, 185, 38), fw, fh, anchor="center")
@@ -2164,7 +2259,14 @@ class GameNavigator(DailyMixin):
         if has_frame:
             fh, fw = self._frame.shape[:2]
             if is_multi:
-                rx0, ry0, rw, rh = (495, 585, 65, 37)
+                if multi_flame is not None:
+                    fx, fy = multi_flame
+                    sx_f = wide_x_scale(fw, fh)
+                    rx0, ry0, rw, rh = (fx - 60.0 * sx_f, fy - 72.0, 78.0 * sx_f, 40.0)
+                elif is_wide_aspect(fw, fh):
+                    rx0, ry0, rw, rh = wide_roi((495, 585, 65, 37), fw, fh, anchor="center")
+                else:
+                    rx0, ry0, rw, rh = (495, 585, 65, 37)
             elif is_wide_aspect(fw, fh):
                 rx0, ry0, rw, rh = wide_roi((840, 585, 95, 37), fw, fh, anchor="center")
             else:
@@ -2177,7 +2279,7 @@ class GameNavigator(DailyMixin):
             if patch.size > 0:
                 b, g, r = patch[:, :, 0], patch[:, :, 1], patch[:, :, 2]
                 red_px = int(((r >= 190) & (g <= 105) & (b <= 115)).sum())
-                if (not is_multi) and is_wide_aspect(fw, fh):
+                if is_wide_aspect(fw, fh):
                     min_red_px = max(10, round(25 * (fh / DESIGN_H) ** 2))
                 else:
                     min_red_px = max(10, round(25 * (fw * fh) / (DESIGN_W * DESIGN_H)))
@@ -2256,7 +2358,7 @@ class GameNavigator(DailyMixin):
 
         # 打开充能设定弹窗（始终按目标值 target 设置，绝不因剩余能量较少而降挡修改游戏内设定）
         is_multi = self.last_screen is Screen.MULTI_DIFFICULTY
-        cost_btn = BTN_MULTI_LB_COST if is_multi else self._button(self._items, "消耗LB", self._solo_lb_cost_point())
+        cost_btn = self._multi_lb_cost_point() if is_multi else self._button(self._items, "消耗LB", self._solo_lb_cost_point())
         logger.info(
             "准备调整单局演出能量消耗：目标=×%d（当前显示=%s, 持有=%s, 按钮=%s）",
             target,
@@ -2310,8 +2412,12 @@ class GameNavigator(DailyMixin):
             return False
         if isinstance(self._frame, np.ndarray) and self._frame.size:
             fh, fw = self._frame.shape[:2]
-            x0, x1 = round(740 * fw / DESIGN_W), round(930 * fw / DESIGN_W)
-            rx0, rx1 = round(970 * fw / DESIGN_W), round(1180 * fw / DESIGN_W)
+            lx0_d = wide_x(740.0, fw, fh, anchor="right")
+            lx1_d = wide_x(930.0, fw, fh, anchor="right")
+            rx0_d = wide_x(970.0, fw, fh, anchor="right")
+            rx1_d = wide_x(1180.0, fw, fh, anchor="right")
+            x0, x1 = round(lx0_d * fw / DESIGN_W), round(lx1_d * fw / DESIGN_W)
+            rx0, rx1 = round(rx0_d * fw / DESIGN_W), round(rx1_d * fw / DESIGN_W)
             y0, y1 = round(147 * fh / DESIGN_H), round(158 * fh / DESIGN_H)
             left_tab = self._frame[y0:y1, x0:x1]
             right_tab = self._frame[y0:y1, rx0:rx1]
@@ -2325,7 +2431,8 @@ class GameNavigator(DailyMixin):
     def _recover_decide_lit(self) -> bool:
         if not isinstance(self._frame, np.ndarray) or self._frame.size == 0 or not bool(self._frame.any()):
             return True
-        patch = self._patch(BTN_LB_RECOVER_OK, radius=6)
+        sw, sh = self._screen_size()
+        patch = self._patch(wide_point(BTN_LB_RECOVER_OK, sw, sh, anchor="right"), radius=6)
         if patch.size == 0:
             return True
         b, r = float(patch[:, :, 0].mean()), float(patch[:, :, 2].mean())
@@ -2338,8 +2445,12 @@ class GameNavigator(DailyMixin):
         if not isinstance(self._frame, np.ndarray) or self._frame.size == 0 or float(np.std(self._frame)) <= 5.0:
             return False
         fh, fw = self._frame.shape[:2]
-        x0, x1 = round(740 * fw / DESIGN_W), round(930 * fw / DESIGN_W)
-        rx0, rx1 = round(970 * fw / DESIGN_W), round(1180 * fw / DESIGN_W)
+        lx0_d = wide_x(740.0, fw, fh, anchor="right")
+        lx1_d = wide_x(930.0, fw, fh, anchor="right")
+        rx0_d = wide_x(970.0, fw, fh, anchor="right")
+        rx1_d = wide_x(1180.0, fw, fh, anchor="right")
+        x0, x1 = round(lx0_d * fw / DESIGN_W), round(lx1_d * fw / DESIGN_W)
+        rx0, rx1 = round(rx0_d * fw / DESIGN_W), round(rx1_d * fw / DESIGN_W)
         y0, y1 = round(147 * fh / DESIGN_H), round(158 * fh / DESIGN_H)
         left_tab = self._frame[y0:y1, x0:x1]
         right_tab = self._frame[y0:y1, rx0:rx1]
@@ -2351,8 +2462,26 @@ class GameNavigator(DailyMixin):
 
     def _refill_boost(self, need: int) -> None:
         """点击顶栏「+」打开恢复演出能量「用道具」分页并使用恢复饮料补充（绝不触碰「用钻石」分页或消耗红/蓝钻石）。"""
+        sw, sh = self._screen_size()
+        wide = is_wide_aspect(sw, sh)
+        recover_roi = wide_roi(LB_RECOVER_ROI, sw, sh, anchor="right")
+        recover_cancel_roi = wide_roi(LB_RECOVER_CANCEL_ROI, sw, sh, anchor="right")
+        recover_ok_roi = wide_roi(LB_RECOVER_OK_ROI, sw, sh, anchor="right")
+        confirm_cancel_roi = wide_roi(LB_CONFIRM_CANCEL_ROI, sw, sh, anchor="center")
+        confirm_ok_roi = wide_roi(LB_CONFIRM_OK_ROI, sw, sh, anchor="center")
+        recovered_ok_roi = wide_roi(LB_RECOVERED_OK_ROI, sw, sh, anchor="center")
+        btn_top_add = wide_point(BTN_LB_TOP_ADD, sw, sh, anchor="right")
+        btn_recover = wide_point(BTN_LB_RECOVER, sw, sh, anchor="right")
+        btn_tab_items = wide_point(LB_TAB_ITEMS, sw, sh, anchor="right")
+        btn_recover_cancel = wide_point(BTN_LB_RECOVER_CANCEL, sw, sh, anchor="right")
+        btn_recover_ok = wide_point(BTN_LB_RECOVER_OK, sw, sh, anchor="right")
+        btn_confirm_cancel = wide_point(BTN_LB_CONFIRM_CANCEL, sw, sh, anchor="center")
+        btn_confirm_ok = wide_point(BTN_LB_CONFIRM_OK, sw, sh, anchor="center")
+        btn_recovered_ok = wide_point(BTN_LB_RECOVERED_OK, sw, sh, anchor="center")
+        btn_lb_ok = wide_point(BTN_LB_OK, sw, sh, anchor="right")
+
         logger.info("演出能量不足，尝试使用「用道具」恢复饮料补充 %d 点", need)
-        self.tap(BTN_LB_TOP_ADD, "恢复演出能量(+)")
+        self.tap(btn_top_add, "恢复演出能量(+)")
         self._sleep(0.45)
         screen, items = self.look()
         if screen is not Screen.LB_RECOVER and screen in (Screen.UNIT_CONFIRM, Screen.MULTI_DIFFICULTY, Screen.MULTI_MATCHING, Screen.MULTI_TOP):
@@ -2361,12 +2490,16 @@ class GameNavigator(DailyMixin):
         if screen is not Screen.LB_RECOVER:
             if screen in (Screen.MULTI_SONG_SELECT, Screen.MULTI_MATCHING) or loading(items):
                 return
-            cost_btn = BTN_MULTI_LB_COST if screen is Screen.MULTI_DIFFICULTY else self._button(self._items, "消耗LB", self._solo_lb_cost_point())
+            cost_btn = (
+                self._multi_lb_cost_point()
+                if screen is Screen.MULTI_DIFFICULTY
+                else self._button(self._items, "消耗LB", self._solo_lb_cost_point())
+            )
             self.tap(cost_btn, "充能设定")
             self._sleep(0.55)
             screen, items = self.look()
             if screen is Screen.LB_SETTING:
-                self.tap(self._button(items, "恢复", BTN_LB_RECOVER, LB_RECOVER_ROI), "恢复")
+                self.tap(self._button(items, "恢复", btn_recover, recover_roi), "恢复")
                 self._sleep(0.55)
                 screen, items = self.look()
         if screen is not Screen.LB_RECOVER:
@@ -2374,13 +2507,14 @@ class GameNavigator(DailyMixin):
         # 若实机已默认处于「用道具」分页（左青线亮、右暗、无钻石字样），直接省去重切分页与一次全屏 OCR（省 ~1.6s）
         if not self._is_item_tab_visibly_active(items):
             item_tab = find(items, "用道具") or find(items, "道具")
-            tab_pt = center(item_tab) if (item_tab is not None and item_tab.x < 960) else LB_TAB_ITEMS
+            tab_split_x = wide_x(960.0, sw, sh, anchor="right")
+            tab_pt = center(item_tab) if (item_tab is not None and item_tab.x < tab_split_x) else btn_tab_items
             self.tap(tab_pt, "用道具分页")
             self._sleep(0.45)
             _, items = self.look()
         if not self._on_item_refill_tab(items):
             logger.warning("当前未确认处于「用道具」分页，出于安全考虑放弃补充并关闭弹窗")
-            self.tap(self._button(items, "取消", BTN_LB_RECOVER_CANCEL, LB_RECOVER_CANCEL_ROI), "取消")
+            self.tap(self._button(items, "取消", btn_recover_cancel, recover_cancel_roi), "取消")
             self._sleep(0.5)
             return
 
@@ -2391,19 +2525,20 @@ class GameNavigator(DailyMixin):
             if not any(plan):
                 logger.info("体力饮料不足或已达补充上限，停止补充")
                 self._refill_out = True
-                self.tap(self._button(items, "取消", BTN_LB_RECOVER_CANCEL, LB_RECOVER_CANCEL_ROI), "取消")
+                self.tap(self._button(items, "取消", btn_recover_cancel, recover_cancel_roi), "取消")
                 self._sleep(0.5)
                 return
+            plus_x = round(wide_x(LB_PLUS_X, sw, sh, anchor="right"))
             for d, count in zip(drinks, plan):
                 for _ in range(count):
-                    self.tap((LB_PLUS_X, round(d.y)), f"{d.name}+1")
+                    self.tap((plus_x, round(d.y)), f"{d.name}+1")
                     self._sleep(0.15)
             amt = sum(d.lb * c for d, c in zip(drinks, plan))
             _, items = self.look()
         else:
             # 《hololive Dreams》实机为单一药瓶滑块控件（持有数量 + 「<< - + >>」 + 底部「x > y」预览）
-            owned = lb_item_owned(items)
-            preview = lb_preview(items)
+            owned = lb_item_owned(items, frame=self._frame)
+            preview = lb_preview(items, frame=self._frame)
             max_add = need if self._refill_left is None else min(need, self._refill_left)
             if owned is not None:
                 max_add = min(max_add, owned)
@@ -2414,16 +2549,26 @@ class GameNavigator(DailyMixin):
                     owned if owned is not None else "未知",
                 )
                 self._refill_out = True
-                self.tap(self._button(items, "取消", BTN_LB_RECOVER_CANCEL, LB_RECOVER_CANCEL_ROI), "取消")
+                self.tap(self._button(items, "取消", btn_recover_cancel, recover_cancel_roi), "取消")
                 self._sleep(0.5)
                 return
+            if wide:
+                slider_all = detect_lb_slider_all_buttons(self._frame, items)
+                if slider_all is not None:
+                    btn_rec_minus, btn_rec_plus = slider_all[1], slider_all[2]
+                else:
+                    btn_rec_minus = wide_point(BTN_LB_RECOVER_MINUS, sw, sh, anchor="right")
+                    btn_rec_plus = wide_point(BTN_LB_RECOVER_PLUS, sw, sh, anchor="right")
+            else:
+                btn_rec_minus = BTN_LB_RECOVER_MINUS
+                btn_rec_plus = BTN_LB_RECOVER_PLUS
             if max_add > 1:
                 for _ in range(max_add - 1):
-                    self.tap(BTN_LB_RECOVER_PLUS, "恢复药瓶+1")
+                    self.tap(btn_rec_plus, "恢复药瓶+1")
                     self._sleep(0.10)
                 self._sleep(0.16)
                 _, items = self.look()
-                preview = lb_preview(items)
+                preview = lb_preview(items, frame=self._frame)
             amt = (
                 preview[1] - preview[0]
                 if (preview is not None and preview[0] is not None and preview[1] is not None and preview[1] > preview[0])
@@ -2431,22 +2576,22 @@ class GameNavigator(DailyMixin):
             )
             if self._refill_left is not None and amt > self._refill_left:
                 for _ in range(amt - self._refill_left):
-                    self.tap(BTN_LB_RECOVER_MINUS, "恢复药瓶-1")
+                    self.tap(btn_rec_minus, "恢复药瓶-1")
                     self._sleep(0.10)
                 amt = self._refill_left
 
-        ok_btn = find(items, "决定", LB_RECOVER_OK_ROI) or find(items, "OK", LB_RECOVER_OK_ROI)
-        self.tap(center(ok_btn) if ok_btn is not None else BTN_LB_RECOVER_OK, "决定（用道具恢复）")
+        ok_btn = find(items, "决定", recover_ok_roi) or find(items, "OK", recover_ok_roi)
+        self.tap(center(ok_btn) if ok_btn is not None else btn_recover_ok, "决定（用道具恢复）")
         self._sleep(0.45)
         confirmed = False
         screen, items = self.look()
         if screen is Screen.LB_RECOVER_CONFIRM:
             if find(items, "钻石") is not None:
-                self.tap(self._button(items, "取消", BTN_LB_CONFIRM_CANCEL, LB_CONFIRM_CANCEL_ROI), "取消")
+                self.tap(self._button(items, "取消", btn_confirm_cancel, confirm_cancel_roi), "取消")
                 raise self._fail("恢复确认弹窗出现钻石字样，安全中止")
             c_amt = lb_recover_amount(items) or amt
-            c_btn = find(items, "决定", LB_CONFIRM_OK_ROI) or find(items, "OK", LB_CONFIRM_OK_ROI)
-            self.tap(center(c_btn) if c_btn is not None else BTN_LB_CONFIRM_OK, f"确认恢复{c_amt}点LB")
+            c_btn = find(items, "决定", confirm_ok_roi) or find(items, "OK", confirm_ok_roi)
+            self.tap(center(c_btn) if c_btn is not None else btn_confirm_ok, f"确认恢复{c_amt}点LB")
             amt = c_amt
             confirmed = True
             self._sleep(0.45)
@@ -2467,16 +2612,16 @@ class GameNavigator(DailyMixin):
                 break
             if screen is Screen.LB_RECOVERED:
                 r_btn = (
-                    find(items, "关闭", LB_RECOVERED_OK_ROI)
-                    or find(items, "决定", LB_RECOVERED_OK_ROI)
-                    or find(items, "OK", LB_RECOVERED_OK_ROI)
+                    find(items, "关闭", recovered_ok_roi)
+                    or find(items, "决定", recovered_ok_roi)
+                    or find(items, "OK", recovered_ok_roi)
                 )
-                self.tap(center(r_btn) if r_btn is not None else BTN_LB_RECOVERED_OK, "OK")
+                self.tap(center(r_btn) if r_btn is not None else btn_recovered_ok, "OK")
                 confirmed = True
                 self._sleep(0.35)
             elif screen is Screen.LB_SETTING:
                 s_btn = find(items, "决定") or find(items, "OK")
-                self.tap(center(s_btn) if s_btn is not None else BTN_LB_OK, "决定")
+                self.tap(center(s_btn) if s_btn is not None else btn_lb_ok, "决定")
                 confirmed = True
                 self._sleep(0.35)
             elif screen in (Screen.POPUP, Screen.OK_POPUP):
@@ -2554,10 +2699,12 @@ class GameNavigator(DailyMixin):
                 if loading(items) or (self.last_screen is Screen.UNKNOWN and self._is_active_gameplay(items)):
                     return label, cost
         if self.last_screen is Screen.MULTI_DIFFICULTY:
+            sw, sh = self._screen_size()
+            md_auto_roi: Rect = (60, 615, 380, 80) if is_wide_aspect(sw, sh) else MULTI_DIFF_AUTO_ROI
             if (
                 not auto_live
-                and find(items, "不可AUTO", MULTI_DIFF_AUTO_ROI) is None
-                and find(items, "AUTO", MULTI_DIFF_AUTO_ROI) is not None
+                and find(items, "不可AUTO", md_auto_roi) is None
+                and find(items, "AUTO", md_auto_roi) is not None
             ):
                 # 看谱/实时视觉模式下若难度页内 AUTO 开关意外开启，立即关闭以防被游戏内置 AUTO 顶掉
                 self.set_auto_live(False, skip_initial_look=True)
@@ -2571,8 +2718,12 @@ class GameNavigator(DailyMixin):
                         target_diff.upper(),
                     )
                     items = self._select_multi_difficulty(target_diff, items, settle_s=0.0)
-            btn_start = find(items, "决定", (980, 610, 280, 90)) or find(items, "确定", (980, 610, 280, 90))
-            self.tap(center(btn_start) if btn_start is not None else BTN_MULTI_DIFF_OK, "共同演出·决定")
+            decide_roi = wide_roi((980, 610, 280, 90), sw, sh, anchor="right")
+            btn_start = find(items, "决定", decide_roi) or find(items, "确定", decide_roi)
+            self.tap(
+                center(btn_start) if btn_start is not None else wide_point(BTN_MULTI_DIFF_OK, sw, sh, anchor="right"),
+                "共同演出·决定",
+            )
         else:
             if not auto_live and self.last_screen in (Screen.UNIT_CONFIRM, Screen.UNKNOWN, Screen.LB_SETTING):
                 # 看谱/实时视觉模式下若单人编队确认页 AUTO 开关仍处于开启状态，立即主动关闭以防被游戏内置 AUTO 顶掉
@@ -2916,16 +3067,17 @@ class GameNavigator(DailyMixin):
     def _extract_result_counts(self, frame: np.ndarray, items: list[OcrItem]) -> ResultCounts:
         totals = parse_totals(items, DESIGN_W)
         is_multi = find(items, "MULTISCORE") is not None or find(items, "成员成绩") is not None
+        fw, fh = frame_size(frame, self._screen_size())
+        multi_score_roi = wide_roi(RESULT_MULTI_SCORE_ROI, fw, fh, anchor="center")
         if totals.score is None and is_multi:
             for it in items:
-                if in_roi(it, (720, 5, 460, 100)) or in_roi(it, RESULT_MULTI_SCORE_ROI):
+                if in_roi(it, (720, 5, 460, 100)) or in_roi(it, multi_score_roi):
                     val = parse_int(it.text)
                     if val is not None and val >= 1000:
                         totals.score = val
                         break
-        fw, fh = frame_size(frame, self._screen_size())
         if totals.score is None and self.ocr is not None:
-            score_roi = RESULT_MULTI_SCORE_ROI if is_multi else result_score_roi(fw, fh)
+            score_roi = multi_score_roi if is_multi else result_score_roi(fw, fh)
             totals.score = parse_int(self.ocr.read_text(frame, score_roi))
             if totals.score is None and is_multi:
                 totals.score = parse_int(self.ocr.read_text(frame, (760, 8, 380, 82)))

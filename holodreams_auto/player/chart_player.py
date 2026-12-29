@@ -114,11 +114,17 @@ class _ChartDispatchWorker:
         self._thread.start()
 
     def update_clock(self, *, locked: bool, t0: float) -> None:
+        locked_b = bool(locked)
+        t0_f = float(t0)
+        if locked_b == self._locked and abs(t0_f - self._t0) < 1e-4:
+            return
         with self._cv:
             prev_locked = self._locked
             prev_t0 = self._t0
-            self._locked = bool(locked)
-            self._t0 = float(t0)
+            if locked_b == prev_locked and abs(t0_f - prev_t0) < 1e-4:
+                return
+            self._locked = locked_b
+            self._t0 = t0_f
             preempt_jump = prev_locked and self._locked and abs(self._t0 - prev_t0) >= 0.045
             if preempt_jump:
                 # 误预锁抢占纠偏或 Lost-Sync Recovery 大跳变：释放残留按键并基于新 t0 精确重定位执行指针
@@ -391,11 +397,17 @@ class _TouchDispatchWorker:
         return None
 
     def update_clock(self, *, locked: bool, t0: float) -> None:
+        locked_b = bool(locked)
+        t0_f = float(t0)
+        if locked_b == self._locked and abs(t0_f - self._t0) < 1e-4:
+            return
         with self._cv:
             prev_locked = self._locked
             prev_t0 = self._t0
-            self._locked = bool(locked)
-            self._t0 = float(t0)
+            if locked_b == prev_locked and abs(t0_f - prev_t0) < 1e-4:
+                return
+            self._locked = locked_b
+            self._t0 = t0_f
             preempt_jump = prev_locked and self._locked and abs(self._t0 - prev_t0) >= 0.045
             if preempt_jump:
                 self._epoch += 1
@@ -1038,7 +1050,7 @@ class ChartPlayer:
                     if score >= MATCH_THRESHOLD:
                         pause_streak += 1
                         hud_ready = (life_fill(full, x_shift_design=shift_d) > 0.15) or (
-                            (not check_life_zero) and pause_streak >= 2
+                            (not check_life_zero) and pause_streak >= 5
                         )
                         if hud_ready:
                             armed = True
@@ -1069,6 +1081,7 @@ class ChartPlayer:
                 gc.disable()
                 gc_disabled_by_run = True
             priority_ctx = raised_thread_priority() if raise_visual_priority else contextlib.nullcontext()
+            last_t_frame: float | None = None
             with high_resolution_timer(1), priority_ctx:
                 while True:
                     if stop is not None and stop.is_set():
@@ -1124,6 +1137,10 @@ class ChartPlayer:
                     if frame is None or frame.size == 0:
                         time.sleep(0.002)
                         continue
+                    if last_t_frame is not None and abs(t_frame - last_t_frame) <= 1e-7:
+                        time.sleep(0.002)
+                        continue
+                    last_t_frame = t_frame
 
                     stats.frames += 1
                     early_metrics = None

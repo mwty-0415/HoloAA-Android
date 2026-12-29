@@ -436,7 +436,7 @@ class VisualSync:
         """高位哨兵线多帧下落保底反推：首帧已略过 ``y_early`` 且已有 >=2 帧真实下落轨迹时，反推 ``t_cross`` 触发早期预锁。"""
         if self.y_early is None or self.dt_early_s is None:
             return None
-        if len(tr.pts) < 2 or tr.max_score < max(self.min_track_score, 145.0):
+        if len(tr.pts) < 2 or tr.max_score < max(self.min_track_score + 40.0, 175.0):
             return None
         dy_total = tr.pts[-1][1] - tr.pts[0][1]
         dt_total = tr.pts[-1][0] - tr.pts[0][0]
@@ -565,6 +565,7 @@ class VisualSync:
             and (not self.state.locked)
             and self.provisional_lock
             and (not self._suppress_provisional)
+            and self.state.false_locks_reset == 0
         ):
             e_src = early_metrics if early_metrics is not None else metrics
             e_mid = self._y_early_mid if self._y_early_mid is not None else (self.y_early - 40.0)
@@ -1052,10 +1053,14 @@ class VisualSync:
             obs.is_early
             and (not obs.interpolated)
             and obs.samples >= 2
-            and obs.score >= max(self.min_track_score, 145.0)
+            and obs.score >= max(self.min_track_score + 40.0, 175.0)
         )
+        if obs.is_early and self.state.false_locks_reset > 0:
+            return
         if self.provisional_lock and (not self._suppress_provisional) and (interp_ok or fallback_ok or early_fallback_ok):
             first_ct, first_keys, first_kind = self._early_clusters[0]
+            if obs.is_early and batch_lanes and len(batch_lanes) > max(2, len(first_keys)):
+                return
             if obs.lane in first_keys:
                 # 宽键半边互斥校验：同帧或 ±15ms 内伴随到达的非长条观测若包含不属于 first_keys 的轨道（如 [3,4] 撞 [4,5]），
                 # 明确与首拍键位冲突，禁止单点误预锁（始终保留当前 obs.lane 自身）

@@ -30,6 +30,7 @@ from holodreams_auto.player.chart import (
     cached_chart_count,
     cached_chart_stats,
     compile_6key_plan,
+    compile_chart_to_touch,
     core_keys_for_span,
     fetch_holodori_sus,
     keys_for_span,
@@ -147,6 +148,221 @@ class TestChartParserAndSecurity(unittest.TestCase):
             ch = parse_holodori_sus(p.read_text(encoding="utf-8"), music_id=mid, difficulty=diff)
             self.assertEqual(ch.header_fc_count, fc)
             self.assertEqual(ch.computed_note_count, fc)
+
+    def test_v4_24_sublane_parsing_half_sublane_normalization_and_sync(self) -> None:
+        from tools.chart_play_lab import audit_chart_invariants, audit_touch_invariants
+
+        v4_sus = """#VISION_SUS_FORMAT_VERSION 4.0.0
+#VISION_SUS_NOTE_OWNERSHIP_VERSION 1
+#VISION_SUS_LONG_NOTE_ATTRIBUTES_VERSION 1
+#CREATE_APP_VERSION "1.3.100"
+#MUSIC_ID m9998
+#SCORE_LEVEL 24
+#MEASURE_COUNT 5
+#BASEBPM 120
+#00002:4
+#BPM01:120
+#00008:01
+#VISION_LAYER_BEGIN 1 "前面レイヤー"
+#VISION_LAYER_END
+#VISION_LAYER_BEGIN 2 "基本レイヤー（デフォルト）"
+#COLOR0001:5ECFC8FF
+#0016m00001:14
+#00113:13000000
+#0011k:00160000
+#0011m:00001400
+#0015m:00001400
+#00112:0000001o
+#0011q:11000000
+#0011p:00120000
+#VISION_NOTE_OWNER L 0
+#0025k:66000000
+#0023k0:16000000
+#002390:00003500
+#0023m0:00000024
+#0025m:00000014
+#VISION_LONG_NOTE_ATTRIBUTES 0 2 3/4 m 4 2 1 0 1
+#0031p:11000000
+#VISION_LAYER_END
+"""
+        ch = parse_holodori_sus(v4_sus, music_id="m9998", difficulty="expert")
+        self.assertEqual(ch.sus_version, 4)
+        self.assertEqual(ch.headers.get("VISION_SUS_FORMAT_VERSION"), "4.0.0")
+
+        # 5 颗有效 Tap/Flick（1 奇数半子轨 + 2 右半屏 + 1 全屏宽 + 1 最右边界半子轨）；越界 'q'/超宽 'p'+2 与 ghost 均被过滤
+        self.assertEqual(len(ch.taps), 5)
+        t_odd, t_k, t_m, t_full, t_edge = ch.taps
+
+        # 奇数 24 子轨：lane=1('3'), width=3('3') -> [0.5, 2.0)，保留 float 半子轨
+        self.assertIsInstance(t_odd.lane, float)
+        self.assertIsInstance(t_odd.width, float)
+        self.assertAlmostEqual(t_odd.lane, 0.5, places=6)
+        self.assertAlmostEqual(t_odd.width, 1.5, places=6)
+        self.assertAlmostEqual(t_odd.right, 2.0, places=6)
+        self.assertEqual(t_odd.covered_keys(), (0,))
+
+        # 右半屏 lane='k'(18), width='6'(6) -> 整除保 int: [9, 12) -> keys (4, 5)
+        self.assertIsInstance(t_k.lane, int)
+        self.assertIsInstance(t_k.width, int)
+        self.assertEqual((t_k.lane, t_k.width), (9, 3))
+        self.assertEqual(t_k.covered_keys(), (4, 5))
+
+        # 右半屏 flick lane='m'(20), width='4'(4) -> [10, 12) -> keys (5,)，同坐标 ch1+ch5 合并为 1 颗 flick
+        self.assertTrue(t_m.is_flick)
+        self.assertEqual((t_m.lane, t_m.width), (10, 2))
+        self.assertEqual(t_m.covered_keys(), (5,))
+
+        # 全屏宽 lane='2'(0), width='o'(24) -> [0, 12) -> 6 键全覆盖
+        self.assertEqual((t_full.lane, t_full.width), (0, 12))
+        self.assertEqual(t_full.covered_keys(), (0, 1, 2, 3, 4, 5))
+
+        # 最右边界半子轨 lane='p'(23), width='1'(1) -> [11.5, 12.0) -> keys (5,)
+        self.assertIsInstance(t_edge.lane, float)
+        self.assertIsInstance(t_edge.width, float)
+        self.assertAlmostEqual(t_edge.lane, 11.5, places=6)
+        self.assertAlmostEqual(t_edge.width, 0.5, places=6)
+        self.assertEqual(t_edge.covered_keys(), (5,))
+
+        # 长条：ch5 v==6 + #VISION_NOTE_OWNER 施加 ease="out"，奇数中继 [3.5, 6.0)，#VISION_LONG_NOTE_ATTRIBUTES 回填终点 crit=1
+        self.assertEqual(len(ch.slides), 1)
+        sl = ch.slides[0]
+        self.assertEqual(len(sl.points), 3)
+        self.assertEqual((sl.start.lane, sl.start.width), (9, 3))
+        self.assertEqual(sl.start.ease, "out")
+        self.assertFalse(sl.start.is_critical)
+        self.assertAlmostEqual(sl.points[1].lane, 3.5, places=6)
+        self.assertAlmostEqual(sl.points[1].width, 2.5, places=6)
+        self.assertEqual(sl.points[1].kind, "relay_active")
+        self.assertEqual((sl.end.lane, sl.end.width), (10, 2))
+        self.assertEqual(sl.end.kind, "flick_end")
+        self.assertTrue(sl.end.is_critical)
+
+        # 6 键编译、触控编译与物理不变量全项 0 违规
+        plan = compile_6key_plan(ch)
+        inv = audit_chart_invariants(ch, plan)
+        self.assertEqual(len(inv["a_gaps"]), 0)  # type: ignore[arg-type]
+        self.assertEqual(len(inv["b_early_chops"]), 0)  # type: ignore[arg-type]
+        self.assertEqual(len(inv["b_missing_releases"]), 0)  # type: ignore[arg-type]
+        self.assertEqual(len(inv["c_missing_or_shifted"]), 0)  # type: ignore[arg-type]
+        self.assertEqual(inv["d_conflicts"], 0)
+        self.assertEqual(inv["d_short_holds"], 0)
+        self.assertEqual(inv["d_short_gaps"], 0)
+        self.assertEqual(inv["merged_real_notes"], 0)
+        self.assertEqual(inv["sw_0_22_adj"], 0)
+
+        tplan = compile_chart_to_touch(ch)
+        tinv = audit_touch_invariants(ch, tplan)
+        for bad_k in (
+            "same_finger_overlaps",
+            "over_max_fingers",
+            "short_cooldowns",
+            "unbalanced_events",
+            "out_of_bounds",
+            "non_monotonic",
+            "missed_taps",
+            "missed_flicks",
+            "missed_slides",
+            "missed_slide_flicks",
+            "invalid_flick_seqs",
+            "slide_sample_gap_gt16ms",
+            "slide_track_out_of_span",
+        ):
+            self.assertEqual(tinv[bad_k], 0, f"touch invariant failed: {bad_k}={tinv[bad_k]}")
+
+        # VisualSync 兼容归一化后的半子轨与右半屏音符并精确锁定 t0
+        judge_y, y_mid, y_bot, v_px_ms = 668.0, 573.0, 638.0, 1.68
+        sync = VisualSync(ch, judge_y=judge_y, y_mid=y_mid, y_bot=y_bot, init_v_px_ms=v_px_ms, height_px=829)
+        true_t0 = 3.0
+        onsets = ch.onset_notes()
+        t_cur = 4.0
+        while t_cur <= 9.5:
+            metrics = [_LaneAnalysis() for _ in range(NUM_PC_KEYS)]
+            for t_note, l12, w12, _kind in onsets:
+                dt_cross = (true_t0 + t_note - sync.dt_ref_s) - t_cur
+                bot_y = sync.y_ref - dt_cross * (v_px_ms * 1000.0)
+                if y_mid + 4.0 <= bot_y <= y_bot - 1.0:
+                    for k in keys_for_span(float(l12), float(l12 + w12)):
+                        metrics[k] = _LaneAnalysis(
+                            head_score=210.0,
+                            head_ok=True,
+                            bar_center_y=bot_y - 12.0,
+                            bar_bot_y=bot_y,
+                            unclipped=True,
+                        )
+            sync.feed_frame(t_cur, metrics)
+            t_cur += 0.008
+        self.assertTrue(sync.state.locked)
+        self.assertTrue(sync.state.confirmed)
+        self.assertLess(abs(sync.state.t0 - true_t0) * 1000.0, 3.0)
+
+        # v2 格式仍严格执行 12 子轨上限（拒绝 lane='k' 与 width='o'）
+        v2_sus = v4_sus.replace("#VISION_SUS_FORMAT_VERSION 4.0.0", "#VISION_SUS_FORMAT_VERSION 2")
+        ch_v2 = parse_holodori_sus(v2_sus, music_id="m9998", difficulty="expert")
+        self.assertEqual(ch_v2.sus_version, 2)
+        self.assertEqual(len(ch_v2.taps), 1)  # 仅 lane='3'(1), width='3'(3) 在 12 子轨内有效
+        self.assertEqual((ch_v2.taps[0].lane, ch_v2.taps[0].width), (1, 3))
+        self.assertEqual(len(ch_v2.slides), 0)
+
+    def test_cached_m0382_v4_charts_exact_counts_first_beat_and_invariants(self) -> None:
+        from tools.chart_play_lab import audit_chart_invariants
+
+        easy_path = Path("data/charts/m0382_easy.sus")
+        if easy_path.exists():
+            ch_easy = parse_holodori_sus(easy_path.read_text(encoding="utf-8"), music_id="m0382", difficulty="easy")
+            self.assertEqual(ch_easy.sus_version, 4)
+            self.assertEqual(ch_easy.header_fc_count, 227)
+            self.assertEqual(ch_easy.computed_note_count, 227)
+            self.assertEqual(ch_easy.normal_count, 93)
+            self.assertEqual(ch_easy.long_start_count, 22)
+            self.assertEqual(ch_easy.long_relay_count, 2)
+            self.assertEqual(ch_easy.computed_continue_count, 88)
+            easy_onsets = ch_easy.onset_notes()
+            first_t_e = easy_onsets[0][0]
+            first_keys_e = [
+                keys_for_span(float(l12), float(l12 + w12))
+                for t_s, l12, w12, _k in easy_onsets
+                if abs(t_s - first_t_e) <= 1e-6
+            ]
+            self.assertEqual(first_keys_e, [(3, 4, 5)])
+            inv_e = audit_chart_invariants(ch_easy, compile_6key_plan(ch_easy))
+            self.assertEqual(len(inv_e["a_gaps"]), 0)  # type: ignore[arg-type]
+            self.assertEqual(len(inv_e["b_early_chops"]), 0)  # type: ignore[arg-type]
+            self.assertEqual(len(inv_e["b_missing_releases"]), 0)  # type: ignore[arg-type]
+            self.assertEqual(len(inv_e["c_missing_or_shifted"]), 0)  # type: ignore[arg-type]
+            self.assertEqual(inv_e["d_conflicts"], 0)
+            self.assertEqual(inv_e["d_short_holds"], 0)
+            self.assertEqual(inv_e["d_short_gaps"], 0)
+            self.assertEqual(inv_e["merged_real_notes"], 0)
+            self.assertEqual(inv_e["sw_0_22_adj"], 0)
+
+        ex_path = Path("data/charts/m0382_expert.sus")
+        if ex_path.exists():
+            ch_ex = parse_holodori_sus(ex_path.read_text(encoding="utf-8"), music_id="m0382", difficulty="expert")
+            self.assertEqual(ch_ex.sus_version, 4)
+            self.assertEqual(ch_ex.header_fc_count, 926)
+            self.assertEqual(ch_ex.computed_note_count, 926)
+            self.assertEqual(ch_ex.normal_count + ch_ex.flick_count, 406)
+            self.assertEqual(ch_ex.long_start_count, 116)
+            self.assertEqual(ch_ex.long_relay_count, 89)
+            self.assertEqual(ch_ex.computed_continue_count, 199)
+            ex_onsets = ch_ex.onset_notes()
+            first_t_x = ex_onsets[0][0]
+            first_keys_x = [
+                keys_for_span(float(l12), float(l12 + w12))
+                for t_s, l12, w12, _k in ex_onsets
+                if abs(t_s - first_t_x) <= 1e-6
+            ]
+            self.assertEqual(first_keys_x, [(0,), (4, 5)])
+            inv_x = audit_chart_invariants(ch_ex, compile_6key_plan(ch_ex))
+            self.assertEqual(len(inv_x["a_gaps"]), 0)  # type: ignore[arg-type]
+            self.assertEqual(len(inv_x["b_early_chops"]), 0)  # type: ignore[arg-type]
+            self.assertEqual(len(inv_x["b_missing_releases"]), 0)  # type: ignore[arg-type]
+            self.assertEqual(len(inv_x["c_missing_or_shifted"]), 0)  # type: ignore[arg-type]
+            self.assertEqual(inv_x["d_conflicts"], 0)
+            self.assertEqual(inv_x["d_short_holds"], 0)
+            self.assertEqual(inv_x["d_short_gaps"], 0)
+            self.assertEqual(inv_x["merged_real_notes"], 0)
+            self.assertEqual(inv_x["sw_0_22_adj"], 0)
 
 
 class TestSixKeyCompiler(unittest.TestCase):
@@ -3739,8 +3955,8 @@ class TestChartIntegration(unittest.TestCase):
                 bridge = DesktopBridge(cfg_path)
                 try:
                     boot = bridge.get_bootstrap()
-                    # 严格不放入日常任务队列（保持 9 项）
-                    self.assertEqual(len(boot["options"]["tasks"]), 9)
+                    # 严格不放入日常任务队列（保持 10 项，不含独立打歌）
+                    self.assertEqual(len(boot["options"]["tasks"]), 10)
                     self.assertNotIn("standalone_play", [t["key"] for t in boot["options"]["tasks"]])
                     self.assertNotIn("standalone_play", boot["gui_state"]["task_order"])
 
@@ -4335,6 +4551,1060 @@ class TestChartIntegration(unittest.TestCase):
         self.assertIn("chartHumanizeRowsHtml('score')", app_js)
         self.assertIn("chartHumanizeRowsHtml('aps')", app_js)
         self.assertIn("chartHumanizeRowsHtml('standalone')", app_js)
+
+    def test_negative_offset_early_prelock_preserves_pc_zero_offset(self) -> None:
+        """负偏移 (-50ms / -70ms) 高位预锁与 PC 0ms 零变化回归校验。"""
+        from holodreams_auto.config import TouchParams, VisionPlayParams
+        from holodreams_auto.geometry import Geometry
+        from holodreams_auto.player.chart import BpmPoint, Chart, SlideNote, SlidePoint, SpeedPoint, TapNote
+        from holodreams_auto.player.chart_player import ChartPlayer
+        from holodreams_auto.player.vision import _LaneAnalysis
+
+        class _KbStub:
+            is_keyboard_lanes = True
+
+            def down(self, f, x, y):
+                pass
+
+            def move(self, f, x, y):
+                pass
+
+            def up(self, f):
+                pass
+
+            def flush(self):
+                pass
+
+            def release_all(self):
+                pass
+
+        ch = Chart(
+            music_id="bibbidiba_like",
+            difficulty="expert",
+            score_level=25,
+            measure_count=16,
+            wave_offset_s=0.0,
+            base_bpm=120.0,
+            bpms=[BpmPoint(0.0, 120.0, 0.0)],
+            speeds=[SpeedPoint(0.0, 1.0, 0.0)],
+            taps=[
+                TapNote(12.8, 6.400, 0, 2),
+                TapNote(13.6, 6.800, 8, 2),
+                TapNote(14.4, 7.200, 2, 2),
+            ],
+            slides=[
+                SlideNote(
+                    channel=0,
+                    is_critical=False,
+                    points=[
+                        SlidePoint(12.0, 6.000, 4, 2, "start"),
+                        SlidePoint(13.0, 6.500, 4, 2, "end"),
+                    ],
+                )
+            ],
+        )
+        geo = Geometry(1280, 720)
+        p0 = ChartPlayer(ch, geo, VisionPlayParams(), TouchParams(), _KbStub(), offset_ms=0.0, note_speed=10.0)
+        self.assertIsNone(p0.early_sensor)
+        self.assertIsNone(p0.sync.y_early)
+
+        p50 = ChartPlayer(ch, geo, VisionPlayParams(), TouchParams(), _KbStub(), offset_ms=-50.0, note_speed=10.0)
+        self.assertIsNotNone(p50.early_sensor)
+        self.assertIsNotNone(p50.sync.y_early)
+        self.assertEqual((p50.sensor.y_top, p50.sensor.y_mid, p50.sensor.y_bot), (p0.sensor.y_top, p0.sensor.y_mid, p0.sensor.y_bot))
+        self.assertAlmostEqual(p50.sync.y_ref, p0.sync.y_ref, places=9)
+
+        # 验证高位预锁提前量 >= 75ms 且主参考线交接收敛到 < 3ms
+        assert p50.early_sensor is not None and p50._early_spec is not None
+        assert p50.sync.y_early is not None and p50.sync.dt_early_s is not None
+        true_t0 = 2.0
+        p50.sync.mark_armed(true_t0 + 4.0)
+        t_sim = true_t0 + 5.75
+        while t_sim <= true_t0 + 7.35:
+            me = [_LaneAnalysis() for _ in range(6)]
+            mm = [_LaneAnalysis() for _ in range(6)]
+            for ct, lane, is_hold in ((6.0, 2, True), (6.4, 0, False), (6.8, 4, False), (7.2, 1, False)):
+                ye = p50.sync.y_early + (t_sim - (true_t0 + ct - p50.sync.dt_early_s + 0.008)) * p50._early_spec["v_early_px_ms"] * 1000.0
+                if p50.early_sensor.y_mid + 3.0 < ye < p50.early_sensor.y_bot - 4.0:
+                    me[lane] = _LaneAnalysis(head_ok=True, head_score=220.0, bar_bot_y=ye, bar_center_y=ye - 8.0, hold_rib_ok=is_hold)
+                ym = p50.sync.y_ref + (t_sim - (true_t0 + ct - p50.sync.dt_ref_s)) * p50.sensor._init_v_px_ms * 1000.0
+                if p50.sensor.y_mid + 3.0 < ym < p50.sensor.y_bot - 4.0:
+                    mm[lane] = _LaneAnalysis(head_ok=True, head_score=240.0, bar_bot_y=ym, bar_center_y=ym - 10.0, hold_rib_ok=is_hold)
+            p50.sync.feed_frame(t_sim, mm, early_metrics=me)
+            t_sim += 1.0 / 60.0
+
+        summ = p50.sync.summary()
+        self.assertTrue(summ["locked"] and summ["confirmed"] and summ["early_prelock"])
+        self.assertGreaterEqual(summ["first_lock_lead_ms"], 75.0)
+        self.assertLess(abs(p50.sync.state.t0 - true_t0) * 1000.0, 3.0)
+
+    def test_m0164_opening_hold_early_dedup_lane_aware_slide_cluster36_and_local_ribbon_guard(self) -> None:
+        """Bug 2 回归（m0164 样式开局 [5..7) 长条 + 密集边路单键）：
+        1) early_emitted 同帧仅被 _process_observation 处理 1 次，无重复计数/诊断；
+        2) _is_in_active_slide(..., lane=...) 按轨道豁免 ±1 邻轨，绝不屏蔽边路 lane 0/5 冲突，误锁后 <1s 抢占纠偏；
+        3) 超时回退至越过前 12 簇（t=7.8s）时，_find_multi_cluster_lock 扩展至 36 簇直接一次锁准真 t0；
+        4) ChartPlayer 空等期遇局部长条带（mean_diff>=12, med_diff==0）绝不刷新基线，全屏亮度跳变（mean>=12, med>=6）仍正常刷新。
+        """
+        import time as _time
+
+        # 构造 m0164 样式谱面：1.56s..4.48s 中路 [5..7) 长条（覆盖 keys=(2,3)），4.67s 起密集非周期单键延伸至 24 簇（~9.6s）
+        opening_slide = SlideNote(
+            channel=0,
+            is_critical=False,
+            points=[
+                SlidePoint(beat=3.12, time_s=1.56, lane=5, width=2, kind="start"),
+                SlidePoint(beat=8.96, time_s=4.48, lane=5, width=2, kind="end"),
+            ],
+        )
+        # 24 颗单键覆盖 clusters 1..24：4.67s 起步，使用非等距间隔 + 边路/多轨破缺（保证 clusters 13..20 唯一锁定）
+        tap_spec: list[tuple[float, int]] = [
+            (4.67, 0),   # c1: lane 0
+            (4.85, 10),  # c2: lane 5
+            (5.04, 0),   # c3: lane 0
+            (5.23, 10),  # c4: lane 5
+            (5.45, 2),   # c5: lane 1
+            (5.68, 8),   # c6: lane 4
+            (5.90, 0),   # c7: lane 0
+            (6.14, 10),  # c8: lane 5
+            (6.37, 4),   # c9: lane 2
+            (6.62, 6),   # c10: lane 3
+            (6.88, 0),   # c11: lane 0
+            (7.15, 10),  # c12: lane 5
+            (7.46, 2),   # c13 (越过 [:12]!)
+            (7.80, 0),   # c14: lane 0
+            (8.03, 10),  # c15: lane 5
+            (8.31, 4),   # c16: lane 2
+            (8.62, 8),   # c17: lane 4
+            (8.88, 0),   # c18: lane 0
+            (9.20, 6),   # c19: lane 3
+            (9.55, 10),  # c20: lane 5
+        ]
+        taps = [TapNote(beat=ts * 2.0, time_s=ts, lane=l12, width=2) for ts, l12 in tap_spec]
+        ch = Chart(
+            music_id="m0164",
+            difficulty="expert",
+            score_level=27,
+            measure_count=40,
+            wave_offset_s=0.0,
+            base_bpm=120.0,
+            bpms=[BpmPoint(beat=0.0, bpm=120.0, time_s=0.0)],
+            speeds=[SpeedPoint(beat=0.0, multiplier=1.0, time_s=0.0)],
+            taps=taps,
+            slides=[opening_slide],
+        )
+
+        # ---- 1) 验证 early_emitted 仅被 _process_observation 处理 1 次 ----
+        sync_e = VisualSync(
+            ch,
+            judge_y=668.0,
+            y_mid=573.0,
+            y_bot=638.0,
+            init_v_px_ms=1.68,
+            height_px=829,
+            y_early=520.0,
+            dt_early_s=0.090,
+            y_early_mid=485.0,
+            y_early_bot=560.0,
+        )
+        t_cross_e = 10.0 + 1.56 - 0.090
+        me1 = [_LaneAnalysis() for _ in range(NUM_PC_KEYS)]
+        me1[2] = _LaneAnalysis(head_score=220.0, head_ok=True, bar_center_y=508.0, bar_bot_y=514.0)
+        sync_e.feed_frame(t_cross_e - 0.004, [_LaneAnalysis() for _ in range(NUM_PC_KEYS)], early_metrics=me1)
+        me2 = [_LaneAnalysis() for _ in range(NUM_PC_KEYS)]
+        me2[2] = _LaneAnalysis(head_score=220.0, head_ok=True, bar_center_y=518.0, bar_bot_y=526.0)
+        ret_e = sync_e.feed_frame(t_cross_e + 0.004, [_LaneAnalysis() for _ in range(NUM_PC_KEYS)], early_metrics=me2)
+        self.assertEqual(len(ret_e), 1)
+        self.assertTrue(ret_e[0].is_early)
+        self.assertEqual(sync_e.state.total_observations, 1, "early_emitted 绝不可被 _process_observation 重复处理 2 次")
+        self.assertEqual(len(sync_e.observations), 1)
+        self.assertEqual(len(sync_e.summary()["opening_obs_diag"]), 1)
+
+        # ---- 2) 验证 _is_in_active_slide 轨道感知 + 误锁后边路单键 <1s 快速抢占纠偏 ----
+        def _cross_lane(s_obj: VisualSync, t_arrive_abs: float, lane: int) -> None:
+            tc = t_arrive_abs - s_obj.dt_ref_s
+            for dt_f, dy in ((-0.004, -6.7), (0.004, 6.7)):
+                m = [_LaneAnalysis() for _ in range(NUM_PC_KEYS)]
+                by = s_obj.y_ref + dy
+                m[lane] = _LaneAnalysis(head_score=220.0, head_ok=True, bar_center_y=by - 10.0, bar_bot_y=by)
+                s_obj.feed_frame(tc + dt_f, m)
+            s_obj.feed_frame(tc + 0.012, [_LaneAnalysis() for _ in range(NUM_PC_KEYS)])
+
+        sync_p = VisualSync(ch, judge_y=668.0, y_mid=573.0, y_bot=638.0, init_v_px_ms=1.68, height_px=829)
+        self.assertGreaterEqual(len(sync_p._early_clusters), 21, "_early_clusters 上限应扩至 36")
+        # 中路 [5..7) 长条覆盖 keys=(2,3)：lane=None 返 True；±1 邻轨 1..4 返 True；边路 0/5 返 False
+        self.assertTrue(sync_p._is_in_active_slide(3.00))
+        for k_near in (1, 2, 3, 4):
+            self.assertTrue(sync_p._is_in_active_slide(3.00, lane=k_near))
+        self.assertFalse(sync_p._is_in_active_slide(3.00, lane=0))
+        self.assertFalse(sync_p._is_in_active_slide(3.00, lane=5))
+        # 宽长条 (>=4 键) 对全轨返回 True
+        wide_ch = Chart(
+            music_id="m_wide",
+            difficulty="expert",
+            score_level=20,
+            measure_count=8,
+            wave_offset_s=0.0,
+            base_bpm=120.0,
+            bpms=[BpmPoint(0.0, 120.0, 0.0)],
+            speeds=[SpeedPoint(0.0, 1.0, 0.0)],
+            taps=[],
+            slides=[
+                SlideNote(
+                    channel=0,
+                    is_critical=False,
+                    points=[
+                        SlidePoint(beat=2.0, time_s=1.0, lane=0, width=8, kind="start"),
+                        SlidePoint(beat=6.0, time_s=3.0, lane=0, width=8, kind="end"),
+                    ],
+                )
+            ],
+        )
+        sync_wide = VisualSync(wide_ch, judge_y=668.0, y_mid=573.0, y_bot=638.0, init_v_px_ms=1.68, height_px=829)
+        self.assertTrue(sync_wide._is_in_active_slide(2.0, lane=5))
+
+        t0_true = 10.0
+        # 在开局中路长条尾段（t0_true + 3.00s，lane 2）产生误预锁：t0_wrong = t0_true + 1.44s
+        # 当 4.67s..5.23s 真实边路单键落下时，chart_t_est = 3.23s..3.79s 仍在长条时间区间内，但 lane 0/5 绝不被屏蔽
+        _cross_lane(sync_p, t0_true + 3.00, 2)
+        self.assertTrue(sync_p.state.locked)
+        self.assertFalse(sync_p.state.confirmed)
+        self.assertAlmostEqual(sync_p.state.t0, t0_true + 1.44, delta=0.015)
+
+        for ts, l12 in tap_spec[:4]:  # 4.67, 4.85, 5.04, 5.23（全部在 <0.6s 内完成）
+            _cross_lane(sync_p, t0_true + ts, l12 // 2)
+        self.assertTrue(sync_p.state.confirmed, "边路 lane 0/5 单键不应被中路长条屏蔽，应立即抢占纠偏")
+        self.assertGreaterEqual(sync_p.state.false_locks_reset, 1)
+        self.assertLess(abs(sync_p.state.t0 - t0_true) * 1000.0, 3.0)
+        self.assertLess(sync_p.state.confirm_time_s - (t0_true + 4.67), 1.0)
+
+        # ---- 3) 验证超时回退至 t=7.8s（越过前 12 簇）后，通过扩展后的 36 簇一次锁回真 t0，不再二次锁歪 ----
+        sync_r = VisualSync(ch, judge_y=668.0, y_mid=573.0, y_bot=638.0, init_v_px_ms=1.68, height_px=829)
+        # 在 t0_true + 2.50s 误预锁 -> t0_wrong = t0_true + 0.94s -> timeout_t = t0_true + 0.94 + 4.67 + 0.25 = t0_true + 5.86s
+        _cross_lane(sync_r, t0_true + 2.50, 2)
+        self.assertTrue(sync_r.state.locked)
+        self.assertFalse(sync_r.state.confirmed)
+        # 推进到 t0_true + 6.00s 触发超时回退（false_locks_reset == 1）
+        sync_r.feed_frame(t0_true + 6.00, [_LaneAnalysis() for _ in range(NUM_PC_KEYS)])
+        self.assertFalse(sync_r.state.locked)
+        self.assertEqual(sync_r.state.false_locks_reset, 1)
+        # 模拟在 7.80s..8.62s（clusters 14..17，完全越过前 12 簇）依次到达的真实音符
+        for ts, l12 in tap_spec[13:17]:  # 7.80 (lane 0), 8.03 (lane 5), 8.31 (lane 2), 8.62 (lane 4)
+            _cross_lane(sync_r, t0_true + ts, l12 // 2)
+        self.assertTrue(sync_r.state.confirmed, "回退后越过前 12 簇应通过 36 簇直接锁定真 t0")
+        self.assertLess(abs(sync_r.state.t0 - t0_true) * 1000.0, 3.0)
+        self.assertEqual(sync_r.state.false_locks_reset, 1, "应一次直接锁准真 t0，不再二次锁歪")
+
+        # ---- 4) 验证 ChartPlayer 空等期局部长条带（mean>=12, med==0）绝不刷基线；全屏跳亮（mean>=12, med>=6）正常刷新 ----
+        geo = Geometry(1280, 720)
+
+        class _MockTouch2:
+            is_keyboard_lanes = True
+
+            def down(self, f: int, x: int, y: int) -> None:
+                pass
+
+            def move(self, f: int, x: int, y: int) -> None:
+                pass
+
+            def up(self, f: int) -> None:
+                pass
+
+            def release_all(self) -> None:
+                pass
+
+        # 4a) 局部中路长条带：帧 1..2 全 10，帧 3+ 仅中间 2 轨区域（x∈[540,740)）置 160（mean_diff≈33.8 >= 12，med_diff==0 < 6）
+        ribbon_fi = 0
+
+        class _LocalRibbonSource:
+            size = (1280, 720)
+
+            def _make(self, h: int, w: int, with_ribbon: bool) -> np.ndarray:
+                img = np.full((h, w, 3), 10, dtype=np.uint8)
+                if with_ribbon:
+                    img[:, 540:740, :] = 160
+                return img
+
+            def grab(self) -> tuple[np.ndarray, float]:
+                return self._make(720, 1280, True), _time.perf_counter()
+
+            def grab_region(self, y_top: int, y_bot: int) -> tuple[np.ndarray, float]:
+                nonlocal ribbon_fi
+                ribbon_fi += 1
+                _time.sleep(0.015)
+                return self._make(y_bot - y_top, 1280, ribbon_fi > 2), _time.perf_counter()
+
+        pl_rib = ChartPlayer(ch, geo, VisionPlayParams(), TouchParams(), _MockTouch2(), note_speed=10.0)  # type: ignore[arg-type]
+        reseed_rib = 0
+        orig_reseed_rib = pl_rib.sensor.reseed_idle_baseline
+
+        def _spy_rib() -> bool:
+            nonlocal reseed_rib
+            reseed_rib += 1
+            return orig_reseed_rib()
+
+        pl_rib.sensor.reseed_idle_baseline = _spy_rib  # type: ignore[method-assign]
+        stop_rib = threading.Event()
+        tm_rib = threading.Timer(0.65, stop_rib.set)
+        tm_rib.start()
+        try:
+            pl_rib.run(_LocalRibbonSource(), stop=stop_rib, max_duration_s=3.0, idle_timeout_s=3.0, check_life_zero=False)
+        finally:
+            tm_rib.cancel()
+        assert pl_rib.sensor._last_sub is not None and pl_rib.sensor._baseline is not None
+        rib_diff = np.abs(pl_rib.sensor._last_sub.astype(np.float32) - pl_rib.sensor._baseline)
+        self.assertGreaterEqual(float(rib_diff.mean()), 12.0)
+        self.assertLess(float(np.median(rib_diff)), 1.0)
+        self.assertEqual(reseed_rib, 0, "1~2 轨局部长条带（mean_diff>=12 但 med_diff==0）绝不可触发基线重采")
+
+        # 4b) 全屏亮度切场（67% 像素 10->26，33% 亮区 10->80 -> 经 0.42s 慢 EMA 后仍保持 med_diff≈7.5∈[6,12) 且 mean_diff≈27>=12）：
+        #     在默认 VisionPlayParams() 下精准命中 (mean_diff >= 12.0 and med_diff >= 6.0) 分支并正常刷新基线
+        shift_fi = 0
+
+        class _GlobalShiftSource:
+            size = (1280, 720)
+
+            def _make(self, h: int, w: int, shifted: bool) -> np.ndarray:
+                if not shifted:
+                    return np.full((h, w, 3), 10, dtype=np.uint8)
+                img = np.full((h, w, 3), 26, dtype=np.uint8)
+                img[::6, :, :] = 80
+                return img
+
+            def grab(self) -> tuple[np.ndarray, float]:
+                return self._make(720, 1280, True), _time.perf_counter()
+
+            def grab_region(self, y_top: int, y_bot: int) -> tuple[np.ndarray, float]:
+                nonlocal shift_fi
+                shift_fi += 1
+                _time.sleep(0.015)
+                return self._make(y_bot - y_top, 1280, shift_fi > 2), _time.perf_counter()
+
+        pl_sh = ChartPlayer(ch, geo, VisionPlayParams(), TouchParams(), _MockTouch2(), note_speed=10.0)  # type: ignore[arg-type]
+        reseed_sh = 0
+        orig_reseed_sh = pl_sh.sensor.reseed_idle_baseline
+
+        def _spy_sh() -> bool:
+            nonlocal reseed_sh
+            reseed_sh += 1
+            return orig_reseed_sh()
+
+        pl_sh.sensor.reseed_idle_baseline = _spy_sh  # type: ignore[method-assign]
+        stop_sh = threading.Event()
+        tm_sh = threading.Timer(0.65, stop_sh.set)
+        tm_sh.start()
+        try:
+            pl_sh.run(_GlobalShiftSource(), stop=stop_sh, max_duration_s=3.0, idle_timeout_s=3.0, check_life_zero=False)
+        finally:
+            tm_sh.cancel()
+        self.assertGreaterEqual(reseed_sh, 1, "全屏亮度切场（mean_diff>=12 且 med_diff>=6）应正常刷新基线")
+        assert pl_sh.sensor._baseline is not None
+        self.assertGreater(float(pl_sh.sensor._baseline.mean()), 25.0)
+
+    def test_touch_dispatch_worker_50ms_stall_prevents_same_finger_collapse_and_nonblocking(self) -> None:
+        """_TouchDispatchWorker 在 50ms 突发调度阻塞下：同批次绝无同指多事件、保同指最小真实间隔、不阻塞其它手指。"""
+        import time as _time
+
+        from holodreams_auto.geometry import Geometry
+        from holodreams_auto.player.chart import TouchChartPlan, TouchEvent
+        from holodreams_auto.player.chart_player import _TouchDispatchWorker
+
+        geo = Geometry(1600, 720)
+        # f0: 单键 tap (0.050 -> 0.092)
+        # f1: 单滑 flick (0.050 -> 4 步 move -> 0.106 up)
+        # f2: 阻塞结束后立即到期的另一手指并发单键 (0.102 -> 0.144)，应抢在 f0 顺延 up (0.126+) 前准点发出
+        evs = [
+            TouchEvent(0.050, 0, "down", 2.0, 0.0, 0.050, "tap", 1),
+            TouchEvent(0.050, 1, "down", 6.0, 0.0, 0.066, "flick", 2),
+            TouchEvent(0.0615, 1, "move", 6.0, -0.045, 0.066, "flick_move", 2),
+            TouchEvent(0.0730, 1, "move", 6.0, -0.090, 0.066, "flick_move", 2),
+            TouchEvent(0.0845, 1, "move", 6.0, -0.135, 0.066, "flick_move", 2),
+            TouchEvent(0.0920, 0, "up", 2.0, 0.0, 0.050, "tap_up", 1),
+            TouchEvent(0.0960, 1, "move", 6.0, -0.180, 0.066, "flick_move", 2),
+            TouchEvent(0.1020, 2, "down", 10.0, 0.0, 0.102, "tap", 3),
+            TouchEvent(0.1060, 1, "up", 6.0, -0.180, 0.066, "flick_up", 2),
+            TouchEvent(0.1440, 2, "up", 10.0, 0.0, 0.102, "tap_up", 3),
+        ]
+        tplan = TouchChartPlan(music_id="stall_test", difficulty="expert", events=evs, note_assignments=[], stats={})
+
+        class _StallTouchBackend:
+            is_keyboard_lanes = False
+
+            def __init__(self) -> None:
+                self._cur_batch: list[tuple[int, str, float]] = []
+                self.batches: list[list[tuple[int, str, float]]] = []
+                self.per_finger: dict[int, list[tuple[str, float]]] = {}
+                self._flush_count = 0
+
+            def down(self, f: int, x: int, y: int) -> None:
+                t = _time.perf_counter()
+                self._cur_batch.append((f, "down", t))
+                self.per_finger.setdefault(f, []).append(("down", t))
+
+            def move(self, f: int, x: int, y: int) -> None:
+                t = _time.perf_counter()
+                self._cur_batch.append((f, "move", t))
+                self.per_finger.setdefault(f, []).append(("move", t))
+
+            def up(self, f: int) -> None:
+                t = _time.perf_counter()
+                self._cur_batch.append((f, "up", t))
+                self.per_finger.setdefault(f, []).append(("up", t))
+
+            def flush(self) -> None:
+                self._flush_count += 1
+                self.batches.append(list(self._cur_batch))
+                self._cur_batch.clear()
+                if self._flush_count == 1:
+                    # 模拟首批下发后遇到 50ms 突发线程/ADB 阻塞
+                    _time.sleep(0.050)
+
+            def release_all(self) -> None:
+                pass
+
+        backend = _StallTouchBackend()
+        worker = _TouchDispatchWorker(tplan, backend, geo, offset_s=0.0)  # type: ignore[arg-type]
+        try:
+            t0 = _time.perf_counter() + 0.02
+            worker.update_clock(locked=True, t0=t0)
+            deadline = _time.perf_counter() + 2.0
+            while not worker.finished and _time.perf_counter() < deadline:
+                _time.sleep(0.005)
+            self.assertTrue(worker.finished, "50ms 阻塞后全部延后事件应正常发射完结")
+        finally:
+            worker.stop_and_join(timeout_s=1.0)
+
+        # 1) 同一次 flush 批次绝不允许同一手指出现两个事件
+        self.assertGreaterEqual(len(backend.batches), 6)
+        for bi, batch in enumerate(backend.batches):
+            fs = [f for f, _op, _t in batch]
+            self.assertEqual(len(fs), len(set(fs)), f"批次 #{bi} 出现同指重复事件：{batch}")
+
+        # 2) 单键 f0 真实按住间隔 >= 25ms（防 0ms 吞键）
+        f0_evs = backend.per_finger[0]
+        self.assertEqual([op for op, _t in f0_evs], ["down", "up"])
+        self.assertGreaterEqual((f0_evs[1][1] - f0_evs[0][1]) * 1000.0, 25.0)
+
+        # 3) 滑键 f1 每步 down->move / move->move 真实间隔 >= 5.8ms，末步 move->up (flick_up) >= 1.5ms（含首批 50ms 阻塞防塌陷且允许 2ms 贴尾抬手）
+        f1_evs = backend.per_finger[1]
+        self.assertEqual([op for op, _t in f1_evs], ["down", "move", "move", "move", "move", "up"])
+        for idx in range(len(f1_evs) - 2):
+            dt_ms = (f1_evs[idx + 1][1] - f1_evs[idx][1]) * 1000.0
+            self.assertGreaterEqual(dt_ms, 5.8, f"f1 第 {idx}->{idx + 1} 步间隔过短：{dt_ms:.2f}ms")
+        up_dt_ms = (f1_evs[-1][1] - f1_evs[-2][1]) * 1000.0
+        self.assertGreaterEqual(up_dt_ms, 1.5, f"f1 末步 move->up 间隔过短：{up_dt_ms:.2f}ms")
+
+        # 4) 另一手指 f2 准点按下不被 f0 顺延的 tap_up 阻塞（f2 down 必须早于 f0 up 且早于 f1 up）
+        f2_evs = backend.per_finger[2]
+        self.assertEqual([op for op, _t in f2_evs], ["down", "up"])
+        self.assertLess(f2_evs[0][1], f0_evs[1][1], "f2 准点按键不应被 f0 顺延的 tap_up 阻塞")
+        self.assertLess(f2_evs[0][1], f1_evs[-1][1], "f2 准点按键不应被 f1 顺延的 flick 序列阻塞")
+        self.assertGreaterEqual((f2_evs[1][1] - f2_evs[0][1]) * 1000.0, 25.0)
+        self.assertGreaterEqual(worker.first_action_late_ms, 0.0)
+
+    def test_compile_chart_to_touch_flick_tail_and_straight_slide_thinning(self) -> None:
+        """真实缓存谱 m0380_expert / m0141_expert：滑键末步 2ms 抬手、12ms 步长直长条瘦身 + 拐点补锚且 10 指不变量全绿。"""
+        from tools.chart_play_lab import audit_touch_invariants
+
+        targets = [
+            ("m0380", 2900),  # 12ms 步长 + 拐点补锚下仍显著少于全量采样
+            ("m0141", 2200),  # 12ms 步长 + 拐点补锚下仍显著少于全量采样
+        ]
+        checked = 0
+        for mid, max_slide_moves in targets:
+            p = Path("data/charts") / f"{mid}_expert.sus"
+            if not p.exists():
+                continue
+            checked += 1
+            ch = parse_holodori_sus(p.read_text(encoding="utf-8"), music_id=mid, difficulty="expert")
+            tplan = compile_chart_to_touch(ch)
+
+            self.assertEqual(tplan.stats["fallback_short_cd"], 0, f"{mid}: fallback_short_cd 应为 0")
+            self.assertLessEqual(tplan.stats["peak_fingers"], 10, f"{mid}: peak_fingers 应 <= 10")
+
+            slide_moves = sum(1 for e in tplan.events if e.reason == "slide_move")
+            self.assertLess(slide_moves, max_slide_moves, f"{mid}: 直长条冗余 slide_move 未有效瘦身 ({slide_moves})")
+
+            by_nid: dict[int, list[Any]] = {}
+            for e in tplan.events:
+                by_nid.setdefault(e.note_id, []).append(e)
+            flick_checked = 0
+            for evs in by_nid.values():
+                mvs = [e for e in evs if e.reason in ("flick_move", "slide_flick_move")]
+                ups = [e for e in evs if e.reason in ("flick_up", "slide_flick_up")]
+                if mvs and ups:
+                    flick_checked += 1
+                    tail_ms = (ups[0].time_s - mvs[-1].time_s) * 1000.0
+                    self.assertAlmostEqual(
+                        tail_ms,
+                        2.0,
+                        places=3,
+                        msg=f"{mid}: flick 末步 move->up 应为 2.0ms，实得 {tail_ms:.3f}ms",
+                    )
+            self.assertGreater(flick_checked, 0)
+
+            inv = audit_touch_invariants(ch, tplan)
+            for bad_k in (
+                "same_finger_overlaps",
+                "over_max_fingers",
+                "short_cooldowns",
+                "unbalanced_events",
+                "out_of_bounds",
+                "non_monotonic",
+                "missed_taps",
+                "missed_flicks",
+                "missed_slides",
+                "missed_slide_flicks",
+                "invalid_flick_seqs",
+                "slide_sample_gap_gt16ms",
+                "slide_track_out_of_span",
+            ):
+                self.assertEqual(inv[bad_k], 0, f"{mid} touch invariant failed: {bad_k}={inv[bad_k]}")
+        self.assertGreater(checked, 0, "应至少校验一份真实缓存谱（m0380/m0141）")
+
+    def test_compute_early_prelock_spec_neg68_margin_and_threshold(self) -> None:
+        """compute_early_prelock_spec：-68ms 满足安全上界且余量提升（|offset|+82ms），offset >= -15ms 返回 None。"""
+        from holodreams_auto.config import TouchParams, VisionPlayParams
+        from holodreams_auto.geometry import Geometry
+        from holodreams_auto.player.chart_player import _KeyboardSensorStub, compute_early_prelock_spec
+        from holodreams_auto.player.vision import VisionPlayer
+
+        vp = VisionPlayParams()
+        for w, h in ((1600, 720), (1280, 720)):
+            geo = Geometry(w, h)
+            sensor = VisionPlayer(
+                geo,
+                vp,
+                TouchParams(),
+                backend=_KeyboardSensorStub(),  # type: ignore[arg-type]
+                record_only=True,
+                offset_ms=0.0,
+                note_speed=10.0,
+            )
+            self.assertIsNone(compute_early_prelock_spec(geo, sensor, vp, 0.0))
+            self.assertIsNone(compute_early_prelock_spec(geo, sensor, vp, -15.0))
+            self.assertIsNone(compute_early_prelock_spec(geo, sensor, vp, -10.0))
+
+            spec = compute_early_prelock_spec(geo, sensor, vp, -68.0)
+            self.assertIsNotNone(spec)
+            assert spec is not None
+            jy = float(geo.judge_y)
+            hy = float(geo.motion_horizon_y)
+            min_y_c = max(hy + 0.28 * max(1.0, jy - hy), 0.22 * jy)
+            self.assertGreaterEqual(spec["y_early"], min_y_c, f"{w}x{h}: y_early 不应触碰顶部横幅安全上界")
+            self.assertLessEqual(spec["lookahead_top"], 0.85)
+            # 放宽至 |offset_ms| + 82ms 后，-68ms 的目标飞行时间应 > 原 68+68=136ms（达 ~150ms）
+            self.assertGreater(spec["dt_early_s"], 0.145)
+            self.assertAlmostEqual(spec["dt_early_s"], 0.150, delta=0.005)
+
+    def test_m17_touch_flick_no_10ms_tail_stall_exit_reason_actions_total_and_gc_restore(self) -> None:
+        """M1.7 回归：正常 10ms 步长 + 2ms 贴尾 flick_up 无 10ms 死停；exit_reason / actions_total 准确；disable_gc 正常与异常均恢复 GC。"""
+        import gc as _gc
+        import time as _time
+
+        from holodreams_auto.config import TouchParams, VisionPlayParams
+        from holodreams_auto.geometry import Geometry
+        from holodreams_auto.player.chart import BpmPoint, Chart, SpeedPoint, TapNote, TouchChartPlan, TouchEvent
+        from holodreams_auto.player.chart_player import ChartPlayer, _TouchDispatchWorker
+
+        geo = Geometry(1600, 720)
+
+        # 1) 正常滑键（10ms 步长 + 2ms flick_up）：末步 move->up 不再被强制拖到 10ms 死停
+        flick_evs = [
+            TouchEvent(0.040, 0, "down", 6.0, 0.0, 0.054, "flick", 1),
+            TouchEvent(0.050, 0, "move", 6.0, -0.045, 0.054, "flick_move", 1),
+            TouchEvent(0.060, 0, "move", 6.0, -0.090, 0.054, "flick_move", 1),
+            TouchEvent(0.070, 0, "move", 6.0, -0.135, 0.054, "flick_move", 1),
+            TouchEvent(0.080, 0, "move", 6.0, -0.180, 0.054, "flick_move", 1),
+            TouchEvent(0.082, 0, "up", 6.0, -0.180, 0.054, "flick_up", 1),
+        ]
+        fplan = TouchChartPlan(music_id="m17_flick", difficulty="expert", events=flick_evs, note_assignments=[], stats={})
+
+        class _RecordTouch:
+            is_keyboard_lanes = False
+
+            def __init__(self) -> None:
+                self.ops: list[tuple[str, float]] = []
+
+            def down(self, f: int, x: int, y: int) -> None:
+                self.ops.append(("down", _time.perf_counter()))
+
+            def move(self, f: int, x: int, y: int) -> None:
+                self.ops.append(("move", _time.perf_counter()))
+
+            def up(self, f: int) -> None:
+                self.ops.append(("up", _time.perf_counter()))
+
+            def flush(self) -> None:
+                pass
+
+            def release_all(self) -> None:
+                pass
+
+        rec = _RecordTouch()
+        worker = _TouchDispatchWorker(fplan, rec, geo, offset_s=0.0)  # type: ignore[arg-type]
+        try:
+            worker.update_clock(locked=True, t0=_time.perf_counter() + 0.02)
+            deadline = _time.perf_counter() + 1.0
+            while not worker.finished and _time.perf_counter() < deadline:
+                _time.sleep(0.005)
+            self.assertTrue(worker.finished)
+        finally:
+            worker.stop_and_join(timeout_s=1.0)
+
+        self.assertEqual([op for op, _t in rec.ops], ["down", "move", "move", "move", "move", "up"])
+        tail_gap_ms = (rec.ops[-1][1] - rec.ops[-2][1]) * 1000.0
+        self.assertGreaterEqual(tail_gap_ms, 1.5, f"末步 move->up 不应塌陷为 0ms：{tail_gap_ms:.2f}ms")
+        self.assertLess(tail_gap_ms, 7.0, f"末步 move->up 不应被强推成 10ms 末端死停：{tail_gap_ms:.2f}ms")
+
+        # 校验 _min_finger_gap_s 新阈值
+        self.assertAlmostEqual(_TouchDispatchWorker._min_finger_gap_s("down", "flick", "move", "flick_move"), 0.006, places=6)
+        self.assertAlmostEqual(_TouchDispatchWorker._min_finger_gap_s("move", "flick_move", "up", "flick_up"), 0.002, places=6)
+        self.assertAlmostEqual(_TouchDispatchWorker._min_finger_gap_s("move", "slide_move", "move", "slide_move"), 0.0025, places=6)
+
+        # 2) ChartPlayer.run()：校验 actions_total、exit_reason、raise_visual_priority=False、post_lock_yield_s 与 disable_gc 正常/异常恢复
+        ch = Chart(
+            music_id="m17_run",
+            difficulty="expert",
+            score_level=25,
+            measure_count=2,
+            wave_offset_s=0.0,
+            base_bpm=120.0,
+            bpms=[BpmPoint(0.0, 120.0, 0.0)],
+            speeds=[SpeedPoint(0.0, 1.0, 0.0)],
+            taps=[TapNote(1.0, 0.5, 2, 2, is_flick=False)],
+            slides=[],
+        )
+
+        class _BlankSource:
+            size = (1600, 720)
+
+            def __init__(self, *, raise_on_grab: bool = False) -> None:
+                self._raise = raise_on_grab
+                self._img = np.zeros((720, 1600, 3), dtype=np.uint8)
+                self.gc_states_seen: list[bool] = []
+
+            def grab(self) -> tuple[np.ndarray, float]:
+                self.gc_states_seen.append(_gc.isenabled())
+                if self._raise:
+                    raise RuntimeError("simulated grab crash")
+                _time.sleep(0.005)
+                return self._img, _time.perf_counter()
+
+        was_gc_on = _gc.isenabled()
+        if not was_gc_on:
+            _gc.enable()
+        try:
+            # 2a) stop_signal 正常退出 + disable_gc=True（运行中 GC 关闭，退出后恢复开启）
+            stop_ev = threading.Event()
+            timer = threading.Timer(0.20, stop_ev.set)
+            timer.start()
+            src_ok = _BlankSource()
+            try:
+                pl = ChartPlayer(ch, geo, VisionPlayParams(), TouchParams(), _RecordTouch(), note_speed=10.0)  # type: ignore[arg-type]
+                st = pl.run(
+                    src_ok,
+                    stop=stop_ev,
+                    max_duration_s=2.0,
+                    idle_timeout_s=2.0,
+                    raise_visual_priority=False,
+                    post_lock_yield_s=0.012,
+                    disable_gc=True,
+                )
+            finally:
+                timer.cancel()
+            self.assertEqual(st.exit_reason, "stop_signal")
+            self.assertEqual(st.actions_total, len(pl.plan.events))  # type: ignore[union-attr]
+            self.assertGreater(st.actions_total, 0)
+            self.assertTrue(any(not s for s in src_ok.gc_states_seen), "Phase 2 运行中 GC 应处于禁用状态")
+            self.assertTrue(_gc.isenabled(), "正常退出后必须恢复 GC 开启")
+
+            # 2b) hud_wait_stop 退出原因
+            stop_now = threading.Event()
+            stop_now.set()
+            dummy_tpl = np.full((24, 24, 3), 220, dtype=np.uint8)
+            pl_hud = ChartPlayer(ch, geo, VisionPlayParams(), TouchParams(), _RecordTouch(), note_speed=10.0)  # type: ignore[arg-type]
+            st_hud = pl_hud.run(_BlankSource(), stop=stop_now, pause_template=dummy_tpl, disable_gc=True)
+            self.assertEqual(st_hud.exit_reason, "hud_wait_stop")
+            self.assertTrue(_gc.isenabled())
+
+            # 2c) Phase 2 抛异常退出时，finally 仍必须恢复 GC 开启
+            pl_err = ChartPlayer(ch, geo, VisionPlayParams(), TouchParams(), _RecordTouch(), note_speed=10.0)  # type: ignore[arg-type]
+            with self.assertRaises(RuntimeError):
+                pl_err.run(_BlankSource(raise_on_grab=True), disable_gc=True, raise_visual_priority=False)
+            self.assertTrue(_gc.isenabled(), "异常退出后必须恢复 GC 开启")
+        finally:
+            if was_gc_on:
+                _gc.enable()
+            else:
+                _gc.disable()
+
+    def test_m0342_sparse_opening_hold_zero_conflict_preserves_lock_and_confirms_on_cluster2(self) -> None:
+        """m0342 稀疏长条开局（第 0 簇长条 1.364s + 第 1 簇漏检 2.727s + 第 2 簇 4.773s）：0 冲突绝不误杀退锁；存在冲突仍快速自愈。"""
+        from holodreams_auto.player.chart import BpmPoint, Chart, SlideNote, SlidePoint, SpeedPoint, TapNote
+        from holodreams_auto.player.chart_sync import VisualSync
+        from holodreams_auto.player.vision import _LaneAnalysis
+
+        chart = Chart(
+            music_id="m0342_sim",
+            difficulty="expert",
+            score_level=27,
+            measure_count=8,
+            wave_offset_s=0.0,
+            base_bpm=132.0,
+            bpms=[BpmPoint(0.0, 132.0, 0.0)],
+            speeds=[SpeedPoint(0.0, 1.0, 0.0)],
+            taps=[
+                TapNote(beat=6.0, time_s=2.727, lane=2, width=8, is_flick=True),
+                TapNote(beat=10.5, time_s=4.773, lane=0, width=2, is_flick=False),
+                TapNote(beat=10.9, time_s=4.950, lane=6, width=2, is_flick=False),
+            ],
+            slides=[
+                SlideNote(
+                    channel=0,
+                    is_critical=False,
+                    points=[
+                        SlidePoint(beat=3.0, time_s=1.364, lane=4, width=4, kind="start"),
+                        SlidePoint(beat=4.5, time_s=2.045, lane=4, width=4, kind="end"),
+                    ],
+                )
+            ],
+        )
+
+        def _make_sync() -> VisualSync:
+            return VisualSync(
+                chart,
+                judge_y=600.0,
+                y_mid=360.0,
+                y_bot=540.0,
+                init_v_px_ms=1.0,
+                warmup_s=0.0,
+            )
+
+        def _feed_note_at(sync: VisualSync, t_arrive: float, lane: int, *, is_hold: bool = False) -> None:
+            t_cross = t_arrive - sync.dt_ref_s
+            v_px_s = sync.init_v_px_ms * 1000.0
+            for dt in (-0.016, -0.008, 0.0, 0.008):
+                tf = t_cross + dt
+                by = sync.y_ref + dt * v_px_s
+                ms = [_LaneAnalysis() for _ in range(6)]
+                ms[lane] = _LaneAnalysis(
+                    head_score=220.0,
+                    head_ok=True,
+                    hold_rib_ok=is_hold,
+                    bar_center_y=by - 10.0,
+                    bar_bot_y=by,
+                    unclipped=True,
+                )
+                sync.feed_frame(tf, ms)
+
+        # A) 0 冲突：首拍长条预锁准（误差 +5ms），第 1 簇 2.727s 完全漏检，越过 2.977s 常规超时不退锁，第 2 簇 4.773s 顺利确认
+        true_t0 = 10.0
+        sync_ok = _make_sync()
+        sync_ok.mark_armed(true_t0)
+        _feed_note_at(sync_ok, true_t0 + 1.364 + 0.005, lane=2, is_hold=True)
+        self.assertTrue(sync_ok.state.locked)
+        self.assertFalse(sync_ok.state.confirmed)
+
+        # 持续喂入空帧到 t0 + 3.80s（远超 second_t + 0.25 = 2.977s，但早于 third_t + 0.25 = 5.023s）
+        for tf in (true_t0 + 2.50, true_t0 + 3.05, true_t0 + 3.50, true_t0 + 3.80):
+            sync_ok.feed_frame(tf, [_LaneAnalysis() for _ in range(6)])
+        self.assertTrue(sync_ok.state.locked, "稀疏长条开局 0 冲突时不应在 2.977s 被误杀退锁")
+        self.assertEqual(sync_ok.state.false_locks_reset, 0)
+
+        # 第 2 簇 4.773s 及后续 4.950s 到达 -> 达成 3 点确认并保持高精度
+        _feed_note_at(sync_ok, true_t0 + 4.773, lane=0, is_hold=False)
+        _feed_note_at(sync_ok, true_t0 + 4.950, lane=3, is_hold=False)
+        self.assertTrue(sync_ok.state.confirmed)
+        self.assertEqual(sync_ok.state.false_locks_reset, 0)
+        self.assertLess(abs(sync_ok.state.t0 - true_t0), 0.020)
+
+        # B) 存在冲突观测（提前 1.0s 真误锁）：仍在常规超时后快速退锁自愈
+        sync_bad = _make_sync()
+        sync_bad.mark_armed(9.0)
+        _feed_note_at(sync_bad, 9.0 + 1.364, lane=2, is_hold=True)  # 误锁 t0 ≈ 9.0
+        self.assertTrue(sync_bad.state.locked)
+        # 在 t = 11.15s（对应误锁 t0=9.0 下的 chart_t=2.15s，不匹配任何簇且远离长条轨道）喂入一颗冲突非长条音符
+        _feed_note_at(sync_bad, 11.15, lane=5, is_hold=False)
+        # 越过常规 second_t + 0.25 (9.0 + 2.727 + 0.25 = 11.977s) 即刻触发退锁
+        sync_bad.feed_frame(12.05, [_LaneAnalysis() for _ in range(6)])
+        self.assertEqual(sync_bad.state.false_locks_reset, 1, "存在冲突观测的真误锁必须按常规超时快速退锁")
+
+    def test_m0136_easy_sparse_tap_opening_preserves_lock_and_confirms_on_cluster2(self) -> None:
+        """m0136 EASY 稀疏主线 Tap 开局（1.395s / 2.791s 漏检 / 5.581s）：0 冲突保住正确 t0 并由第 2 簇确认；存在冲突仍快退。"""
+        from holodreams_auto.player.chart import BpmPoint, Chart, SpeedPoint, TapNote
+        from holodreams_auto.player.chart_sync import VisualSync
+        from holodreams_auto.player.vision import _LaneAnalysis
+
+        chart = Chart(
+            music_id="m0136_easy_sim",
+            difficulty="easy",
+            score_level=10,
+            measure_count=8,
+            wave_offset_s=0.0,
+            base_bpm=129.0,
+            bpms=[BpmPoint(0.0, 129.0, 0.0)],
+            speeds=[SpeedPoint(0.0, 1.0, 0.0)],
+            taps=[
+                TapNote(beat=3.0, time_s=1.395, lane=6, width=4, is_flick=False),   # keys [3, 4]
+                TapNote(beat=6.0, time_s=2.791, lane=2, width=4, is_flick=False),   # keys [1, 2]
+                TapNote(beat=12.0, time_s=5.581, lane=6, width=6, is_flick=False),  # keys [3, 4, 5]
+                TapNote(beat=13.0, time_s=6.046, lane=0, width=4, is_flick=False),  # keys [0, 1]
+            ],
+            slides=[],
+        )
+
+        def _make_sync() -> VisualSync:
+            return VisualSync(
+                chart,
+                judge_y=600.0,
+                y_mid=360.0,
+                y_bot=540.0,
+                init_v_px_ms=1.0,
+                warmup_s=0.0,
+            )
+
+        def _feed_tap_at(sync: VisualSync, t_arrive: float, lane: int) -> None:
+            t_cross = t_arrive - sync.dt_ref_s
+            v_px_s = sync.init_v_px_ms * 1000.0
+            for dt in (-0.016, -0.008, 0.0, 0.008):
+                tf = t_cross + dt
+                by = sync.y_ref + dt * v_px_s
+                ms = [_LaneAnalysis() for _ in range(6)]
+                ms[lane] = _LaneAnalysis(
+                    head_score=220.0,
+                    head_ok=True,
+                    hold_rib_ok=False,
+                    bar_center_y=by - 10.0,
+                    bar_bot_y=by,
+                    unclipped=True,
+                )
+                sync.feed_frame(tf, ms)
+
+        # A) 0 冲突：首拍主线插值 Tap 预锁准，第 1 簇 2.791s 漏检，越过 3.041s 常规超时绝不退锁，第 2 簇到达后顺利确认
+        true_t0 = 10.0
+        sync_ok = _make_sync()
+        sync_ok.mark_armed(true_t0)
+        _feed_tap_at(sync_ok, true_t0 + 1.395 + 0.004, lane=3)
+        self.assertTrue(sync_ok.state.locked)
+        self.assertFalse(sync_ok.state.confirmed)
+        self.assertFalse(sync_ok._provisional_is_early)
+        self.assertFalse(sync_ok._provisional_is_fallback)
+
+        for tf in (true_t0 + 2.80, true_t0 + 3.15, true_t0 + 4.20, true_t0 + 5.10):
+            sync_ok.feed_frame(tf, [_LaneAnalysis() for _ in range(6)])
+        self.assertTrue(sync_ok.state.locked, "m0136 EASY 稀疏主线 Tap 开局 0 冲突时不应在 3.041s 被误杀退锁")
+        self.assertEqual(sync_ok.state.false_locks_reset, 0)
+
+        _feed_tap_at(sync_ok, true_t0 + 5.581, lane=4)
+        _feed_tap_at(sync_ok, true_t0 + 6.046, lane=0)
+        self.assertTrue(sync_ok.state.confirmed)
+        self.assertEqual(sync_ok.state.false_locks_reset, 0)
+        self.assertLess(abs(sync_ok.state.t0 - true_t0), 0.020)
+
+        # B) 存在冲突观测（假预锁）：越过常规 second_t + 0.25 立即退锁自愈
+        sync_bad = _make_sync()
+        sync_bad.mark_armed(9.0)
+        _feed_tap_at(sync_bad, 9.0 + 1.395, lane=3)  # 误锁 t0 ≈ 9.0
+        self.assertTrue(sync_bad.state.locked)
+        _feed_tap_at(sync_bad, 9.0 + 2.10, lane=5)   # 冲突观测
+        sync_bad.feed_frame(9.0 + 2.791 + 0.30, [_LaneAnalysis() for _ in range(6)])
+        self.assertEqual(sync_bad.state.false_locks_reset, 1, "存在冲突观测时稀疏 Tap 开局必须按常规超时快速退锁")
+
+    def test_v81_dup_frame_skip_update_clock_no_notify_multi_pause_streak5_and_early_anti_chain(self) -> None:
+        """v8.1 回归：重复帧跳过、update_clock 零变化免 notify、多人 pause_streak>=5 武装及高位 early 抗噪与退锁后禁用防连环假锁。"""
+        from holodreams_auto.config import TouchParams, VisionPlayParams
+        from holodreams_auto.geometry import Geometry
+        from holodreams_auto.player.chart import BpmPoint, Chart, SpeedPoint, TapNote, compile_6key_plan, compile_chart_to_touch
+        from holodreams_auto.player.chart_player import ChartPlayer, _ChartDispatchWorker, _TouchDispatchWorker
+        from holodreams_auto.player.chart_sync import ObservedNote, VisualSync
+        from holodreams_auto.player.clock import now as _clock_now
+        from holodreams_auto.player.guard import MATCH_THRESHOLD, PAUSE_POS, load_template
+        from holodreams_auto.player.vision import _LaneAnalysis
+
+        chart = Chart(
+            music_id="v81_sim",
+            difficulty="expert",
+            score_level=28,
+            measure_count=8,
+            wave_offset_s=0.0,
+            base_bpm=120.0,
+            bpms=[BpmPoint(0.0, 120.0, 0.0)],
+            speeds=[SpeedPoint(0.0, 1.0, 0.0)],
+            taps=[
+                TapNote(beat=4.0, time_s=2.0, lane=0, width=2, is_flick=False),
+                TapNote(beat=5.0, time_s=2.5, lane=4, width=2, is_flick=False),
+                TapNote(beat=6.0, time_s=3.0, lane=8, width=2, is_flick=False),
+            ],
+            slides=[],
+        )
+        geo = Geometry(1600, 720)
+
+        class _NoopBackend:
+            is_keyboard_lanes = False
+
+            def down(self, f, x, y):
+                pass
+
+            def move(self, f, x, y):
+                pass
+
+            def up(self, f):
+                pass
+
+            def flush(self):
+                pass
+
+            def release_all(self):
+                pass
+
+        # 1) _ChartDispatchWorker 与 _TouchDispatchWorker：locked 未变且 |Δt0| < 1e-4 时直接早退不抢锁不 notify
+        plan_6k = compile_6key_plan(chart)
+        plan_tc = compile_chart_to_touch(chart)
+        workers_to_check = (
+            _ChartDispatchWorker(plan_6k, _NoopBackend(), [300, 420, 540, 660, 780, 900], 600, record_only=True),  # type: ignore[arg-type]
+            _TouchDispatchWorker(plan_tc, _NoopBackend(), geo, record_only=True),  # type: ignore[arg-type]
+        )
+        for w in workers_to_check:
+            try:
+                notify_cnt = {"n": 0}
+                orig_notify = w._cv.notify
+
+                def _count_notify(*a, _orig=orig_notify, _c=notify_cnt, **kw):
+                    _c["n"] += 1
+                    return _orig(*a, **kw)
+
+                w._cv.notify = _count_notify  # type: ignore[method-assign]
+                w.update_clock(locked=True, t0=100.0)
+                self.assertEqual(notify_cnt["n"], 1)
+                # 零变化或 <0.1ms 微漂均应早退，不触发 notify
+                w.update_clock(locked=True, t0=100.0)
+                w.update_clock(locked=True, t0=100.00005)
+                self.assertEqual(notify_cnt["n"], 1)
+                # >=0.1ms 真实变化正常唤醒
+                w.update_clock(locked=True, t0=100.00025)
+                self.assertEqual(notify_cnt["n"], 2)
+            finally:
+                w.stop_and_join()
+
+        # 2) ChartPlayer Phase 2 重复帧跳过：同一时间戳返回多次只处理 1 帧
+        stop_ev = threading.Event()
+
+        class _DupFrameSource:
+            size = (1600, 720)
+
+            def __init__(self) -> None:
+                self.calls = 0
+                self._buf = np.zeros((220, 1600, 3), dtype=np.uint8)
+                self._full = np.zeros((720, 1600, 3), dtype=np.uint8)
+
+            def grab(self):
+                return self._full, 1.0
+
+            def grab_region(self, y0: int, y1: int):
+                self.calls += 1
+                if self.calls >= 8:
+                    stop_ev.set()
+                # 连续 5 次返回相同时间戳 10.0，第 6 次起递增
+                ts = 10.0 if self.calls <= 5 else 10.0 + 0.016 * (self.calls - 5)
+                return self._buf[: max(1, y1 - y0)], ts
+
+        src_dup = _DupFrameSource()
+        pl_dup = ChartPlayer(chart, geo, VisionPlayParams(), TouchParams(), _NoopBackend(), note_speed=10.0)  # type: ignore[arg-type]
+        st_dup = pl_dup.run(src_dup, stop=stop_ev, max_duration_s=2.0, idle_timeout_s=2.0)
+        self.assertGreaterEqual(src_dup.calls, 8)
+        self.assertLess(st_dup.frames, src_dup.calls - 2, f"重复时间戳帧应被跳过：frames={st_dup.frames}, calls={src_dup.calls}")
+
+        # 3) 多人模式（check_life_zero=False）必须 pause_streak >= 5 才武装，4 帧闪现不得武装
+        tpl = load_template()
+        self.assertIsNotNone(tpl)
+        assert tpl is not None
+        hud_no_life = np.full((720, 1280, 3), 20, dtype=np.uint8)
+        th, tw = tpl.shape[:2]
+        hud_no_life[PAUSE_POS[1] : PAUSE_POS[1] + th, PAUSE_POS[0] : PAUSE_POS[0] + tw] = tpl
+        blank_1280 = np.full((720, 1280, 3), 20, dtype=np.uint8)
+
+        class _FlashPauseSource:
+            size = (1280, 720)
+
+            def __init__(self, streak_len: int) -> None:
+                self.streak_len = streak_len
+                self.n = 0
+                self._last_ts = 0.0
+
+            def grab(self):
+                self.n += 1
+                ts = max(_clock_now(), self._last_ts + 0.001)
+                self._last_ts = ts
+                if self.n <= self.streak_len:
+                    return hud_no_life, ts
+                return blank_1280, ts
+
+        stop4 = threading.Event()
+
+        class _Flash4Src(_FlashPauseSource):
+            def grab(self):
+                frm, ts = super().grab()
+                if self.n >= 6:
+                    stop4.set()
+                return frm, ts
+
+        pl_m4 = ChartPlayer(chart, Geometry(1280, 720), VisionPlayParams(), TouchParams(), _NoopBackend(), note_speed=10.0)  # type: ignore[arg-type]
+        st_m4 = pl_m4.run(_Flash4Src(4), stop=stop4, pause_template=tpl, check_life_zero=False, max_duration_s=2.0)
+        self.assertEqual(st_m4.exit_reason, "hud_wait_stop", "多人模式 4 帧暂停闪现不得提前武装")
+
+        stop5 = threading.Event()
+
+        class _Flash5Src(_FlashPauseSource):
+            def grab(self):
+                frm, ts = super().grab()
+                if self.n >= 7:
+                    stop5.set()
+                return frm, ts
+
+        pl_m5 = ChartPlayer(chart, Geometry(1280, 720), VisionPlayParams(), TouchParams(), _NoopBackend(), note_speed=10.0)  # type: ignore[arg-type]
+        st_m5 = pl_m5.run(_Flash5Src(5), stop=stop5, pause_template=tpl, check_life_zero=False, max_duration_s=2.0)
+        self.assertEqual(st_m5.exit_reason, "stop_signal", "多人模式连续 5 帧稳定暂停键应正常武装进入 Phase 2")
+
+        # 4) VisualSync 高位 early_fallback 噪声门控 + 多轨闪烁禁锁 + false_locks_reset > 0 后禁用 early 单点预锁
+        sync_e = VisualSync(
+            chart,
+            judge_y=600.0,
+            y_mid=360.0,
+            y_bot=540.0,
+            init_v_px_ms=1.0,
+            warmup_s=0.0,
+            y_early=320.0,
+            y_early_mid=280.0,
+            y_early_bot=360.0,
+            dt_early_s=0.28,
+            v_early_px_ms=1.0,
+        )
+        sync_e.mark_armed(10.0)
+
+        # (a) 低分非插值 early_fallback (score=160 < 175) 必须被拒绝
+        low_fb = ObservedNote(
+            t_arrive=12.0, t_cross=11.72, t_detect=11.73, lane=0, y_bot_obs=330.0,
+            samples=2, interpolated=False, v_local=1.0, score=160.0, is_early=True,
+        )
+        sync_e._try_initial_lock(low_fb, batch_lanes=frozenset({0}))
+        self.assertFalse(sync_e.state.locked, "高位非插值兜底分 < 175 禁止触发预锁")
+
+        # (b) 同帧多轨闪烁（batch_lanes={0,1,2,3} 超过 max(2, len(first_keys)=1)）禁止触发高位单点预锁
+        flash_e = ObservedNote(
+            t_arrive=12.0, t_cross=11.72, t_detect=11.73, lane=0, y_bot_obs=320.0,
+            samples=3, interpolated=True, v_local=1.0, score=220.0, is_early=True,
+        )
+        sync_e._try_initial_lock(flash_e, batch_lanes=frozenset({0, 1, 2, 3}))
+        self.assertFalse(sync_e.state.locked, "同帧多轨闪烁禁止触发高位单点预锁")
+
+        # (c) 发生过 1 次误锁回退后（false_locks_reset > 0），彻底禁用 early 单点预锁防连环假锁
+        sync_e.state.false_locks_reset = 1
+        good_e = ObservedNote(
+            t_arrive=12.0, t_cross=11.72, t_detect=11.73, lane=0, y_bot_obs=320.0,
+            samples=3, interpolated=True, v_local=1.0, score=240.0, is_early=True,
+        )
+        sync_e._try_initial_lock(good_e, batch_lanes=frozenset({0}))
+        self.assertFalse(sync_e.state.locked, "已发生过误锁回退后必须禁用 early 单点预锁")
 
 
 if __name__ == "__main__":

@@ -17,7 +17,21 @@ import cv2
 import numpy as np
 
 from ..result_reader import OcrItem
-from .screens import RELOGIN_SCREENS, TITLE_ROI, Rect, Screen, center, find, in_roi, loading
+from .screens import (
+    RELOGIN_SCREENS,
+    TITLE_ROI,
+    Rect,
+    Screen,
+    center,
+    find,
+    frame_size,
+    in_roi,
+    is_wide_aspect,
+    loading,
+    wide_point,
+    wide_roi,
+    wide_x,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -229,22 +243,29 @@ def reward_ok(items: list[OcrItem]) -> OcrItem | None:
     return find(items, "OK", REWARD_OK_ROI, exact=True)
 
 
-def reward_close(items: list[OcrItem]) -> OcrItem | None:
-    if find(items, "获得奖励", TITLE_BAR_ROI, exact=True) is None and find(items, "GET", (440, 10, 400, 150)) is None:
+def reward_close(items: list[OcrItem], frame: np.ndarray | None = None) -> OcrItem | None:
+    fw, fh = frame_size(frame)
+    title_roi = wide_roi(TITLE_BAR_ROI, fw, fh, anchor="center")
+    get_roi = wide_roi((440, 10, 400, 150), fw, fh, anchor="center")
+    if find(items, "获得奖励", title_roi, exact=True) is None and find(items, "GET", get_roi) is None:
         return None
     if any(find(items, text, exact=True) for text in ("取消", "确定", "OK", "购买")):
         return None
     return find(items, "关闭", REWARD_OK_ROI, exact=True)
 
 
-def gift_confirm(items: list[OcrItem]) -> OcrItem | None:
-    if find(items, "领取礼物", TITLE_BAR_ROI, exact=True) is None or find(items, "一键领取礼物") is None:
+def gift_confirm(items: list[OcrItem], frame: np.ndarray | None = None) -> OcrItem | None:
+    fw, fh = frame_size(frame)
+    title_roi = wide_roi(TITLE_BAR_ROI, fw, fh, anchor="center")
+    if find(items, "领取礼物", title_roi, exact=True) is None or find(items, "一键领取礼物") is None:
         return None
     return find(items, "OK", REWARD_OK_ROI, exact=True)
 
 
-def purchase_ok(items: list[OcrItem]) -> OcrItem | None:
-    if find(items, "购买完成", PURCHASE_TITLE_ROI, exact=True) is None:
+def purchase_ok(items: list[OcrItem], frame: np.ndarray | None = None) -> OcrItem | None:
+    fw, fh = frame_size(frame)
+    p_roi = wide_roi(PURCHASE_TITLE_ROI, fw, fh, anchor="center")
+    if find(items, "购买完成", p_roi, exact=True) is None:
         return None
     if any(find(items, text, exact=True) for text in ("取消", "确定", "购买")):
         return None
@@ -284,11 +305,13 @@ def _is_sold_out_card(items: list[OcrItem], fx: int, fy: int) -> bool:
     return False
 
 
-def free_buys(items: list[OcrItem]) -> list[tuple[int, int]]:
-    buys = [center(it) for it in items if in_roi(it, SHOP_GRID_ROI) and _compact(it.text) in ("购买", "领取")]
+def free_buys(items: list[OcrItem], frame: np.ndarray | None = None) -> list[tuple[int, int]]:
+    fw, fh = frame_size(frame)
+    grid_roi: Rect = (280, 90, 960, 620) if is_wide_aspect(fw, fh) else SHOP_GRID_ROI
+    buys = [center(it) for it in items if in_roi(it, grid_roi) and _compact(it.text) in ("购买", "领取")]
     found = []
     for it in items:
-        if not in_roi(it, SHOP_GRID_ROI) or _compact(it.text) != "免费":
+        if not in_roi(it, grid_roi) or _compact(it.text) != "免费":
             continue
         fx, fy = center(it)
         if _is_sold_out_card(items, fx, fy):
@@ -300,10 +323,12 @@ def free_buys(items: list[OcrItem]) -> list[tuple[int, int]]:
     return sorted(found, key=lambda p: (p[1], p[0]))
 
 
-def gem_balance(items: list[OcrItem]) -> int | None:
+def gem_balance(items: list[OcrItem], frame: np.ndarray | None = None) -> int | None:
+    fw, fh = frame_size(frame)
+    g_roi = wide_roi(GEM_ROI, fw, fh, anchor="right")
     for it in items:
         text = _compact(it.text)
-        if in_roi(it, GEM_ROI) and _GEMS.fullmatch(text):
+        if in_roi(it, g_roi) and _GEMS.fullmatch(text):
             return int(text.replace(",", ""))
     return None
 
@@ -312,15 +337,19 @@ def gem_balance(items: list[OcrItem]) -> int | None:
 shop_free_buys = free_buys
 
 
-def home_icon(items: list[OcrItem]) -> bool:
-    return any(len(it.text.strip()) == 1 and math.dist(center(it), BTN_HOME) <= 14 for it in items)
+def home_icon(items: list[OcrItem], frame: np.ndarray | None = None) -> bool:
+    fw, fh = frame_size(frame)
+    h_pt = wide_point(BTN_HOME, fw, fh, anchor="right")
+    return any(len(it.text.strip()) == 1 and math.dist(center(it), h_pt) <= 14 for it in items)
 
 
-def pass_banners(items: list[OcrItem]) -> list[tuple[str, tuple[int, int], bool]]:
+def pass_banners(items: list[OcrItem], frame: np.ndarray | None = None) -> list[tuple[str, tuple[int, int], bool]]:
+    fw, fh = frame_size(frame)
+    list_roi: Rect = (0, 80, 390, 640) if is_wide_aspect(fw, fh) else PASS_LIST_ROI
     banners = []
     for it in items:
         m = _PASS_DATE.match(_compact(it.text))
-        if m and in_roi(it, PASS_LIST_ROI):
+        if m and in_roi(it, list_roi):
             x, y = center(it)
             banners.append((m.group(), (x, y + PASS_BANNER_DY), it.x >= PASS_SELECTED_LEFT))
     return sorted(banners, key=lambda b: b[1][1])
@@ -328,6 +357,36 @@ def pass_banners(items: list[OcrItem]) -> list[tuple[str, tuple[int, int], bool]
 
 class DailyMixin:
     """hololive Dreams 日常奖励与乐园收集。"""
+
+    def _daily_screen_size(self) -> tuple[int, int]:
+        fn = getattr(self, "_screen_size", None)
+        if callable(fn):
+            try:
+                sw, sh = fn()
+                if sw > 0 and sh > 0:
+                    return int(sw), int(sh)
+            except Exception:
+                pass
+        frm = getattr(self, "_frame", None)
+        if isinstance(frm, np.ndarray) and frm.ndim >= 2 and frm.shape[0] > 0 and frm.shape[1] > 0:
+            return int(frm.shape[1]), int(frm.shape[0])
+        src = getattr(self, "source", None)
+        sz = getattr(src, "size", None)
+        if sz and len(sz) == 2 and sz[0] > 0 and sz[1] > 0:
+            return int(sz[0]), int(sz[1])
+        return (1280, 720)
+
+    def _is_wide(self) -> bool:
+        sw, sh = self._daily_screen_size()
+        return is_wide_aspect(sw, sh)
+
+    def _wp(self, pt: tuple[float, float], anchor: str = "center") -> tuple[int, int]:
+        sw, sh = self._daily_screen_size()
+        return wide_point(pt, sw, sh, anchor=anchor)
+
+    def _wr(self, roi: Rect, anchor: str = "center") -> Rect:
+        sw, sh = self._daily_screen_size()
+        return wide_roi(roi, sw, sh, anchor=anchor)
 
     def run_daily(self, jobs) -> list[str]:
         """按 :data:`DAILY_JOBS` 顺序依次执行日常项目，返回失败项目列表，结束时停在主界面。"""
@@ -529,23 +588,23 @@ class DailyMixin:
         dispatched = self._dispatch_holowork()
         if not claimed and not dispatched:
             logger.info("Holowork：没有可领取或可统一设置的日程%s", self._debug_snapshot("holowork_idle"))
-        self.tap(BTN_TOP_CLOSE, "关闭Holowork")
+        self.tap(self._wp(BTN_TOP_CLOSE, "right"), "关闭Holowork")
         self._sleep(1.2)
         self.go_home()
         return claimed or dispatched
 
-    @staticmethod
-    def _holowork_claim_btn(items: list[OcrItem]) -> OcrItem | None:
+    def _holowork_claim_btn(self, items: list[OcrItem]) -> OcrItem | None:
         """定位 Holowork 结算确认列表右下角「领取 / Claim」按钮（严格排除看板卡片上的单项「领取」按钮 y≈570）。"""
+        hw_btn_roi = self._wr(HOLOWORK_BOTTOM_BTN_ROI, "right")
         # 若画面中存在「一键领取(全部领取)」「统一设置」或卡片上的「选择holo成员」，说明仍在看板首页而非结算确认列表
         if (
-            find(items, "一键领取", HOLOWORK_BOTTOM_BTN_ROI) is not None
-            or find(items, "统一设置", HOLOWORK_BOTTOM_BTN_ROI) is not None
+            find(items, "一键领取", hw_btn_roi) is not None
+            or find(items, "统一设置", hw_btn_roi) is not None
             or find(items, "选择holo") is not None
             or find(items, "holomems") is not None
         ):
             return None
-        confirm = find(items, "领取", HOLOWORK_BOTTOM_BTN_ROI, exact=True)
+        confirm = find(items, "领取", hw_btn_roi, exact=True)
         if confirm is None:
             return None
         if find(items, "获得奖励") or find(items, "奖励") or find(items, "holowork", TITLE_ROI):
@@ -554,8 +613,10 @@ class DailyMixin:
 
     def _claim_holowork_rewards(self) -> bool:
         confirmed = False
+        hw_btn_roi = self._wr(HOLOWORK_BOTTOM_BTN_ROI, "right")
+        ev_claim_roi = self._wr(EVENT_CLAIM_ROI, "right")
         # 优先检查看板右下角浮层大按钮「全部领取 / Claim All」（归一化为「一键领取」），绝不误点上方卡片内的单项「领取」
-        btn = find(self._items, "一键领取", HOLOWORK_BOTTOM_BTN_ROI) or find(self._items, "一键领取", EVENT_CLAIM_ROI)
+        btn = find(self._items, "一键领取", hw_btn_roi) or find(self._items, "一键领取", ev_claim_roi)
         if btn is not None:
             self.tap(center(btn), "Holowork·全部领取")
             # 等待结算确认列表出现右下角「领取 / Claim」按钮
@@ -587,7 +648,7 @@ class DailyMixin:
                 if (
                     find(items, "holowork", TITLE_ROI) is not None
                     and not find(items, "获得奖励")
-                    and find(items, "领取", EVENT_CLAIM_ROI, exact=True) is None
+                    and find(items, "领取", ev_claim_roi, exact=True) is None
                 ):
                     break
             self._sleep(0.8)
@@ -596,7 +657,9 @@ class DailyMixin:
 
     def _dispatch_holowork(self) -> bool:
         """若有空闲日程（统一设置亮起），点入并通过「推荐设置 → 决定」自动派遣。"""
-        setup_btn = find(self._items, "统一设置", EVENT_CLAIM_ROI)
+        ev_claim_roi = self._wr(EVENT_CLAIM_ROI, "right")
+        hw_rec_roi = self._wr(HOLOWORK_RECOMMEND_ROI, "center")
+        setup_btn = find(self._items, "统一设置", ev_claim_roi)
         if setup_btn is None or not self._cyan_btn_lit(setup_btn):
             return False
         self.tap(center(setup_btn), "Holowork·统一设置")
@@ -605,7 +668,7 @@ class DailyMixin:
         while time.monotonic() < deadline:
             self._sleep(0.6)
             _, items = self.look()
-            rec_btn = find(items, "推荐设置", HOLOWORK_RECOMMEND_ROI)
+            rec_btn = find(items, "推荐设置", hw_rec_roi)
             if rec_btn is not None:
                 break
         if rec_btn is None:
@@ -617,13 +680,13 @@ class DailyMixin:
         while time.monotonic() < deadline:
             self._sleep(0.5)
             _, items = self.look()
-            cand = find(items, "决定", EVENT_CLAIM_ROI) or find(items, "确定", EVENT_CLAIM_ROI)
+            cand = find(items, "决定", ev_claim_roi) or find(items, "确定", ev_claim_roi)
             if cand is not None and self._cyan_btn_lit(cand):
                 dec_btn = cand
                 break
         if dec_btn is None:
             logger.info("Holowork：推荐设置后无可派遣编队（决定未亮起），返回看板")
-            self.tap(BTN_TOP_CLOSE, "返回Holowork看板")
+            self.tap(self._wp(BTN_TOP_CLOSE, "right"), "返回Holowork看板")
             self._sleep(1.0)
             self.look()
             return False
@@ -634,7 +697,7 @@ class DailyMixin:
             screen, items = self.look()
             if self._dismiss(screen, items):
                 continue
-            if find(items, "holowork", TITLE_ROI) is not None and find(items, "推荐设置", HOLOWORK_RECOMMEND_ROI) is None:
+            if find(items, "holowork", TITLE_ROI) is not None and find(items, "推荐设置", hw_rec_roi) is None:
                 logger.info("Holowork：已通过「推荐设置」重新派遣")
                 return True
         logger.warning("Holowork：点击决定后等待返回看板超时")
@@ -659,8 +722,9 @@ class DailyMixin:
             return
         w, h = self.source.size
         sx, sy = w / 1280.0, h / 720.0
-        x0, y0 = round(BTN_PARK_STICK[0] * sx), round(BTN_PARK_STICK[1] * sy)
-        x1, y1 = round((BTN_PARK_STICK[0] + dx) * sx), round((BTN_PARK_STICK[1] + dy) * sy)
+        stick_pt = (255, 555) if is_wide_aspect(w, h) else BTN_PARK_STICK
+        x0, y0 = round(stick_pt[0] * sx), round(stick_pt[1] * sy)
+        x1, y1 = round((stick_pt[0] + dx) * sx), round((stick_pt[1] + dy) * sy)
         try:
             self.touch.down(0, x0, y0)
             self.touch.flush()
@@ -707,15 +771,17 @@ class DailyMixin:
         want_word = "刮奖券" if kind == "roulette" else "礼物"
         lever_words = ("切换操纵杆", "更改游玩区域", "游玩区域", "switchlever", "lever", "レバー", "레버")
 
+        park_pill_roi: Rect = (740, 360, 520, 160) if self._is_wide() else PARK_PILL_ROI
+
         def _find_want_pill(items: list[OcrItem]) -> OcrItem | None:
             return next(
-                (it for it in items if in_roi(it, PARK_PILL_ROI) and want_word in _compact(it.text)),
+                (it for it in items if in_roi(it, park_pill_roi) and want_word in _compact(it.text)),
                 None,
             )
 
         def _find_lever_pill(items: list[OcrItem]) -> OcrItem | None:
             for it in items:
-                if not in_roi(it, PARK_PILL_ROI):
+                if not in_roi(it, park_pill_roi):
                     continue
                 low = _compact(it.text).lower()
                 if any(kw in low for kw in lever_words):
@@ -809,10 +875,16 @@ class DailyMixin:
             calm = 0
         return acted
 
+    def _pass_missions_roi_and_pt(self) -> tuple[Rect, tuple[int, int]]:
+        if self._is_wide():
+            return self._wr((320, 125, 220, 70), "center"), (481, 160)
+        return PASS_MISSIONS_ROI, BTN_PASS_MISSIONS
+
     def _daily_missions(self) -> None:
         """实机主界面顶栏为「任务」（打开任务通行证→任务分页）与「成就」，逐一尝试领取。"""
         if self._open_page("任务通行证"):
-            tab = self._button(self._items, "任务", BTN_PASS_MISSIONS, PASS_MISSIONS_ROI)
+            pm_roi, pm_pt = self._pass_missions_roi_and_pt()
+            tab = self._button(self._items, "任务", pm_pt, pm_roi)
             self.tap(tab, "任务通行证·任务")
             self._sleep(1.0)
             self.look()
@@ -827,23 +899,26 @@ class DailyMixin:
     def _daily_pass(self) -> None:
         if not self._open_page("任务通行证"):
             return
-        count = len(pass_banners(self._items))
+        count = len(pass_banners(self._items, frame=self._frame))
+        pm_roi, pm_pt = self._pass_missions_roi_and_pt()
+        pass_tab_roi = self._wr((110, 130, 160, 60), "center") if self._is_wide() else (110, 130, 120, 60)
+        pass_tab_pt = self._wp(PASS_TAB_PASS, "center")
         for i in range(max(count, 1)):
             label = "任务通行证" if count <= 1 else f"任务通行证（{i + 1}/{count}）"
             if count > 1:
                 self._select_pass(i, count, label)
             # 先在「通行证」分页领取等级奖励，再切换「任务」分页领取通行证任务
-            self.tap(self._button(self._items, "通行证", PASS_TAB_PASS, (110, 130, 120, 60)), "通行证分页")
+            self.tap(self._button(self._items, "通行证", pass_tab_pt, pass_tab_roi), "通行证分页")
             self._sleep(0.8)
             self.look()
             self._claim("任务通行证", label, max_rounds=4)
-            self.tap(self._button(self._items, "任务", BTN_PASS_MISSIONS, PASS_MISSIONS_ROI), "通行证·任务分页")
+            self.tap(self._button(self._items, "任务", pm_pt, pm_roi), "通行证·任务分页")
             self._sleep(0.8)
             self.look()
             self._claim("任务通行证", label.replace("任务通行证", "通行证任务"), max_rounds=4)
 
     def _select_pass(self, index: int, count: int, label: str) -> None:
-        banners = pass_banners(self._items)
+        banners = pass_banners(self._items, frame=self._frame)
         if len(banners) != count:
             return
         date, point, selected = banners[index]
@@ -854,7 +929,7 @@ class DailyMixin:
                 screen, items = self.look()
                 if self._dismiss(screen, items) or page_title(items) != "任务通行证":
                     continue
-                banners = pass_banners(items)
+                banners = pass_banners(items, frame=self._frame)
                 if len(banners) == count and banners[index][2]:
                     break
             self._sleep(0.8)
@@ -866,7 +941,7 @@ class DailyMixin:
         if find(self._items, "活动") is None:
             logger.info("活动任务：主界面未显示活动入口，跳过")
             return
-        self.tap(self._button(self._items, "活动", HOME_ENTRIES["活动"]), "活动")
+        self.tap(self._button(self._items, "活动", self._wp(HOME_ENTRIES["活动"], "right")), "活动")
         if not self._wait_event_screen(
             lambda its: self._is_event_top(its) or self._is_event_hub(its) or self._is_event_missions(its),
             "活动一览",
@@ -962,11 +1037,12 @@ class DailyMixin:
             return self._claim_event_missions(return_to_hub=False)
         claimed = False
         # 部分活动主页本身可能直接带有「全部领取 / 一键领取」按钮
-        if find(items, "一键领取", EVENT_CLAIM_ROI) is not None:
+        ev_claim_roi = self._wr(EVENT_CLAIM_ROI, "right")
+        if find(items, "一键领取", ev_claim_roi) is not None:
             claimed |= self._claim_event_current("活动主页·奖励", quiet_log=True)
             _, items = self.look()
-        btn = self._find_event_hub_task_btn(items)
-        self.tap(center(btn) if btn is not None else BTN_EVENT_MISSION, "活动·任务")
+        btn = self._find_event_hub_task_btn(items, frame=self._frame)
+        self.tap(center(btn) if btn is not None else self._wp(BTN_EVENT_MISSION, "right"), "活动·任务")
         if not self._wait_event_screen(self._is_event_missions, "任务 Event"):
             logger.warning("活动任务：没能打开任务 Event 页面%s", self._debug_snapshot("event_missions_fail"))
             return claimed
@@ -974,26 +1050,28 @@ class DailyMixin:
 
     def _claim_event_missions(self, *, return_to_hub: bool = True) -> bool:
         claimed = False
+        top_tab_roi = self._wr(EVENT_TOP_TAB_ROI, "center")
+        ch_all_roi = self._wr(EVENT_CH_ALL_ROI, "center")
         # 1) 若进门默认落在某个待领分页/章节（如 Chapter1 且尚未切到 ALL），先直接领当前页
         claimed |= self._claim_event_current("活动任务·当前页", quiet_log=True)
 
         # 2) 若存在 ALL 分页且尚未展开顶部的「每日」「自由」分页，先切到 ALL（章节活动格式）
         _, items = self.look()
-        has_top_tabs = any(find(items, t, EVENT_TOP_TAB_ROI) is not None for t in ("每日", "自由", "免费", "フリー", "자유"))
-        if not has_top_tabs and (all_tab := find(items, "ALL", EVENT_CH_ALL_ROI, exact=True)) is not None:
+        has_top_tabs = any(find(items, t, top_tab_roi) is not None for t in ("每日", "自由", "免费", "フリー", "자유"))
+        if not has_top_tabs and (all_tab := find(items, "ALL", ch_all_roi, exact=True)) is not None:
             self.tap(center(all_tab), "活动任务·ALL")
             self._sleep(0.8)
             _, items = self.look()
             has_top_tabs = any(
-                find(items, t, EVENT_TOP_TAB_ROI) is not None for t in ("每日", "自由", "免费", "フリー", "자유")
+                find(items, t, top_tab_roi) is not None for t in ("每日", "自由", "免费", "フリー", "자유")
             )
 
         # 3) 依次切换顶部各命名分页（每日 / 自由 / 普通 / 限定 / 累计 / 挑战等，适配普通活动、章节活动与特殊活动）
         tapped_top_xs: list[int] = []
-        if has_top_tabs or any(find(items, t, EVENT_TOP_TAB_ROI) is not None for t in EVENT_TOP_TABS):
+        if has_top_tabs or any(find(items, t, top_tab_roi) is not None for t in EVENT_TOP_TABS):
             for tab in EVENT_TOP_TABS:
                 _, cur = self.look()
-                it = find(cur, tab, EVENT_TOP_TAB_ROI)
+                it = find(cur, tab, top_tab_roi)
                 if it is None:
                     continue
                 cx = round(center(it)[0])
@@ -1011,11 +1089,11 @@ class DailyMixin:
         tried_top_badges: set[int] = set()
         for _ in range(5):
             _, cur = self.look()
-            anchor = find(cur, "ALL", EVENT_CH_ALL_ROI, exact=True)
+            anchor = find(cur, "ALL", ch_all_roi, exact=True)
             top_h = max(0, min(95, round(anchor.y - 25) - 85)) if anchor is not None else 95
             if top_h < 25:
                 break
-            badges = self._pink_badges((320, 85, 920, top_h))
+            badges = self._pink_badges(self._wr((320, 85, 920, top_h), "center"))
             target = next(
                 (
                     (bx, by)
@@ -1038,13 +1116,13 @@ class DailyMixin:
         tried_chapters: set[int] = set()
         for _ in range(6):
             _, cur = self.look()
-            anchor = find(cur, "ALL", EVENT_CH_ALL_ROI, exact=True)
+            anchor = find(cur, "ALL", ch_all_roi, exact=True)
             if anchor is not None:
                 ry, rh = round(anchor.y - 25), 55
             else:
                 # 无 ALL 锚点时仅扫描顶栏下方次级标签区，避免重复点顶栏「每日/自由」
                 ry, rh = 180, 75
-            badges = self._pink_badges((550, ry, 690, rh))
+            badges = self._pink_badges(self._wr((550, ry, 690, rh), "center"))
             target = next(((bx, by) for bx, by in badges if round(bx / 120) not in tried_chapters), None)
             if target is None:
                 break
@@ -1114,11 +1192,12 @@ class DailyMixin:
 
     def _claim_event_current(self, label: str, *, quiet_log: bool = False, max_rounds: int = 4) -> bool:
         claimed_any = False
+        ev_claim_roi = self._wr(EVENT_CLAIM_ROI, "right")
         for round_idx in range(max(1, max_rounds)):
             if round_idx > 0:
                 self._sleep(0.4)
             _, items = self.look()
-            btn = find(items, "一键领取", EVENT_CLAIM_ROI, exact=True) or find(items, "一键领取", EVENT_CLAIM_ROI)
+            btn = find(items, "一键领取", ev_claim_roi, exact=True) or find(items, "一键领取", ev_claim_roi)
             if btn is None:
                 if round_idx == 0 and not quiet_log:
                     logger.info("%s：当前没有可领取的任务奖励", label)
@@ -1185,7 +1264,8 @@ class DailyMixin:
         return False
 
     def _leave_event_to(self, pred, what: str, timeout_s: float = 10.0) -> None:
-        self.tap(BTN_TOP_CLOSE, what)
+        close_pt = self._wp(BTN_TOP_CLOSE, "right")
+        self.tap(close_pt, what)
         last_tap = time.monotonic()
         deadline = last_tap + timeout_s
         while time.monotonic() < deadline:
@@ -1198,7 +1278,7 @@ class DailyMixin:
                 continue
             now = time.monotonic()
             if now - last_tap >= 3.0:
-                self.tap(BTN_TOP_CLOSE, what)
+                self.tap(close_pt, what)
                 last_tap = now
 
     def _cyan_point_lit(self, point: tuple[int, int]) -> bool:
@@ -1216,34 +1296,38 @@ class DailyMixin:
 
     def _find_event_go_btn(self, items: list[OcrItem]) -> tuple[int, int] | None:
         """在活动一览卡片上寻找进入按钮（兼容 GO / G0 / →GO / 前往 / 进入 及视觉青钮兜底）。"""
-        for roi in (EVENT_GO_ROI, (200, 480, 1060, 230)):
+        go_roi = self._wr(EVENT_GO_ROI, "right")
+        go_pt = self._wp(BTN_EVENT_GO, "right")
+        for roi in (go_roi, (200, 480, 1060, 230)):
             for it in items:
                 if in_roi(it, roi) and EVENT_GO_RE.fullmatch(it.text.strip()):
                     return center(it)
         for label in EVENT_GO_LABELS:
-            btn = find(items, label, EVENT_GO_ROI, exact=True) or find(items, label, EVENT_GO_ROI)
+            btn = find(items, label, go_roi, exact=True) or find(items, label, go_roi)
             if btn is not None:
                 return center(btn)
         # 艺术字 GO 在缩放分辨率下偶尔 OCR 漏检：结合粉红「!」红点或青色胶囊按钮兜底定位
         if not find(items, "活动已结束"):
-            badges = self._pink_badges((940, 550, 310, 150))
+            badges = self._pink_badges(self._wr((940, 550, 310, 150), "right"))
             if badges:
                 bx, by = badges[-1]
                 return (max(960, bx - 70), min(680, by + 22))
-            if self._cyan_point_lit(BTN_EVENT_GO):
-                return BTN_EVENT_GO
+            if self._cyan_point_lit(go_pt):
+                return go_pt
         return None
 
     @staticmethod
-    def _find_event_hub_task_btn(items: list[OcrItem]) -> OcrItem | None:
+    def _find_event_hub_task_btn(items: list[OcrItem], frame: np.ndarray | None = None) -> OcrItem | None:
         """在任意活动主页布局中定位「任务 / 活动任务」按钮（右栏优先，全页正文次之，避开顶栏 HUD）。"""
-        for roi in (EVENT_HUB_TASK_ROI, (20, 110, 1240, 590)):
+        fw, fh = frame_size(frame)
+        hub_task_roi = wide_roi(EVENT_HUB_TASK_ROI, fw, fh, anchor="right")
+        for roi in (hub_task_roi, (20, 110, 1240, 590)):
             for label in ("活动任务", "任务"):
                 it = find(items, label, roi, exact=True)
                 if it is not None:
                     return it
         for it in items:
-            if not in_roi(it, EVENT_HUB_TASK_ROI):
+            if not in_roi(it, hub_task_roi):
                 continue
             compact = _compact(it.text)
             if "任务" in compact and "通行证" not in compact:
@@ -1380,12 +1464,15 @@ class DailyMixin:
             return
         if not self._open_page("商店"):
             return
-        tab = find(self._items, "超值套装")
-        self.tap(center(tab) if tab is not None else BTN_SHOP_PACKS_TAB, "商店·超值套装")
+        wide = self._is_wide()
+        packs_roi: Rect = (30, 90, 280, 460) if wide else (0, 0, 1280, 720)
+        tab = find(self._items, "超值套装", packs_roi) or find(self._items, "礼包", packs_roi) or find(self._items, "超值套装")
+        packs_fb = (186, 235) if wide else BTN_SHOP_PACKS_TAB
+        self.tap(center(tab) if tab is not None else packs_fb, "商店·超值套装")
         self._sleep(1.0)
         self.look()
         bought = self._claim_free_shop()
-        if self.store is not None and page_title(self._items) == "商店" and not free_buys(self._items):
+        if self.store is not None and page_title(self._items) == "商店" and not free_buys(self._items, frame=self._frame):
             self.store.mark_weekly_shop_done(account)
         logger.info(
             "商店每周免费礼包：%s",
@@ -1399,21 +1486,34 @@ class DailyMixin:
     # ------------------------------------------------------------ 页面打开与返回
 
     def _open_page(self, title: str) -> bool:
-        default_pt = HOME_ENTRIES.get(title)
-        if default_pt is None:
+        raw_default = HOME_ENTRIES.get(title)
+        if raw_default is None:
             return False
+        wide = self._is_wide()
         # 实机中「礼物」「商店」收在右上角 ≡ 菜单里，图标中心位于文字标签上方约 30~40px
         if title in MENU_PAGES and find(self._items, title) is None:
-            self.tap(BTN_HOME_MENU, "菜单")
+            self.tap(self._wp(BTN_HOME_MENU, "right"), "菜单")
             self._sleep(1.2)
             self.look()
-            if (it := find(self._items, title, exact=True)) is not None:
-                dy = 30 if title == "礼物" else 40
-                point = (round(center(it)[0]), max(40, round(it.y) - dy))
+            if title == "礼物":
+                it = (
+                    find(self._items, "礼物", (20, 220, 260, 220), exact=True)
+                    or find(self._items, "礼物", (20, 220, 260, 220))
+                    or find(self._items, "礼物", exact=True)
+                )
+                if it is not None:
+                    point = (round(center(it)[0]), max(40, round(it.y) - 30))
+                else:
+                    point = (120, 338) if wide else MENU_PAGES[title]
             else:
-                point = MENU_PAGES[title]
+                it = find(self._items, title, exact=True)
+                if it is not None:
+                    point = (round(center(it)[0]), max(40, round(it.y) - 40))
+                else:
+                    point = self._wp(MENU_PAGES[title], "right")
             self.tap(point, title)
             return self._wait_page(title, timeout_s=18.0, retap=point)
+        default_pt = self._wp(raw_default, "right")
         point = self._button(self._items, title, default_pt)
         self.tap(point, title)
         return self._wait_page(title, retap=point)
@@ -1451,8 +1551,8 @@ class DailyMixin:
                 self._sleep(0.8)
                 self.look()
                 return True
-            if find(items, "年龄确认", AGE_CHECK_ROI, exact=True):
-                self.tap(self._button(items, "取消", BTN_AGE_CANCEL, BOTTOM_ROI), "取消")
+            if find(items, "年龄确认", self._wr(AGE_CHECK_ROI, "center"), exact=True):
+                self.tap(self._button(items, "取消", self._wp(BTN_AGE_CANCEL, "center"), BOTTOM_ROI), "取消")
                 logger.warning("打开「%s」时弹出年龄确认：请先在游戏内手动确认一次，本次跳过", title)
                 self._sleep(1.0)
                 return False
@@ -1480,10 +1580,10 @@ class DailyMixin:
         return False
 
     def _leave_page(self, title: str) -> None:
-        if title in POPUP_PAGES and (closer := find(self._items, "关闭", PAGE_CLOSE_ROI)):
+        if title in POPUP_PAGES and (closer := find(self._items, "关闭", self._wr(PAGE_CLOSE_ROI, "center"))):
             self.tap(center(closer), "关闭")
         else:
-            self.tap(BTN_TOP_CLOSE, "关闭")
+            self.tap(self._wp(BTN_TOP_CLOSE, "right"), "关闭")
         for _ in range(10):
             self._sleep(0.5)
             _, items = self.look()
@@ -1497,6 +1597,7 @@ class DailyMixin:
         is_playing = getattr(self, "_is_active_gameplay", None)
         if callable(is_playing) and is_playing(items):
             return False
+        top_close_pt = self._wp(BTN_TOP_CLOSE, "right")
         # 组排模式严格保护：置顶于 MULTI_CONTINUE 之前，绝不误点「结束游戏」或右上角退房；若意外弹出退房确认则点「取消」留在房内
         if getattr(self.cfg.game, "live_mode", "") == "multi_party":
             if any(find(items, k) is not None for k in ("退出房间", "离开房间", "解散房间")):
@@ -1507,14 +1608,14 @@ class DailyMixin:
             if screen in (Screen.MULTI_CONTINUE, Screen.UNKNOWN):
                 return False
         if screen is Screen.MULTI_CONTINUE:
-            self.tap(center(b) if (b := find(items, "结束游戏")) else BTN_TOP_CLOSE, "结束共同演出")
+            self.tap(center(b) if (b := find(items, "结束游戏")) else top_close_pt, "结束共同演出")
             return True
         if screen in (Screen.LIVE_OPTIONS, Screen.LB_RECOVER, Screen.LB_RECOVER_CONFIRM, Screen.RETRY_CONFIRM, Screen.PAUSE, Screen.ABORT_CONFIRM):
             return False
 
         # 0. 若停留在日常任务/商店/礼物/通行证/活动/Holowork 等子页面，直接按对应返回钮退出
-        if gift_confirm(items) is not None:
-            self.tap(self._button(items, "取消", BTN_GIFT_CANCEL), "取消")
+        if gift_confirm(items, frame=self._frame) is not None:
+            self.tap(self._button(items, "取消", self._wp(BTN_GIFT_CANCEL, "center")), "取消")
             return True
         title = page_title(items)
         if title is not None:
@@ -1529,7 +1630,7 @@ class DailyMixin:
             or self._is_event_hub(items)
             or self._is_event_missions(items)
         ):
-            self.tap(BTN_TOP_CLOSE, "返回")
+            self.tap(top_close_pt, "返回")
             return True
 
         # 1. 猜高低中途离开房间的二次确认弹窗（仅在主动退出时点击退出）
@@ -1542,7 +1643,7 @@ class DailyMixin:
         if callable(is_phone) and is_phone(items):
             detect_top = getattr(self, "_detect_top_corner_close", None)
             top_pt = detect_top() if callable(detect_top) else None
-            self.tap(top_pt or BTN_TOP_CLOSE, "关闭手机菜单抽屉")
+            self.tap(top_pt or top_close_pt, "关闭手机菜单抽屉")
             return True
         detect_modal = getattr(self, "_detect_modal_close", None)
         modal_pt = detect_modal() if callable(detect_modal) else None
@@ -1571,7 +1672,7 @@ class DailyMixin:
             "乐曲商店", "抽取记录", "摄像头视角", "保有物品", "持有物品", "holo成员", "编辑小队",
         )
         if any(tok in joined for tok in known_close_tokens):
-            self.tap(BTN_TOP_CLOSE, "返回主界面")
+            self.tap(top_close_pt, "返回主界面")
             return True
         if back_btn := (find(items, "返回", (0, 0, 220, 95)) or find(items, "←", (0, 0, 120, 95))):
             self.tap(center(back_btn), "返回")
@@ -1599,18 +1700,23 @@ class DailyMixin:
                     logger.info("正在返回主界面（当前画面=%s，识别文字=%s）", screen, sample or "无")
                 if self._dismiss(screen, items):
                     continue
-                if gift_confirm(items) is not None:
-                    self.tap(self._button(items, "取消", BTN_GIFT_CANCEL), "取消")
+                if gift_confirm(items, frame=self._frame) is not None:
+                    self.tap(self._button(items, "取消", self._wp(BTN_GIFT_CANCEL, "center")), "取消")
                     self._sleep(1.0)
                     continue
                 title = page_title(items)
+                top_close_pt = self._wp(BTN_TOP_CLOSE, "right")
                 if title is not None:
                     self._leave_page(title)
                 elif screen is Screen.MAP or find(items, "MAP", (60, 0, 160, 70), exact=True):
                     pt = (
-                        BTN_MAP_CARD_CLOSE
-                        if (find(items, "前往附近") or find(items, "目的地") or find(items, "移动", (840, 470, 360, 120)))
-                        else BTN_TOP_CLOSE
+                        self._wp(BTN_MAP_CARD_CLOSE, "right")
+                        if (
+                            find(items, "前往附近")
+                            or find(items, "目的地")
+                            or find(items, "移动", self._wr((840, 470, 360, 120), "right"))
+                        )
+                        else top_close_pt
                     )
                     self.tap(pt, "关闭地图")
                     self._sleep(1.0)
@@ -1619,13 +1725,13 @@ class DailyMixin:
                     self.tap(center(hw_claim), "Holowork·确认领取")
                     self._sleep(1.2)
                 elif find(items, "holowork", TITLE_ROI) or self._is_event_top(items) or self._is_event_hub(items) or self._is_event_missions(items):
-                    self.tap(BTN_TOP_CLOSE, "返回")
+                    self.tap(top_close_pt, "返回")
                     self._sleep(1.2)
                 elif find(items, "持有物品") and find(items, "公告"):
-                    self.tap(BTN_TOP_CLOSE, "关闭菜单")
+                    self.tap(top_close_pt, "关闭菜单")
                     self._sleep(1.2)
-                elif screen in HOME_BUTTON_SCREENS or (screen is Screen.UNKNOWN and home_icon(items)):
-                    self.tap(BTN_HOME, "关闭/返回")
+                elif screen in HOME_BUTTON_SCREENS or (screen is Screen.UNKNOWN and home_icon(items, frame=self._frame)):
+                    self.tap(self._wp(BTN_HOME, "right"), "关闭/返回")
                     self._sleep(1.5)
                 elif screen is not Screen.UNKNOWN and self._common_step(screen, items):
                     self._sleep(self.settle_s)
@@ -1637,8 +1743,8 @@ class DailyMixin:
             self._in_relogin = prev_relogin
 
     def _dismiss(self, screen: Screen, items: list[OcrItem]) -> bool:
-        ok = reward_ok(items) or reward_close(items)
-        if find(items, "前往帮助", HELP_ROI):
+        ok = reward_ok(items) or reward_close(items, frame=self._frame)
+        if find(items, "前往帮助", self._wr(HELP_ROI, "right")):
             self._help_step(items)
         elif ok is not None:
             if hasattr(self, "_achv_taps") and self._achv_taps > 0:
@@ -1652,9 +1758,9 @@ class DailyMixin:
         return True
 
     def _help_step(self, items: list[OcrItem]) -> None:
-        close = self._button(items, "关闭", BTN_HELP_CLOSE, BOTTOM_ROI)
+        close = self._button(items, "关闭", self._wp(BTN_HELP_CLOSE, "center"), BOTTOM_ROI)
         if find(items, "下一步", BOTTOM_ROI, exact=True) and not self._lit((close[0] + HELP_LIT_DX, close[1])):
-            self.tap(self._button(items, "下一步", BTN_HELP_NEXT, BOTTOM_ROI), "说明·下一步")
+            self.tap(self._button(items, "下一步", self._wp(BTN_HELP_NEXT, "center"), BOTTOM_ROI), "说明·下一步")
         else:
             self.tap(close, "关闭说明")
 
@@ -1662,8 +1768,9 @@ class DailyMixin:
 
     def _claim_tabs(self, title: str, tabs, label: str | None = None) -> None:
         label = label or title
+        tab_roi: Rect = (30, 90, 360, 460) if self._is_wide() else TAB_ROI
         for tab, default in tabs:
-            self.tap(self._button(self._items, tab, default, TAB_ROI), f"{label}·{tab}")
+            self.tap(self._button(self._items, tab, default, tab_roi), f"{label}·{tab}")
             self._sleep(1.0)
             _, items = self.look()
             if page_title(items) != title:
@@ -1671,7 +1778,8 @@ class DailyMixin:
             self._claim(title, f"{label}·{tab}", max_rounds=4)
 
     def _claim(self, title: str, label: str | None = None, always_lit: bool = False, max_rounds: int = 1) -> bool:
-        default = CLAIM_BUTTONS.get(title, (790, 654))
+        raw_default = CLAIM_BUTTONS.get(title, (790, 654))
+        default = self._wp(raw_default, "right") if title in CLAIM_BUTTONS else raw_default
         return self._claim_button(title, "一键领取", default, label or title, always_lit, max_rounds=max_rounds)
 
     def _claim_button(
@@ -1731,7 +1839,7 @@ class DailyMixin:
         while time.monotonic() < deadline:
             self._sleep(0.8)
             screen, items = self.look()
-            confirm = gift_confirm(items) if title == "礼物" else None
+            confirm = gift_confirm(items, frame=self._frame) if title == "礼物" else None
             if confirm is not None:
                 self.tap(center(confirm), "OK（一键领取礼物）")
                 self._sleep(1.0)
@@ -1768,15 +1876,15 @@ class DailyMixin:
             _, items = self.look()
             if page_title(items) != "商店" or has_confirm(items):
                 break
-            buys = free_buys(items)
+            buys = free_buys(items, frame=self._frame)
             if not buys:
                 break
-            gems_before = gem_balance(items)
+            gems_before = gem_balance(items, frame=self._frame)
             self.tap(buys[0], "购买（免费礼包）")
             self._settle_purchase()
             bought += 1
             _, items_after = self.look()
-            gems_after = gem_balance(items_after)
+            gems_after = gem_balance(items_after, frame=self._frame)
             if gems_before is not None and gems_after is not None and gems_after < gems_before:
                 raise self._fail(f"商店领取后红色钻石减少（{gems_before} → {gems_after}），立即中止")
         return bought
@@ -1790,7 +1898,7 @@ class DailyMixin:
         while time.monotonic() - start < timeout_s:
             self._sleep(0.8)
             screen, items = self.look()
-            ok = purchase_ok(items) or reward_ok(items)
+            ok = purchase_ok(items, frame=self._frame) or reward_ok(items)
             if ok is not None:
                 settled_reward = True
                 quiet_since = None

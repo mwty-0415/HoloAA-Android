@@ -785,7 +785,7 @@ def start_standalone_play(
                                 guard_lost_s=3.5,
                                 check_life_zero=True,
                                 raise_visual_priority=False,
-                                post_lock_yield_s=0.004,
+                                post_lock_yield_s=0.016,
                                 disable_gc=True,
                             )
                             sync_locked = bool(stats.sync_summary.get("locked", False))
@@ -1030,6 +1030,7 @@ def start_auto_task(task_json: str, log_callback: Any = None) -> str:
         run_cfg.game.lb_auto = lb_auto
         run_cfg.game.lb_cost = lb_cost
         run_cfg.loop.auto_live = False
+        run_cfg.loop.multi_reselect_leader = False
         run_cfg.loop.difficulty = diff_val
         run_cfg.loop.runs = runs_val
         run_cfg.loop.song = song_val

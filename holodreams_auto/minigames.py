@@ -33,6 +33,7 @@ import numpy as np
 from .config import Config
 from .context import SetupError, open_device, open_ocr
 from .device.base import hidden_subprocess_kwargs
+from .geometry import is_wide_aspect
 from .nav.daily import BTN_PARK_DIALOG, BTN_TOP_CLOSE, has_confirm, home_icon
 from .nav.navigator import (
     BTN_DOWNLOAD_OK,
@@ -43,7 +44,23 @@ from .nav.navigator import (
     IN_GAME_SCREENS,
     GameNavigator,
 )
-from .nav.screens import Rect, Screen, _compact, center, classify, find, in_roi, is_safe_cyan_banner_ok, loading, looks_like_date_change_banner
+from .nav.screens import (
+    Rect,
+    Screen,
+    _compact,
+    center,
+    classify,
+    find,
+    frame_size,
+    in_roi,
+    is_safe_cyan_banner_ok,
+    loading,
+    looks_like_date_change_banner,
+    wide_point,
+    wide_roi,
+    wide_x,
+    wide_x_scale,
+)
 from .runner import DateChangeRelogin
 
 logger = logging.getLogger(__name__)
@@ -255,22 +272,76 @@ def _roi_text_compact(items: list[Any], roi: Rect) -> str:
     return "".join(_compact(it.text).lower() for it in items if in_roi(it, roi))
 
 
+def _nav_screen_size(nav: Any | None = None, frame: np.ndarray | None = None) -> tuple[int, int]:
+    if isinstance(frame, np.ndarray) and frame.ndim >= 2 and frame.shape[0] > 0 and frame.shape[1] > 0:
+        return int(frame.shape[1]), int(frame.shape[0])
+    if nav is not None:
+        nf = getattr(nav, "_frame", None)
+        if isinstance(nf, np.ndarray) and nf.ndim >= 2 and nf.shape[0] > 0 and nf.shape[1] > 0:
+            return int(nf.shape[1]), int(nf.shape[0])
+        src = getattr(nav, "source", None)
+        sz = getattr(src, "size", None)
+        if isinstance(sz, (tuple, list)) and len(sz) == 2 and sz[0] > 0 and sz[1] > 0:
+            return int(sz[0]), int(sz[1])
+    return 1280, 720
+
+
+def _map_home_btn(sw: int, sh: int) -> tuple[int, int]:
+    return (162, 118) if is_wide_aspect(sw, sh) else BTN_HOME_MAP
+
+
+def _map_zoom_min_btn(sw: int, sh: int) -> tuple[int, int]:
+    return wide_point((1030, 666), sw, sh, anchor="right") if is_wide_aspect(sw, sh) else BTN_MAP_ZOOM_MIN
+
+
+def _map_area_tab_btn(is_arcade: bool, sw: int, sh: int) -> tuple[int, int]:
+    if is_wide_aspect(sw, sh):
+        return (115, 526) if is_arcade else (115, 612)
+    return BTN_MAP_TAB_ARCADE if is_arcade else BTN_MAP_TAB_BAY
+
+
+def _map_floor_roi(sw: int, sh: int) -> Rect:
+    return (140, 620, 320, 85) if is_wide_aspect(sw, sh) else MAP_FLOOR_ROI
+
+
+def _map_floor_btn(is_lobby: bool, sw: int, sh: int) -> tuple[int, int]:
+    if is_wide_aspect(sw, sh):
+        return (225, 662) if is_lobby else (319, 662)
+    return BTN_MAP_FLOOR_LOBBY if is_lobby else BTN_MAP_FLOOR_PLAY
+
+
+def _map_fixed_pin_candidates(pt16: tuple[int, int], sw: int, sh: int) -> list[tuple[int, int]]:
+    """宽屏地图点位智能映射：优先 +24px（左挖孔），次选 0px（无挖孔），再选 -24px（反横屏右挖孔）；16:9 恒等返回原坐标。"""
+    if not is_wide_aspect(sw, sh):
+        return [(round(pt16[0]), round(pt16[1]))]
+    cx = round(wide_x(pt16[0], sw, sh, anchor="center"))
+    py = round(pt16[1])
+    return [(cx + 24, py), (cx, py), (cx - 24, py)]
+
+
+def _map_park_interact_roi(sw: int, sh: int) -> Rect:
+    return wide_roi(PARK_INTERACT_ROI, sw, sh, anchor="right")
+
+
 def _find_move_button(frame: np.ndarray | None, items: list[Any]) -> tuple[float, float] | None:
     """定位地图详情弹窗底部的蓝色「✓ 移动」按钮；若受动态水印干扰导致 OCR 漏字则回退 HSV 蓝色按钮质心。"""
-    move_it = find(items, "移动", MAP_MOVE_ROI)
+    fw, fh = frame_size(frame)
+    move_roi = wide_roi(MAP_MOVE_ROI, fw, fh, anchor="right")
+    move_it = find(items, "移动", move_roi)
     if move_it is not None:
         return center(move_it)
     if not isinstance(frame, np.ndarray) or frame.size == 0:
         return None
     img = _normalize_frame_1280(frame)
-    x0, y0, rw, rh = (int(v) for v in MAP_MOVE_ROI)
+    x0, y0, rw, rh = (round(v) for v in move_roi)
     hsv_roi = cv2.cvtColor(img[y0 : y0 + rh, x0 : x0 + rw], cv2.COLOR_BGR2HSV)
     mask = cv2.inRange(hsv_roi, (100, 140, 180), (110, 255, 255))
-    if int(cv2.countNonZero(mask)) < 2500:
+    sx = wide_x_scale(fw, fh)
+    if int(cv2.countNonZero(mask)) < round(2500 * sx):
         return None
     n, _, stats, cents = cv2.connectedComponentsWithStats(mask)
     best_idx = max(range(1, n), key=lambda i: int(stats[i, cv2.CC_STAT_AREA]), default=0)
-    if best_idx <= 0 or int(stats[best_idx, cv2.CC_STAT_AREA]) < 1500:
+    if best_idx <= 0 or int(stats[best_idx, cv2.CC_STAT_AREA]) < round(1500 * sx):
         return None
     return (float(cents[best_idx][0] + x0), float(cents[best_idx][1] + y0))
 
@@ -278,7 +349,9 @@ def _find_move_button(frame: np.ndarray | None, items: list[Any]) -> tuple[float
 def _is_map_card_open(frame: np.ndarray | None, items: list[Any]) -> bool:
     if _find_move_button(frame, items) is not None or find(items, "前往附近") is not None:
         return True
-    return sum(1 for it in items if in_roi(it, MAP_CARD_ROI)) >= 2
+    fw, fh = frame_size(frame)
+    card_roi = wide_roi(MAP_CARD_ROI, fw, fh, anchor="right")
+    return sum(1 for it in items if in_roi(it, card_roi)) >= 2
 
 
 def _card_matches_target(
@@ -289,7 +362,9 @@ def _card_matches_target(
     """检查地图右侧打开的地点详情弹窗是否匹配目标小游戏，返回 ``(精确匹配, 备选钓场匹配)``。"""
     if _find_move_button(frame, items) is None:
         return False, False
-    card_txt = _roi_text_compact(items, MAP_CARD_ROI)
+    fw, fh = frame_size(frame)
+    card_roi = wide_roi(MAP_CARD_ROI, fw, fh, anchor="right")
+    card_txt = _roi_text_compact(items, card_roi)
     if not card_txt:
         return False, False
     if target == "high_low":
@@ -315,7 +390,9 @@ def _arcade_zone_from_card(items: list[Any], frame: np.ndarray | None = None) ->
     """根据电玩巨蛋城地图右侧详情卡识别当前所属区域（``'game'`` / ``'casino'`` / ``None``）。"""
     if frame is not None and not _is_map_card_open(frame, items):
         return None
-    card_txt = _roi_text_compact(items, MAP_CARD_ROI)
+    fw, fh = frame_size(frame)
+    card_roi = wide_roi(MAP_CARD_ROI, fw, fh, anchor="right")
+    card_txt = _roi_text_compact(items, card_roi)
     if not card_txt:
         return None
     if any(k in card_txt for k in _ARCADE_GAME_ZONE_CARDS):
@@ -329,16 +406,26 @@ def _detect_top_arcade_minigame_pin(frame: np.ndarray | None) -> tuple[int, int]
     """探测电玩巨蛋城游玩区域正上方固定位置的小游戏橙黄图钉（游戏区=终极向前冲，赌场区=扑克屋！）。"""
     if not isinstance(frame, np.ndarray) or frame.size == 0:
         return None
+    fw, fh = frame_size(frame)
+    wide = is_wide_aspect(fw, fh)
+    sx = wide_x_scale(fw, fh)
     img = _normalize_frame_1280(frame)
     hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
-    x0, y0, rw, rh = (int(v) for v in ARCADE_TOP_PIN_ROI)
+    top_roi = wide_roi(ARCADE_TOP_PIN_ROI, fw, fh, anchor="center")
+    x0, y0, rw, rh = (round(v) for v in top_roi)
+    if wide:
+        x0 = max(0, x0 - 24)
+        rw = min(1280 - x0, rw + 48)
     mask = cv2.inRange(hsv[y0 : y0 + rh, x0 : x0 + rw], (14, 85, 175), (30, 255, 255))
     n, _, stats, cents = cv2.connectedComponentsWithStats(mask)
     cands: list[tuple[int, tuple[int, int]]] = []
+    min_area = round(200 * sx)
+    min_w = round(18 * sx)
     for k in range(1, n):
         area = int(stats[k, cv2.CC_STAT_AREA])
         cw, ch = int(stats[k, cv2.CC_STAT_WIDTH]), int(stats[k, cv2.CC_STAT_HEIGHT])
-        if 200 <= area <= 2600 and 18 <= cw <= 75 and 18 <= ch <= 75 and 0.6 <= cw / max(1, ch) <= 1.6:
+        cw_norm = cw / max(sx, 0.5)
+        if min_area <= area <= 2600 and min_w <= cw <= 75 and 18 <= ch <= 75 and 0.6 <= cw_norm / max(1, ch) <= 1.6:
             cands.append((area, (round(cents[k][0]) + x0, round(cents[k][1]) + y0)))
     if not cands:
         return None
@@ -385,14 +472,19 @@ def _detect_arcade_play_zone(nav: GameNavigator) -> str | None:
     zone = _arcade_zone_from_card(nav._items, nav._frame)
     if zone is not None:
         return zone
+    sw, sh = _nav_screen_size(nav)
+    card_close = wide_point(BTN_MAP_CARD_CLOSE, sw, sh, anchor="right")
     top_pin = _detect_top_arcade_minigame_pin(nav._frame)
-    if top_pin is not None:
-        nav.tap(top_pin, "识别电玩区域·顶部小游戏")
+    probe_pins: list[tuple[int, int]] = [top_pin] if top_pin is not None else []
+    if is_wide_aspect(sw, sh) and not probe_pins:
+        probe_pins = _map_fixed_pin_candidates(BTN_MAP_PIN_ARCADE_TOP, sw, sh)
+    for pin_pt in probe_pins:
+        nav.tap(pin_pt, "识别电玩区域·顶部小游戏")
         nav._sleep(0.85)
         _, items = nav.look()
         zone = _arcade_zone_from_card(items, nav._frame)
         if _is_map_card_open(nav._frame, items):
-            nav.tap(BTN_MAP_CARD_CLOSE, "关闭顶部小游戏详情卡")
+            nav.tap(card_close, "关闭顶部小游戏详情卡")
             nav._sleep(0.55)
             nav.look()
         if zone is not None:
@@ -421,7 +513,7 @@ def _detect_map_pins(
     *,
     card_open: bool = False,
 ) -> list[tuple[int, int]]:
-    """按 1280x720 地图坐标生成候选用图钉点位列表（HSV 视觉探测优先，未检出时回退标定坐标）。"""
+    """按 1280x720 地图坐标生成候选用图钉点位列表（HSV 视觉探测优先，未检出时回退标定/宽屏挖孔自适应坐标）。"""
     primary_map = {
         "high_low": BTN_MAP_PIN_HIGH_LOW,
         "arcade_lever": BTN_MAP_PIN_ARCADE_LEVER,
@@ -429,14 +521,32 @@ def _detect_map_pins(
         "claw_machine": BTN_MAP_PIN_CLAW_MACHINE,
         "fishing": BTN_MAP_PIN_LAMY_FISHING,
     }
-    primary = primary_map.get(target, BTN_MAP_PIN_LAMY_FISHING)
+    primary16 = primary_map.get(target, BTN_MAP_PIN_LAMY_FISHING)
     if not isinstance(frame, np.ndarray) or frame.size == 0:
-        return [primary]
+        return [primary16]
+
+    fw, fh = frame_size(frame)
+    wide = is_wide_aspect(fw, fh)
+    sx = wide_x_scale(fw, fh)
+    fallback_pins = _map_fixed_pin_candidates(primary16, fw, fh)
+    primary = fallback_pins[0]
+
+    def _append_fallbacks(cands: list[tuple[int, int]], limit: int) -> list[tuple[int, int]]:
+        for fb in fallback_pins:
+            if all(math.dist(fb, ex) >= 18.0 for ex in cands):
+                cands.append(fb)
+        return cands[:limit]
 
     img = _normalize_frame_1280(frame)
     hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
-    x0, y0, rw, rh = (int(v) for v in MAP_CANVAS_ROI)
+    canvas_roi = wide_roi(MAP_CANVAS_ROI, fw, fh, anchor="center")
+    x0, y0, rw, rh = (round(v) for v in canvas_roi)
+    if wide:
+        x0 = max(0, x0 - 24)
+        rw = min(1280 - x0, rw + 48)
     roi_hsv = hsv[y0 : y0 + rh, x0 : x0 + rw]
+    card_excl_x = wide_x(820.0, fw, fh, anchor="right")
+    max_fixed_out = 4 if wide else 2
 
     candidates: list[tuple[int, int]] = []
     if target == "high_low":
@@ -446,23 +556,22 @@ def _detect_map_pins(
         for k in range(1, n):
             area = int(stats[k, cv2.CC_STAT_AREA])
             cw, ch = int(stats[k, cv2.CC_STAT_WIDTH]), int(stats[k, cv2.CC_STAT_HEIGHT])
-            if 200 <= area <= 2600 and 18 <= cw <= 75 and 18 <= ch <= 75 and 0.6 <= cw / max(1, ch) <= 1.6:
+            cw_norm = cw / max(sx, 0.5)
+            if round(200 * sx) <= area <= 2600 and round(18 * sx) <= cw <= 75 and 18 <= ch <= 75 and 0.6 <= cw_norm / max(1, ch) <= 1.6:
                 pt = (round(cents[k][0]) + x0, round(cents[k][1]) + y0)
-                if card_open and pt[0] >= 820 and 110 <= pt[1] <= 600:
+                if card_open and pt[0] >= card_excl_x and 110 <= pt[1] <= 600:
                     continue
                 detected.append(pt)
-        non_top = [pt for pt in detected if not (580 <= pt[0] <= 710 and pt[1] <= 175)]
+        non_top = [pt for pt in detected if not (560 <= pt[0] <= 730 and pt[1] <= 175)]
         if non_top:
             detected = non_top
-        # 强欲之牌位于固定右侧坐标 (874, 253) 附近，直接锁定最近点位避免逐个排查
-        detected.sort(key=lambda pt: math.dist(pt, BTN_MAP_PIN_HIGH_LOW))
-        if detected and math.dist(detected[0], BTN_MAP_PIN_HIGH_LOW) <= 95.0:
-            return [detected[0]]
+        # 强欲之牌位于固定右侧坐标附近，直接锁定最近点位避免逐个排查
+        detected.sort(key=lambda pt: math.dist(pt, primary))
+        if detected and math.dist(detected[0], primary) <= 95.0:
+            return [detected[0]] if not wide else _append_fallbacks([detected[0]], max_fixed_out)
         if detected:
             candidates.append(detected[0])
-        if all(math.dist(primary, ex) >= 24.0 for ex in candidates):
-            candidates.append(primary)
-        return candidates[:2]
+        return _append_fallbacks(candidates, max_fixed_out)
     elif target in ("arcade_lever", "capsule_gacha", "claw_machine"):
         mask = cv2.inRange(roi_hsv, (92, 110, 180), (108, 255, 255))
         n, _, stats, cents = cv2.connectedComponentsWithStats(mask)
@@ -471,45 +580,44 @@ def _detect_map_pins(
         for k in range(1, n):
             area = int(stats[k, cv2.CC_STAT_AREA])
             cw, ch = int(stats[k, cv2.CC_STAT_WIDTH]), int(stats[k, cv2.CC_STAT_HEIGHT])
-            if 350 <= area <= 3200 and min_side <= cw <= 75 and min_side <= ch <= 75 and 0.7 <= cw / max(1, ch) <= 1.4:
+            cw_norm = cw / max(sx, 0.5)
+            if round(350 * sx) <= area <= 3200 and round(min_side * sx) <= cw <= 75 and min_side <= ch <= 75 and 0.7 <= cw_norm / max(1, ch) <= 1.4:
                 pt = (round(cents[k][0]) + x0, round(cents[k][1]) + y0)
-                if card_open and pt[0] >= 820 and 110 <= pt[1] <= 600:
+                if card_open and pt[0] >= card_excl_x and 110 <= pt[1] <= 600:
                     continue
                 sized_pins.append((area, cw, ch, pt))
         if target == "arcade_lever":
-            sized_pins.sort(key=lambda item: math.dist(item[3], BTN_MAP_PIN_ARCADE_LEVER))
-            if sized_pins and math.dist(sized_pins[0][3], BTN_MAP_PIN_ARCADE_LEVER) <= 85.0:
-                return [sized_pins[0][3]]
+            sized_pins.sort(key=lambda item: math.dist(item[3], primary))
+            if sized_pins and math.dist(sized_pins[0][3], primary) <= 85.0:
+                return [sized_pins[0][3]] if not wide else _append_fallbacks([sized_pins[0][3]], max_fixed_out)
             if sized_pins:
                 candidates.append(sized_pins[0][3])
-            if all(math.dist(primary, ex) >= 24.0 for ex in candidates):
-                candidates.append(primary)
-            return candidates[:2]
+            return _append_fallbacks(candidates, max_fixed_out)
         if target == "capsule_gacha":
-            # 扭蛋明猩是大图标地标且位于固定位置 (536, 441)，直接点击大图标不再遍历普通小蓝格
+            # 扭蛋明猩是大图标地标且位于固定位置，直接点击大图标不再遍历普通小蓝格
+            large_area = round(1150 * sx)
+            large_w = round(46 * sx)
             sized_pins.sort(
                 key=lambda item: (
-                    0 if (item[0] >= 1150 and item[1] >= 46 and item[2] >= 46) else 1,
-                    math.dist(item[3], BTN_MAP_PIN_CAPSULE_GACHA),
+                    0 if (item[0] >= large_area and item[1] >= large_w and item[2] >= 46) else 1,
+                    math.dist(item[3], primary),
                 )
             )
             if sized_pins:
                 top_area, top_w, top_h, top_pt = sized_pins[0]
-                is_large = top_area >= 1150 and top_w >= 46 and top_h >= 46
-                if is_large and math.dist(top_pt, BTN_MAP_PIN_CAPSULE_GACHA) <= 85.0:
-                    return [top_pt]
+                is_large = top_area >= large_area and top_w >= large_w and top_h >= 46
+                if is_large and math.dist(top_pt, primary) <= 85.0:
+                    return [top_pt] if not wide else _append_fallbacks([top_pt], max_fixed_out)
                 candidates.append(top_pt)
-            if all(math.dist(primary, ex) >= 24.0 for ex in candidates):
-                candidates.append(primary)
-            return candidates[:2]
-        sized_pins.sort(key=lambda item: math.dist(item[3], BTN_MAP_PIN_CLAW_MACHINE))
-        if sized_pins and math.dist(sized_pins[0][3], BTN_MAP_PIN_CLAW_MACHINE) <= 70.0:
-            return [sized_pins[0][3]]
-        candidates.append(primary)
-        if sized_pins and math.dist(sized_pins[0][3], BTN_MAP_PIN_CLAW_MACHINE) <= 140.0:
-            if math.dist(sized_pins[0][3], primary) >= 24.0:
+            return _append_fallbacks(candidates, max_fixed_out)
+        sized_pins.sort(key=lambda item: math.dist(item[3], primary))
+        if sized_pins and math.dist(sized_pins[0][3], primary) <= 70.0:
+            return [sized_pins[0][3]] if not wide else _append_fallbacks([sized_pins[0][3]], max_fixed_out)
+        candidates = _append_fallbacks([], max_fixed_out)
+        if sized_pins and math.dist(sized_pins[0][3], primary) <= 140.0:
+            if all(math.dist(sized_pins[0][3], ex) >= 24.0 for ex in candidates):
                 candidates.append(sized_pins[0][3])
-        return candidates[:2]
+        return candidates[:max_fixed_out]
     else:
         mask = cv2.inRange(roi_hsv, (92, 110, 180), (108, 255, 255))
         n, _, stats, cents = cv2.connectedComponentsWithStats(mask)
@@ -517,17 +625,19 @@ def _detect_map_pins(
         for k in range(1, n):
             area = int(stats[k, cv2.CC_STAT_AREA])
             cw, ch = int(stats[k, cv2.CC_STAT_WIDTH]), int(stats[k, cv2.CC_STAT_HEIGHT])
-            if 350 <= area <= 3000 and 30 <= cw <= 75 and 30 <= ch <= 75 and 0.7 <= cw / max(1, ch) <= 1.4:
+            cw_norm = cw / max(sx, 0.5)
+            if round(350 * sx) <= area <= 3000 and round(30 * sx) <= cw <= 75 and 30 <= ch <= 75 and 0.7 <= cw_norm / max(1, ch) <= 1.4:
                 pt = (round(cents[k][0]) + x0, round(cents[k][1]) + y0)
-                if card_open and pt[0] >= 820 and 110 <= pt[1] <= 600:
+                if card_open and pt[0] >= card_excl_x and 110 <= pt[1] <= 600:
                     continue
                 scored.append((_fishhook_score(img, pt[0], pt[1], cw), pt))
         # 优先尝试鱼钩特征分 >= 0.72 的真实钓场图钉（靠左的雪堡优先于右侧 Kobo/南侧点位）；
         # 若玩家当前已站在雪堡旁导致玩家指针遮挡鱼钩图标，则在真实鱼钩之后优先尝试 (443, 401) 附近点位。
+        alt_lamy = _map_fixed_pin_candidates((443, 401), fw, fh)[0]
         scored.sort(
             key=lambda item: (
                 0 if item[0] >= 0.72 else 1,
-                item[1][0] if item[0] >= 0.72 else round(math.dist(item[1], (443, 401))),
+                item[1][0] if item[0] >= 0.72 else round(math.dist(item[1], alt_lamy)),
             )
         )
         detected = [pt for _, pt in scored]
@@ -536,8 +646,9 @@ def _detect_map_pins(
         if all(math.dist(pt, ex) >= 24.0 for ex in candidates):
             candidates.append(pt)
     if not candidates or (len(candidates) == 1 and target == "high_low" and math.dist(candidates[0], primary) >= 24.0):
-        if all(math.dist(primary, ex) >= 24.0 for ex in candidates):
-            candidates.append(primary)
+        for fb in fallback_pins:
+            if all(math.dist(fb, ex) >= 24.0 for ex in candidates):
+                candidates.append(fb)
     elif not detected:
         candidates.append(primary)
     return candidates or [primary]
@@ -639,7 +750,8 @@ def _is_in_fishing(
 
 
 def _tap_map_move(nav: GameNavigator, items: list[Any]) -> None:
-    move_pt = _find_move_button(nav._frame, items) or BTN_MAP_MOVE
+    sw, sh = _nav_screen_size(nav)
+    move_pt = _find_move_button(nav._frame, items) or wide_point(BTN_MAP_MOVE, sw, sh, anchor="right")
     nav.tap(move_pt, "地图·移动")
     nav._sleep(0.8)
 
@@ -670,14 +782,19 @@ def _shift_pin(pt: tuple[int, int], dx: int, dy: int) -> tuple[int, int]:
     return (pt[0] + dx, pt[1] + dy)
 
 
-def _pin_in_canvas(pt: tuple[int, int]) -> bool:
-    x0, y0, rw, rh = (int(v) for v in MAP_CANVAS_ROI)
+def _pin_in_canvas(pt: tuple[int, int], frame: np.ndarray | None = None) -> bool:
+    fw, fh = frame_size(frame)
+    x0, y0, rw, rh = (round(v) for v in wide_roi(MAP_CANVAS_ROI, fw, fh, anchor="center"))
+    if is_wide_aspect(fw, fh):
+        x0 = max(0, x0 - 24)
+        rw = min(1280 - x0, rw + 48)
     return x0 <= pt[0] <= x0 + rw and y0 <= pt[1] <= y0 + rh
 
 
 def _zoom_map_overview(nav: GameNavigator) -> None:
     """将地图右下角缩放滑条拉至最左端，避免跨区前残留缩放/偏移把点位挤出视野。"""
-    nav.tap(BTN_MAP_ZOOM_MIN, "缩放地图总览")
+    sw, sh = _nav_screen_size(nav)
+    nav.tap(_map_zoom_min_btn(sw, sh), "缩放地图总览")
     nav._sleep(0.65)
     grab_fn = getattr(nav.source, "grab", None)
     if callable(grab_fn):
@@ -691,16 +808,19 @@ def _zoom_map_overview(nav: GameNavigator) -> None:
 
 def _try_visible_map_pins(nav: GameNavigator, target: str) -> tuple[bool, tuple[int, int] | None]:
     """逐个点击当前地图视野内的候选图钉（自动补偿开卡造成的平移）；找到精确目标并点击移动时返回 ``(True, None)``。"""
+    sw, sh = _nav_screen_size(nav)
+    wide = is_wide_aspect(sw, sh)
+    card_close = wide_point(BTN_MAP_CARD_CLOSE, sw, sh, anchor="right")
     fallback_pin: tuple[int, int] | None = None
     card_open = _is_map_card_open(nav._frame, nav._items)
     remaining = list(_detect_map_pins(nav._frame, target, card_open=card_open))
     tries = 0
-    max_tries = 2 if target in _FIXED_ARCADE_TARGETS else 6
+    max_tries = (4 if wide else 2) if target in _FIXED_ARCADE_TARGETS else 6
     while remaining and tries < max_tries:
         if nav.stop.is_set():
             return True, None
         pt = remaining.pop(0)
-        if tries > 0 and not _pin_in_canvas(pt):
+        if tries > 0 and not _pin_in_canvas(pt, nav._frame):
             continue
         tries += 1
         before_frame = (
@@ -718,7 +838,7 @@ def _try_visible_map_pins(nav: GameNavigator, target: str) -> tuple[bool, tuple[
         if fallback and fallback_pin is None:
             fallback_pin = pt
         if _is_map_card_open(nav._frame, items):
-            nav.tap(BTN_MAP_CARD_CLOSE, "关闭非目标点位卡")
+            nav.tap(card_close, "关闭非目标点位卡")
             nav._sleep(0.55)
             _, _ = nav.look()
             dx, dy = _estimate_map_pan_shift(before_frame, nav._frame)
@@ -732,10 +852,13 @@ def _try_visible_map_pins(nav: GameNavigator, target: str) -> tuple[bool, tuple[
 
 def _navigate_via_map(nav: GameNavigator, target: str, *, allow_zone_switch: bool = True) -> None:
     """打开公园 MAP，切到目标区域/楼层，选择目标点位并点击「移动」；电玩巨蛋城游玩区域不匹配时自动经「切换操纵杆」切换。"""
+    sw, sh = _nav_screen_size(nav)
     is_arcade = target in _FIXED_ARCADE_TARGETS
     title_kw = _MAP_ARCADE_KEYWORDS if is_arcade else _MAP_BAY_KEYWORDS
-    area_tab = BTN_MAP_TAB_ARCADE if is_arcade else BTN_MAP_TAB_BAY
+    area_tab = _map_area_tab_btn(is_arcade, sw, sh)
     area_name = "电玩巨蛋城" if is_arcade else "汽水泡泡海湾"
+    card_close = wide_point(BTN_MAP_CARD_CLOSE, sw, sh, anchor="right")
+    floor_roi = _map_floor_roi(sw, sh)
 
     screen, items = nav.look()
     if screen is not Screen.MAP:
@@ -760,7 +883,8 @@ def _navigate_via_map(nav: GameNavigator, target: str, *, allow_zone_switch: boo
             if any(in_roi(it, (280, 550, 740, 145)) for it in items) and not has_confirm(items):
                 nav.tap(BTN_PARK_DIALOG, "推进乐园对话")
                 nav._sleep(0.6)
-            nav.tap(BTN_HOME_MAP, "打开地图(MAP)")
+            sw, sh = _nav_screen_size(nav)
+            nav.tap(_map_home_btn(sw, sh), "打开地图(MAP)")
             nav._sleep(1.0)
             screen, items = nav.look()
             if screen is Screen.MAP:
@@ -769,13 +893,18 @@ def _navigate_via_map(nav: GameNavigator, target: str, *, allow_zone_switch: boo
         if not opened:
             raise SetupError("未能打开乐园地图（MAP），请手动前往后重试")
 
+    sw, sh = _nav_screen_size(nav)
+    area_tab = _map_area_tab_btn(is_arcade, sw, sh)
+    card_close = wide_point(BTN_MAP_CARD_CLOSE, sw, sh, anchor="right")
+    floor_roi = _map_floor_roi(sw, sh)
+
     exact, _ = _card_matches_target(items, target, nav._frame)
     if exact:
         _tap_map_move(nav, items)
         return
 
     if _is_map_card_open(nav._frame, items):
-        nav.tap(BTN_MAP_CARD_CLOSE, "关闭当前地图详情卡")
+        nav.tap(card_close, "关闭当前地图详情卡")
         nav._sleep(0.55)
         _, items = nav.look()
 
@@ -790,13 +919,13 @@ def _navigate_via_map(nav: GameNavigator, target: str, *, allow_zone_switch: boo
 
     # 2. 电玩巨蛋城需确保处于对应分页（「大厅」→ 切换操纵杆；「游玩区域」→ 猜高低 / 扭蛋明猩）
     if target == "arcade_lever":
-        lobby_tab = find(items, "大厅", MAP_FLOOR_ROI)
-        nav.tap(center(lobby_tab) if lobby_tab is not None else BTN_MAP_FLOOR_LOBBY, "切换大厅")
+        lobby_tab = find(items, "大厅", floor_roi)
+        nav.tap(center(lobby_tab) if lobby_tab is not None else _map_floor_btn(True, sw, sh), "切换大厅")
         nav._sleep(0.8)
         _, items = nav.look()
     elif target in ("high_low", "capsule_gacha", "claw_machine"):
-        play_tab = find(items, "游玩区域", MAP_FLOOR_ROI)
-        nav.tap(center(play_tab) if play_tab is not None else BTN_MAP_FLOOR_PLAY, "切换游玩区域")
+        play_tab = find(items, "游玩区域", floor_roi)
+        nav.tap(center(play_tab) if play_tab is not None else _map_floor_btn(False, sw, sh), "切换游玩区域")
         nav._sleep(0.8)
         _, items = nav.look()
 
@@ -872,12 +1001,18 @@ def _navigate_via_map(nav: GameNavigator, target: str, *, allow_zone_switch: boo
     raise SetupError(f"在「{area_name}」地图上未找到「{target_label}」点位与「移动」按钮")
 
 
-def _find_park_pill(items: list[Any], keywords: tuple[str, ...]) -> Any | None:
-    """在 3D 乐园右侧交互气泡区查找优先级最高的目标交互按钮（排除 HUD 与播报）。"""
+def _find_park_pill(
+    items: list[Any],
+    keywords: tuple[str, ...],
+    frame: np.ndarray | None = None,
+) -> Any | None:
+    """在 3D 乐园右侧交互气泡区查找优先级最高的目标交互按钮（排除 HUD 与播报，兼容 16:9 与宽屏右锚）。"""
+    fw, fh = frame_size(frame)
+    interact_roi = _map_park_interact_roi(fw, fh)
     best_pill = None
     best_pri = 999
     for it in items:
-        if not in_roi(it, PARK_INTERACT_ROI):
+        if not in_roi(it, interact_roi):
             continue
         txt = _compact(it.text).lower()
         max_len = 18 if txt.isascii() else 10
@@ -952,9 +1087,10 @@ def toggle_arcade_play_area(
             return False
 
         # 实机点击「切换操纵杆」后会弹出两个右侧气泡：「切换为赌场区 / 切换为游戏区」与「不进行更改」
-        casino_pill = _find_park_pill(items, _LEVER_CASINO_CHOICE)
-        game_pill = _find_park_pill(items, _LEVER_GAME_CHOICE)
-        cancel_pill = _find_park_pill(items, _LEVER_CANCEL_CHOICE)
+        nav_frame = getattr(nav, "_frame", None)
+        casino_pill = _find_park_pill(items, _LEVER_CASINO_CHOICE, nav_frame)
+        game_pill = _find_park_pill(items, _LEVER_GAME_CHOICE, nav_frame)
+        cancel_pill = _find_park_pill(items, _LEVER_CANCEL_CHOICE, nav_frame)
         if casino_pill is not None or game_pill is not None:
             want_pill = None
             already_ok = False
@@ -1023,7 +1159,7 @@ def toggle_arcade_play_area(
                     return True
                 nav._sleep(1.0)
                 continue
-            pill = _find_park_pill(items, _ARCADE_LEVER_PILLS)
+            pill = _find_park_pill(items, _ARCADE_LEVER_PILLS, getattr(nav, "_frame", None))
             if pill is not None and not opened_menu:
                 px = max(950, round(center(pill)[0]))
                 py = round(center(pill)[1])
@@ -1295,7 +1431,7 @@ def run_arcade_capsule_gacha(
                 continue
 
             # 3D 乐园主界面：确认抽选后会先在 3D 画面播放约 8 秒转蛋动画（顶栏仍在但交互气泡消失），需耐心等待「获得奖励」弹窗
-            pill = _find_park_pill(items, _CAPSULE_GACHA_PILLS)
+            pill = _find_park_pill(items, _CAPSULE_GACHA_PILLS, getattr(nav, "_frame", None))
             valid_pill = pill is not None and "切换" not in _compact(pill.text)
             if pending_draw:
                 wait_elapsed = time.monotonic() - pending_since
@@ -1405,7 +1541,8 @@ def run_arcade_capsule_gacha(
             idle_limit = 8 if draws > 0 else 3
             if idle_home >= idle_limit:
                 if draws == 0 and not exhausted:
-                    right_txts = [it.text.strip() for it in items if in_roi(it, PARK_INTERACT_ROI) and it.text.strip()]
+                    interact_roi = _map_park_interact_roi(*_nav_screen_size(nav))
+                    right_txts = [it.text.strip() for it in items if in_roi(it, interact_roi) and it.text.strip()]
                     logger.warning(
                         "扭蛋明猩：走位 %d 步后仍未检测到「旋转操纵杆」（可能机台被占用或同区传送视角偏转，右侧文字=%s），跳过本次抽奖",
                         walk_steps,
@@ -1494,12 +1631,13 @@ def _enter_minigame_from_park(
             nav._sleep(0.75)
             continue
 
-        if screen is Screen.HOME or (tapped_interact and home_icon(items)):
+        if screen is Screen.HOME or (tapped_interact and home_icon(items, frame=nav._frame)):
             # 在右侧寻找小游戏交互气泡（排除园区播报 / HUD 按钮）
+            interact_roi = _map_park_interact_roi(*_nav_screen_size(nav))
             best_pill = None
             best_pri = 99
             for it in items:
-                if not in_roi(it, PARK_INTERACT_ROI):
+                if not in_roi(it, interact_roi):
                     continue
                 txt = _compact(it.text).lower()
                 if not txt or any(bad in txt for bad in ("播报", "菜单", "活动", "演出", "扭蛋", "任务", "成就", "持有")):

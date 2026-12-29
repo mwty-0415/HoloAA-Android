@@ -269,7 +269,7 @@ class TestAndroidM1EntryAndProject(unittest.TestCase):
             run_kw = captured_run_kwargs[0]
             self.assertAlmostEqual(float(run_kw["guard_lost_s"]), 3.5, places=6)
             self.assertIs(run_kw["raise_visual_priority"], False)
-            self.assertAlmostEqual(float(run_kw["post_lock_yield_s"]), 0.004, places=6)
+            self.assertAlmostEqual(float(run_kw["post_lock_yield_s"]), 0.016, places=6)
             self.assertIs(run_kw["disable_gc"], True)
 
             # 校验关键日志均已实时回调（含退出原因与 4/10 总动作进度）
@@ -1410,7 +1410,7 @@ class TestAndroidM1EntryAndProject(unittest.TestCase):
                 self.assertEqual(prio_entered["count"], 0, "android_local 不得进入外层 raised_thread_priority()")
                 self.assertGreaterEqual(float(kw["guard_lost_s"]), 3.5)
                 self.assertIs(kw["raise_visual_priority"], False)
-                self.assertAlmostEqual(float(kw["post_lock_yield_s"]), 0.004, places=6)
+                self.assertAlmostEqual(float(kw["post_lock_yield_s"]), 0.016, places=6)
                 self.assertIs(kw["disable_gc"], True)
             else:
                 self.assertEqual(prio_entered["count"], 1, "PC 端必须保留外层 raised_thread_priority()")
@@ -1823,6 +1823,7 @@ class TestAndroidM1EntryAndProject(unittest.TestCase):
                 self.assertEqual(rcfg.game.play_method, "chart")
                 self.assertEqual(rcfg.play.mode, "chart")
                 self.assertFalse(rcfg.loop.auto_live)
+                self.assertFalse(rcfg.loop.multi_reselect_leader)
                 self.assertTrue(rcfg.loop.clear_boost)
                 self.assertTrue(rcfg.game.lb_auto)
                 self.assertEqual(rcfg.loop.runs, 3)

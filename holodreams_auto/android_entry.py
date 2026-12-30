@@ -22,6 +22,7 @@ import os
 import sys
 import threading
 import time
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -60,6 +61,13 @@ from .player.chart_player import ChartPlayer
 from .player.guard import MATCH_THRESHOLD, life_fill, load_template, pause_match
 from .player.session import PlaySession
 from .player.vision import VisionPlayer
+from .profiles import (
+    DEFAULT_PROFILE_ID,
+    ProfileEntry,
+    ProfileError,
+    ProfileManager,
+    is_valid_profile_id,
+)
 from .records import RecordStore
 from .runner import Runner
 
@@ -71,9 +79,25 @@ _VALID_PLAY_METHODS = frozenset(("chart", "vision", "auto_ticket"))
 _VALID_STANDALONE_PLAY_METHODS = frozenset(("chart", "vision"))
 _VALID_SONG_MODES = frozenset(("current", "random", "list"))
 _VALID_AUTO_MODES = frozenset(
-    ("solo", "clear_boost", "clear_solo", "target_score", "ap_s", "daily", "multi_grade", "multi_party")
+    (
+        "solo",
+        "clear_boost",
+        "clear_solo",
+        "target_score",
+        "ap_s",
+        "daily",
+        "multi_grade",
+        "multi_party",
+        "fishing",
+        "high_low",
+        "puka_fight",
+        "start_game",
+    )
 )
 _VALID_QUEUE_MODES = frozenset((*_VALID_AUTO_MODES, "board", "standalone"))
+_VALID_HIGH_LOW_STRATEGIES = frozenset(("aggressive", "balanced", "conservative", "legacy", "phased"))
+_VALID_PUKA_DIFFICULTIES = frozenset(("auto", "easy", "normal", "hard"))
+_VALID_PUKA_BOARD_SIZES = frozenset(("auto", "3x4", "4x4"))
 _VALID_AP_S_TARGETS = frozenset(("both", "ap", "s"))
 _VALID_NOTIFY_CHANNELS = frozenset(("", "ntfy", "serverchan", "bark", "webhook"))
 _FATAL_ANDROID_ERROR_TOKENS = (
@@ -92,6 +116,8 @@ _FATAL_ANDROID_ERROR_TOKENS = (
 _STATE_LOCK = threading.RLock()
 _files_dir: Path | None = None
 _config_path: Path | None = None
+_ui_state_file_path: Path | None = None
+_active_profile_id: str = DEFAULT_PROFILE_ID
 _charts_dir: Path | None = None
 _debug_dir: Path | None = None
 _cfg: Config = Config()
@@ -295,11 +321,298 @@ def _board_report_path() -> Path:
     return _data_dir() / "board_audit_report.json"
 
 
+class _AndroidProfileManager(ProfileManager):
+    """移动端多配置方案管理器：自定义方案隔离在 ``<files_dir>/profiles/<id>/{config.yaml, android_ui_state.json, records.jsonl}``。"""
+
+    def _paths_for(self, profile_id: str) -> tuple[Path, Path]:
+        if profile_id == DEFAULT_PROFILE_ID:
+            return self.default_config_path, self.default_gui_state_path
+        folder = self._safe_profile_dir(profile_id)
+        return folder / "config.yaml", folder / "android_ui_state.json"
+
+
+def _profile_manager() -> _AndroidProfileManager:
+    with _STATE_LOCK:
+        root = _files_dir if _files_dir is not None else _data_dir().parent
+    return _AndroidProfileManager(
+        default_config_path=root / "config.yaml",
+        default_gui_state_path=root / "android_ui_state.json",
+        index_path=root / "profiles.json",
+        profiles_dir=root / "profiles",
+    )
+
+
+def _active_records_dir() -> Path:
+    with _STATE_LOCK:
+        pid = _active_profile_id
+        root = _files_dir
+    if pid != DEFAULT_PROFILE_ID and root is not None:
+        return _profile_manager()._safe_profile_dir(pid)
+    return _data_dir()
+
+
 def _ui_state_path() -> Path:
     with _STATE_LOCK:
+        if _ui_state_file_path is not None:
+            return _ui_state_file_path.resolve()
         if _files_dir is not None:
             return (_files_dir / "android_ui_state.json").resolve()
     return (_data_dir().parent / "android_ui_state.json").resolve()
+
+
+def _serialize_profile_entry(entry: ProfileEntry, active_id: str) -> dict[str, Any]:
+    return {
+        "id": entry.id,
+        "name": entry.name,
+        "is_default": entry.is_default,
+        "active": entry.id == active_id,
+    }
+
+
+def _load_profile_into_runtime_locked(entry: ProfileEntry) -> dict[str, Any]:
+    """在持 ``_STATE_LOCK`` 下将指定配置方案加载为当前活跃方案。"""
+    global _active_profile_id, _config_path, _ui_state_file_path, _cfg
+    global _current_offset_ms, _current_note_speed
+
+    charts_dir = _charts_dir or (_data_dir() / "charts")
+    entry.config_path.parent.mkdir(parents=True, exist_ok=True)
+    entry.gui_state_path.parent.mkdir(parents=True, exist_ok=True)
+
+    if entry.config_path.is_file():
+        cfg = load_config(entry.config_path)
+    else:
+        cfg = Config()
+        cfg.device.backend = "android_local"
+        cfg.play.mode = "chart"
+        cfg.play.chart_offset_ms = -20.0
+        cfg.game.play_method = "chart"
+        cfg.game.note_speed = 10.0
+
+    cfg.device.backend = "android_local"
+    cfg.play.chart_cache_dir = str(charts_dir)
+
+    ui_state: dict[str, Any] = {}
+    if entry.gui_state_path.is_file():
+        try:
+            parsed_ui = json.loads(entry.gui_state_path.read_text(encoding="utf-8"))
+            if isinstance(parsed_ui, dict):
+                ui_state = parsed_ui
+                _apply_notify_dict(cfg, parsed_ui)
+        except Exception as exc:
+            logger.debug("读取方案 UI 状态通知配置失败（已忽略）：%s", exc)
+
+    sync_config_aliases(cfg)
+    _active_profile_id = entry.id
+    _config_path = entry.config_path
+    _ui_state_file_path = entry.gui_state_path
+    _cfg = cfg
+    _current_offset_ms = float(cfg.play.chart_offset_ms)
+    _current_note_speed = float(cfg.game.note_speed)
+    _persist_config_locked()
+    return ui_state
+
+
+def get_play_records(limit: int = 50) -> str:
+    """查询当前配置方案的本地演奏记录统计与最新 ``limit`` 条明细（时间倒序），返回 JSON。"""
+    max_items = max(1, int(limit or 50))
+    try:
+        store = RecordStore(str(_active_records_dir()))
+        all_recs = store.history(limit=None)
+        total_plays = len(all_recs)
+        ap_count = sum(1 for r in all_recs if r.is_ap)
+        ap_rate = round((ap_count / total_plays) * 100.0, 2) if total_plays > 0 else 0.0
+        scores = [int(r.score) for r in all_recs if r.score is not None and int(r.score) > 0]
+        avg_score = round(sum(scores) / len(scores)) if scores else 0
+        best_score = max(scores) if scores else 0
+
+        items: list[dict[str, Any]] = []
+        for r in reversed(all_recs[-max_items:]):
+            ts_str = r.timestamp or (
+                datetime.fromtimestamp(r.ts).isoformat(timespec="seconds") if r.ts else ""
+            )
+            items.append(
+                {
+                    "ts": ts_str,
+                    "title": r.title or r.song_title or "未知曲目",
+                    "difficulty": str(r.difficulty or "expert"),
+                    "method": str(r.method or "vision"),
+                    "score": r.score,
+                    "perfect": int(r.counts_dict.get("perfect", 0)),
+                    "great": int(r.counts_dict.get("great", 0)),
+                    "good": int(r.counts_dict.get("good", 0)),
+                    "bad": int(r.counts_dict.get("bad", 0)),
+                    "miss": int(r.counts_dict.get("miss", 0)),
+                    "is_ap": bool(r.is_ap),
+                    "live_mode": str(r.live_mode or "solo"),
+                    "offset_ms": float(r.offset_ms),
+                    "max_late_ms": float(r.max_late_ms),
+                }
+            )
+        return json.dumps(
+            {
+                "ok": True,
+                "total_plays": total_plays,
+                "ap_count": ap_count,
+                "ap_rate": ap_rate,
+                "avg_score": avg_score,
+                "best_score": best_score,
+                "items": items,
+            },
+            ensure_ascii=False,
+        )
+    except Exception as exc:
+        return json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False)
+
+
+def clear_play_records() -> str:
+    """清空当前配置方案的 ``records.jsonl`` 演奏记录，返回 JSON。"""
+    try:
+        store = RecordStore(str(_active_records_dir()))
+        rec_path = store.records_path
+        cleared = 0
+        if rec_path.is_file():
+            try:
+                cleared = sum(1 for ln in rec_path.read_text(encoding="utf-8").splitlines() if ln.strip())
+            except OSError:
+                cleared = 0
+            rec_path.unlink()
+        return json.dumps({"ok": True, "cleared": cleared, "path": str(rec_path)}, ensure_ascii=False)
+    except Exception as exc:
+        return json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False)
+
+
+def list_profiles() -> str:
+    """列出移动端全部配置方案及当前激活方案，返回 JSON。"""
+    try:
+        pm = _profile_manager()
+        active = pm.active_profile()
+        entries = pm.list_profiles()
+        return json.dumps(
+            {
+                "ok": True,
+                "active_id": active.id,
+                "profiles": [_serialize_profile_entry(e, active.id) for e in entries],
+            },
+            ensure_ascii=False,
+        )
+    except Exception as exc:
+        return json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False)
+
+
+def create_profile(name: str) -> str:
+    """新建自定义配置方案（复制当前活跃方案配置，独立目录隔离），返回 JSON。"""
+    try:
+        with _STATE_LOCK:
+            _persist_config_locked()
+            cur_id = _active_profile_id
+            pm = _profile_manager()
+            entry = pm.create_profile(name, copy_from=cur_id, activate=False)
+            active = pm.active_profile()
+            entries = pm.list_profiles()
+        return json.dumps(
+            {
+                "ok": True,
+                "active_id": active.id,
+                "profile": _serialize_profile_entry(entry, active.id),
+                "profiles": [_serialize_profile_entry(e, active.id) for e in entries],
+            },
+            ensure_ascii=False,
+        )
+    except ProfileError as exc:
+        return json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False)
+    except Exception as exc:
+        return json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False)
+
+
+def switch_profile(profile_id: str) -> str:
+    """切换当前活跃配置方案并热重载 ``config.yaml`` 与 ``android_ui_state.json``，返回 JSON。"""
+    pid = str(profile_id or "").strip()
+    if not is_valid_profile_id(pid):
+        return json.dumps({"ok": False, "error": f"非法的配置方案 ID：{profile_id!r}"}, ensure_ascii=False)
+    try:
+        with _STATE_LOCK:
+            if _running and _worker_thread is not None and _worker_thread.is_alive():
+                return json.dumps({"ok": False, "error": "任务运行中不可切换配置方案，请先停止"}, ensure_ascii=False)
+            pm = _profile_manager()
+            if pm.get_profile(pid) is None:
+                return json.dumps({"ok": False, "error": f"未找到配置方案：{pid!r}"}, ensure_ascii=False)
+            entry = pm.set_active(pid)
+            ui_state = _load_profile_into_runtime_locked(entry)
+            entries = pm.list_profiles()
+            off_now = _current_offset_ms
+            spd_now = _current_note_speed
+        return json.dumps(
+            {
+                "ok": True,
+                "active_id": entry.id,
+                "profile": _serialize_profile_entry(entry, entry.id),
+                "profiles": [_serialize_profile_entry(e, entry.id) for e in entries],
+                "offset_ms": off_now,
+                "note_speed": spd_now,
+                "ui_state": ui_state,
+            },
+            ensure_ascii=False,
+        )
+    except ProfileError as exc:
+        return json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False)
+    except Exception as exc:
+        return json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False)
+
+
+def rename_profile(profile_id: str, new_name: str) -> str:
+    """重命名指定配置方案，返回 JSON。"""
+    pid = str(profile_id or "").strip()
+    if not is_valid_profile_id(pid):
+        return json.dumps({"ok": False, "error": f"非法的配置方案 ID：{profile_id!r}"}, ensure_ascii=False)
+    try:
+        with _STATE_LOCK:
+            pm = _profile_manager()
+            entry = pm.rename_profile(pid, new_name)
+            active = pm.active_profile()
+            entries = pm.list_profiles()
+        return json.dumps(
+            {
+                "ok": True,
+                "active_id": active.id,
+                "profile": _serialize_profile_entry(entry, active.id),
+                "profiles": [_serialize_profile_entry(e, active.id) for e in entries],
+            },
+            ensure_ascii=False,
+        )
+    except ProfileError as exc:
+        return json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False)
+    except Exception as exc:
+        return json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False)
+
+
+def delete_profile(profile_id: str) -> str:
+    """删除自定义配置方案及其独立文件（拒绝删除 ``default`` 与非法路径 ID），返回 JSON。"""
+    pid = str(profile_id or "").strip()
+    if not is_valid_profile_id(pid):
+        return json.dumps({"ok": False, "error": f"非法的配置方案 ID：{profile_id!r}"}, ensure_ascii=False)
+    try:
+        with _STATE_LOCK:
+            if _running and _worker_thread is not None and _worker_thread.is_alive():
+                return json.dumps({"ok": False, "error": "任务运行中不可删除配置方案，请先停止"}, ensure_ascii=False)
+            pm = _profile_manager()
+            was_active = _active_profile_id == pid
+            new_active = pm.delete_profile(pid)
+            if was_active or new_active.id != _active_profile_id:
+                _load_profile_into_runtime_locked(new_active)
+            entries = pm.list_profiles()
+        return json.dumps(
+            {
+                "ok": True,
+                "deleted_id": pid,
+                "active_id": new_active.id,
+                "profiles": [_serialize_profile_entry(e, new_active.id) for e in entries],
+            },
+            ensure_ascii=False,
+        )
+    except ProfileError as exc:
+        return json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False)
+    except Exception as exc:
+        return json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False)
 
 
 def _resolve_debug_dir() -> Path:
@@ -620,35 +933,12 @@ def init_runtime(files_dir: str, host: Any, debug_dir: str | None = None) -> str
     with _STATE_LOCK:
         _files_dir = root
         _charts_dir = charts_dir
-        _config_path = config_path
         _debug_dir = resolved_debug_dir
         _override_info = override
 
-        if config_path.is_file():
-            cfg = load_config(config_path)
-        else:
-            cfg = Config()
-            cfg.device.backend = "android_local"
-            cfg.play.mode = "chart"
-            cfg.play.chart_offset_ms = -20.0
-            cfg.game.play_method = "chart"
-            cfg.game.note_speed = 10.0
-
-        cfg.device.backend = "android_local"
-        cfg.play.chart_cache_dir = str(charts_dir)
-        ui_state_file = root / "android_ui_state.json"
-        if ui_state_file.is_file():
-            try:
-                saved_ui = json.loads(ui_state_file.read_text(encoding="utf-8"))
-                if isinstance(saved_ui, dict):
-                    _apply_notify_dict(cfg, saved_ui)
-            except Exception as exc:
-                logger.debug("初始化读取 android_ui_state.json 通知配置失败（已忽略）：%s", exc)
-        sync_config_aliases(cfg)
-        _cfg = cfg
-        _current_offset_ms = float(cfg.play.chart_offset_ms)
-        _current_note_speed = float(cfg.game.note_speed)
-        _persist_config_locked()
+        pm = _profile_manager()
+        active_entry = pm.active_profile()
+        _load_profile_into_runtime_locked(active_entry)
         _set_last_message("运行时已初始化")
 
         ocr_ready = _query_host_ocr_ready(adapted_host)
@@ -658,7 +948,9 @@ def init_runtime(files_dir: str, host: Any, debug_dir: str | None = None) -> str
                 "files_dir": str(root),
                 "charts_dir": str(charts_dir),
                 "debug_dir": str(resolved_debug_dir),
-                "config_path": str(config_path),
+                "config_path": str(_config_path),
+                "active_profile_id": active_entry.id,
+                "active_profile_name": active_entry.name,
                 "offset_ms": _current_offset_ms,
                 "note_speed": _current_note_speed,
                 "ocr_ready": ocr_ready,
@@ -915,6 +1207,7 @@ def _prepare_auto_step_spec(
         base_cfg = copy.deepcopy(_cfg)
         charts_dir = _charts_dir or Path(_cfg.play.chart_cache_dir)
         data_dir = _data_dir()
+        records_dir = _active_records_dir()
 
     off_val = float(merged["offset_ms"]) if merged.get("offset_ms") is not None else float(base_offset)
     spd_val = max(
@@ -941,6 +1234,52 @@ def _prepare_auto_step_spec(
     diff_val = str(merged.get("difficulty", base_diff) or base_diff).strip().lower()
     if mode in ("solo", "target_score", "clear_boost", "clear_solo", "multi_grade", "multi_party") and diff_val not in _VALID_DIFFICULTIES:
         raise ValueError(f"不支持的难度：{diff_val!r}")
+
+    minigame_opts: dict[str, Any] = {}
+    if mode == "fishing":
+        minigame_opts = {
+            "target_catches": max(0, int(merged.get("target_catches", 0) or 0)),
+            "target_streak": max(0, int(merged.get("target_streak", 0) or 0)),
+            "max_seconds": max(0.0, float(merged.get("max_seconds", 0.0) or 0.0)),
+            "once": _parse_bool(merged.get("once"), False),
+            "auto_nav": _parse_bool(merged.get("auto_nav"), True),
+            "lead": max(0.0, min(0.8, float(merged.get("lead", 0.20) if merged.get("lead") is not None else 0.20))),
+            "fps": max(10, min(60, int(merged.get("fps", 30) or 30))),
+        }
+    elif mode == "high_low":
+        hl_strategy = str(merged.get("strategy", "balanced") or "balanced").strip().lower()
+        if hl_strategy not in _VALID_HIGH_LOW_STRATEGIES:
+            raise ValueError(f"不支持的猜高低策略：{hl_strategy!r}")
+        minigame_opts = {
+            "strategy": hl_strategy,
+            "max_coins": max(0, parse_int_number(merged.get("max_coins", 20000), default=20000)),
+            "max_games": max(0, int(merged.get("max_games", 0) or 0)),
+            "max_seconds": max(0.0, float(merged.get("max_seconds", 0.0) or 0.0)),
+            "auto_nav": _parse_bool(merged.get("auto_nav"), True),
+        }
+    elif mode == "puka_fight":
+        puka_diff = str(merged.get("difficulty", "auto") or "auto").strip().lower()
+        if puka_diff not in _VALID_PUKA_DIFFICULTIES:
+            raise ValueError(f"不支持的浮排大战难度：{puka_diff!r}")
+        puka_size = str(merged.get("board_size", "auto") or "auto").strip().lower().replace("×", "x")
+        if puka_size not in _VALID_PUKA_BOARD_SIZES:
+            raise ValueError(f"不支持的浮排大战棋盘尺寸：{puka_size!r}")
+        minigame_opts = {
+            "difficulty": puka_diff,
+            "board_size": puka_size,
+            "target_games": max(0, int(merged.get("target_games", 0) or 0)),
+            "target_wins": max(0, int(merged.get("target_wins", 0) or 0)),
+            "max_seconds": max(0.0, float(merged.get("max_seconds", 0.0) or 0.0)),
+            "move_delay": max(0.05, min(3.0, float(merged.get("move_delay", 0.35) if merged.get("move_delay") is not None else 0.35))),
+            "once": _parse_bool(merged.get("once"), False),
+            "auto_nav": _parse_bool(merged.get("auto_nav"), True),
+        }
+        diff_val = base_diff
+    elif mode == "start_game":
+        minigame_opts = {
+            "package": str(merged.get("package", base_cfg.device.package) or base_cfg.device.package).strip(),
+            "timeout_s": max(5.0, min(300.0, float(merged.get("timeout_s", 90.0) or 90.0))),
+        }
 
     daily_jobs: list[str] = []
     if mode == "daily":
@@ -1011,7 +1350,10 @@ def _prepare_auto_step_spec(
     multi_pickup = _parse_bool(merged.get("multi_pickup"), True) if is_multi_mode else False
     multi_reselect_leader = _parse_bool(merged.get("multi_reselect_leader"), False) if is_multi_mode else False
 
-    h_en, h_cnt, h_min, h_max = _parse_humanize_params(merged, is_chart=(play_method == "chart" and mode != "daily"))
+    h_en, h_cnt, h_min, h_max = _parse_humanize_params(
+        merged,
+        is_chart=(play_method == "chart" and mode not in ("daily", "fishing", "high_low", "puka_fight", "start_game")),
+    )
 
     run_cfg = copy.deepcopy(base_cfg)
     run_cfg.device.backend = "android_local"
@@ -1070,6 +1412,10 @@ def _prepare_auto_step_spec(
         "daily": f"一键日常（{len(daily_jobs)} 项，0 钻石保护）",
         "multi_grade": f"共同演出·公开匹配（难度={diff_val.upper()}）",
         "multi_party": f"共同演出·派对房（难度={diff_val.upper()}，含退房保护）",
+        "fishing": "自动钓鱼（0 钻石保护）",
+        "high_low": f"猜高低（策略={minigame_opts.get('strategy', 'balanced')}，0 钻石保护）",
+        "puka_fight": f"浮排大战（{minigame_opts.get('board_size', 'auto')}，0 钻石保护）",
+        "start_game": "启动游戏并进入主页",
     }
     return {
         "kind": "auto",
@@ -1090,7 +1436,9 @@ def _prepare_auto_step_spec(
         "target_score": target_score_val,
         "clear_boost": clear_boost_flag,
         "daily_jobs": daily_jobs,
+        "minigame_opts": minigame_opts,
         "data_dir": data_dir,
+        "records_dir": records_dir,
         "run_cfg": run_cfg,
     }
 
@@ -1437,8 +1785,9 @@ def _execute_auto_spec(spec: dict[str, Any], stop_ev: threading.Event, log_callb
     global _active_touch
     mode = str(spec["mode"])
     run_cfg: Config = spec["run_cfg"]
-    data_dir: Path = spec["data_dir"]
+    records_dir: Path = spec.get("records_dir") or spec["data_dir"]
     daily_jobs: list[str] = list(spec.get("daily_jobs") or [])
+    mg_opts: dict[str, Any] = dict(spec.get("minigame_opts") or {})
     touch_ref: Any | None = None
     try:
         ocr = open_android_local_ocr(run_cfg)
@@ -1446,7 +1795,7 @@ def _execute_auto_spec(spec: dict[str, Any], stop_ev: threading.Event, log_callb
             touch_ref = touch
             with _STATE_LOCK:
                 _active_touch = touch
-            store = RecordStore(str(data_dir))
+            store = RecordStore(str(records_dir))
             nav = make_navigator(run_cfg, src, touch, ocr=ocr, stop=stop_ev, store=store)
             if mode == "daily":
                 nav.go_home(timeout_s=90.0)
@@ -1463,6 +1812,53 @@ def _execute_auto_spec(spec: dict[str, Any], stop_ev: threading.Event, log_callb
                         "INFO",
                         f"一键日常已全部完成（共 {len(daily_jobs)} 项）",
                     )
+            elif mode == "fishing":
+                from .mobile_minigames import run_mobile_fishing
+
+                res = run_mobile_fishing(nav, **mg_opts)
+                _emit_log(
+                    log_callback,
+                    "INFO",
+                    f"自动钓鱼已完成：钓获 {res.get('catches', 0)} 条，最高连钓 {res.get('best_streak', 0)}",
+                )
+            elif mode == "high_low":
+                from .mobile_minigames import run_mobile_high_low
+
+                res = run_mobile_high_low(nav, **mg_opts)
+                _emit_log(
+                    log_callback,
+                    "INFO",
+                    f"猜高低已完成：共 {res.get('games', 0)} 局，胜 {res.get('wins', 0)}，收获 {res.get('coins_collected', 0)} 币",
+                )
+            elif mode == "puka_fight":
+                from .mobile_minigames import run_mobile_puka_fight
+
+                res = run_mobile_puka_fight(nav, **mg_opts)
+                _emit_log(
+                    log_callback,
+                    "INFO",
+                    f"浮排大战已完成：共 {res.get('games', 0)} 局，胜 {res.get('wins', 0)} 场",
+                )
+            elif mode == "start_game":
+                host_now = get_android_local_host()
+                launch_fn = getattr(host_now, "launch_game_app", None) if host_now is not None else None
+                pkg = str(mg_opts.get("package") or run_cfg.device.package or "")
+                timeout_s = float(mg_opts.get("timeout_s", 90.0) or 90.0)
+                if callable(launch_fn):
+                    _emit_log(log_callback, "INFO", f"正在拉起游戏应用：{pkg or '默认包名'}")
+                    try:
+                        launch_fn(pkg)
+                    except TypeError:
+                        launch_fn()
+                    nav._sleep(1.5)
+                    try:
+                        nav.ensure_in_game(timeout_s=timeout_s)
+                    except Exception as exc:
+                        _emit_log(log_callback, "WARNING", f"拉起游戏后等待进主页提示：{exc}")
+                else:
+                    _emit_log(log_callback, "INFO", "当前宿主未暴露 launch_game_app 回调，尝试直接返回游戏主界面...")
+                    nav.go_home(timeout_s=min(60.0, timeout_s))
+                _emit_log(log_callback, "INFO", "启动游戏步骤已完成")
             else:
                 session = PlaySession(
                     run_cfg,

@@ -2,75 +2,96 @@
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
     android:layout_width="match_parent"
     android:layout_height="wrap_content"
-    android:layout_marginTop="6dp"
-    android:background="#08000000"
+    android:layout_marginTop="10dp"
+    android:background="@drawable/bg_card_accent"
     android:orientation="vertical"
-    android:padding="8dp">
+    android:padding="12dp">
 
     <com.google.android.material.switchmaterial.SwitchMaterial
         android:id="@+id/switch_humanize_enabled"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:checked="false"
-        android:text="@string/label_humanize_enabled" />
+        android:minHeight="44dp"
+        android:text="@string/label_humanize_enabled"
+        android:textSize="13sp" />
 
     <LinearLayout
         android:id="@+id/layout_humanize_fields"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:layout_marginTop="4dp"
-        android:gravity="center_vertical"
-        android:orientation="horizontal"
+        android:layout_marginTop="6dp"
+        android:orientation="vertical"
         android:visibility="gone">
 
         <TextView
-            android:layout_width="wrap_content"
+            android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:text="@string/label_humanize_count"
+            android:textColor="#374151"
             android:textSize="12sp" />
 
         <EditText
             android:id="@+id/edit_humanize_count"
-            android:layout_width="0dp"
+            android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginStart="4dp"
-            android:layout_weight="1"
             android:inputType="number"
+            android:minHeight="44dp"
             android:text="8"
-            android:textSize="13sp" />
+            android:textSize="14sp" />
 
-        <TextView
-            android:layout_width="wrap_content"
+        <LinearLayout
+            android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginStart="6dp"
-            android:text="@string/label_humanize_min_ms"
-            android:textSize="12sp" />
+            android:layout_marginTop="6dp"
+            android:orientation="horizontal">
 
-        <EditText
-            android:id="@+id/edit_humanize_min_ms"
-            android:layout_width="0dp"
-            android:layout_height="wrap_content"
-            android:layout_marginStart="4dp"
-            android:layout_weight="1"
-            android:inputType="numberDecimal"
-            android:text="28"
-            android:textSize="13sp" />
+            <LinearLayout
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:orientation="vertical">
 
-        <TextView
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:layout_marginStart="6dp"
-            android:text="@string/label_humanize_max_ms"
-            android:textSize="12sp" />
+                <TextView
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:text="@string/label_humanize_min_ms"
+                    android:textColor="#374151"
+                    android:textSize="12sp" />
 
-        <EditText
-            android:id="@+id/edit_humanize_max_ms"
-            android:layout_width="0dp"
-            android:layout_height="wrap_content"
-            android:layout_marginStart="4dp"
-            android:layout_weight="1"
-            android:inputType="numberDecimal"
-            android:text="42"
-            android:textSize="13sp" />
+                <EditText
+                    android:id="@+id/edit_humanize_min_ms"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:inputType="numberDecimal"
+                    android:minHeight="44dp"
+                    android:text="28"
+                    android:textSize="14sp" />
+            </LinearLayout>
+
+            <LinearLayout
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="10dp"
+                android:layout_weight="1"
+                android:orientation="vertical">
+
+                <TextView
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:text="@string/label_humanize_max_ms"
+                    android:textColor="#374151"
+                    android:textSize="12sp" />
+
+                <EditText
+                    android:id="@+id/edit_humanize_max_ms"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:inputType="numberDecimal"
+                    android:minHeight="44dp"
+                    android:text="42"
+                    android:textSize="14sp" />
+            </LinearLayout>
+        </LinearLayout>
     </LinearLayout>
 </LinearLayout>

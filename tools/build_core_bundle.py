@@ -32,6 +32,7 @@ EXCLUDED_FILENAMES: frozenset[str] = frozenset(
         "pc_win32.py",
         "mumu_ipc.py",
         "gui.py",
+        "gui_web.py",
         "corner_popup.py",
     }
 )
@@ -41,6 +42,7 @@ EXCLUDED_DIRS: frozenset[str] = frozenset(
         "data",
         "promo",
         "third_party",
+        "portal_minigames",
     }
 )
 EXCLUDED_SUFFIXES: frozenset[str] = frozenset({".pyc", ".pyo"})
@@ -77,6 +79,7 @@ MOBILE_CORE_MODULES: tuple[str, ...] = (
     "holodreams_auto.runner",
     "holodreams_auto.board_optimizer",
     "holodreams_auto.minigames",
+    "holodreams_auto.mobile_minigames",
     "holodreams_auto.player.chart",
     "holodreams_auto.player.chart_player",
     "holodreams_auto.player.chart_sync",

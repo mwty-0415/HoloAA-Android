@@ -6,7 +6,6 @@ import android.content.Intent
 import android.content.res.ColorStateList
 import android.graphics.Color
 import android.graphics.PixelFormat
-import android.graphics.drawable.GradientDrawable
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
@@ -22,15 +21,16 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import dev.holoaa.app.R
 import dev.holoaa.app.bridge.AndroidHostBridge
+import dev.holoaa.app.capture.ScreenCaptureService
 import org.json.JSONObject
 import java.util.Locale
 import kotlin.math.abs
 
 /**
- * 常驻不抢焦（FLAG_NOT_FOCUSABLE）多任务连续队列悬浮控制台：
- * - 一次开启常驻，直接共享并双向同步 AndroidUiStateStore 全量配置与 8 项任务队列；
- * - 展开态提供 8 项任务勾选/上下调序、参数摘要、遇错继续开关、一键回主界面与可折叠偏移微调；
- * - 点击「▶ 开始」按当前勾选顺序调用 `bridge.startTaskQueue()` 连续执行并自动折叠为小圆球；
+ * 清爽版常驻不抢焦（FLAG_NOT_FOCUSABLE）多任务队列悬浮控制台：
+ * - 仅使用 Android 框架原生控件（杜绝 Service 上下文 Material 主题崩溃）；
+ * - 排序已放回主界面「队列」分页，悬浮窗仅保留快捷勾选、小工具快捷启动（独立打歌 / 自动点面板）与折叠偏移微调；
+ * - 启动前强制执行屏幕共享 + Shizuku 权限防呆，避免黑屏空跑；
  * - 停止或销毁服务时强制调用 `bridge.stopPlay()` 并 `bridge.touchClient.releaseAll()`。
  */
 class FloatingControlService : Service() {
@@ -38,16 +38,6 @@ class FloatingControlService : Service() {
     companion object {
         const val ACTION_SHOW = "dev.holoaa.app.action.SHOW_FLOATING"
         const val ACTION_HIDE = "dev.holoaa.app.action.HIDE_FLOATING"
-
-        // 保留旧版 Intent Extra 常量以维持向后兼容
-        const val EXTRA_SONG = "extra_song"
-        const val EXTRA_DIFFICULTY = "extra_difficulty"
-        const val EXTRA_OFFSET_MS = "extra_offset_ms"
-        const val EXTRA_NOTE_SPEED = "extra_note_speed"
-        const val EXTRA_LOOP_MODE = "extra_loop_mode"
-        const val EXTRA_AUTO_DETECT = "extra_auto_detect"
-        const val EXTRA_TASK_MODE = "extra_task_mode"
-        const val EXTRA_TASK_PAYLOAD_JSON = "extra_task_payload_json"
 
         private val QUEUE_PROGRESS_REGEX = Regex("""\[队列\s+(\d+)/(\d+)\]\s*(.*)""")
     }
@@ -63,8 +53,9 @@ class FloatingControlService : Service() {
     private var txtTitle: TextView? = null
     private var btnTogglePlay: Button? = null
     private var layoutQueueList: LinearLayout? = null
+    private var btnQuickStandalone: Button? = null
+    private var btnQuickBoard: Button? = null
     private var txtStatusLine: TextView? = null
-    private var chkContinueOnError: CheckBox? = null
     private var btnOffsetToggle: Button? = null
     private var layoutOffsetRow: LinearLayout? = null
     private var txtOffsetBadge: TextView? = null
@@ -167,8 +158,9 @@ class FloatingControlService : Service() {
         txtTitle = view.findViewById(R.id.txt_float_title)
         btnTogglePlay = view.findViewById(R.id.btn_float_toggle)
         layoutQueueList = view.findViewById(R.id.layout_float_queue_list)
+        btnQuickStandalone = view.findViewById(R.id.btn_float_quick_standalone)
+        btnQuickBoard = view.findViewById(R.id.btn_float_quick_board)
         txtStatusLine = view.findViewById(R.id.txt_float_status)
-        chkContinueOnError = view.findViewById(R.id.chk_float_continue_on_error)
         btnOffsetToggle = view.findViewById(R.id.btn_float_offset_toggle)
         layoutOffsetRow = view.findViewById(R.id.layout_float_offset_row)
         txtOffsetBadge = view.findViewById(R.id.txt_float_offset)
@@ -184,6 +176,22 @@ class FloatingControlService : Service() {
                 stopPlayingAndRelease()
             } else {
                 startQueueAsync()
+            }
+        }
+
+        btnQuickStandalone?.setOnClickListener {
+            if (isPlaying) {
+                txtStatusLine?.text = "已有任务运行中，请先点击顶部「⏹ 停止」"
+            } else {
+                startQuickStandaloneAsync()
+            }
+        }
+
+        btnQuickBoard?.setOnClickListener {
+            if (isPlaying) {
+                txtStatusLine?.text = "已有任务运行中，请先点击顶部「⏹ 停止」"
+            } else {
+                startQuickBoardAsync()
             }
         }
 
@@ -204,14 +212,6 @@ class FloatingControlService : Service() {
             try {
                 startActivity(openMain)
             } catch (_: Throwable) {
-            }
-        }
-
-        chkContinueOnError?.setOnCheckedChangeListener { _, isChecked ->
-            if (isBindingUi) return@setOnCheckedChangeListener
-            val cur = AndroidUiStateStore.getCachedState()
-            if (cur.continueOnError != isChecked) {
-                AndroidUiStateStore.updateState(bridge, cur.copy(continueOnError = isChecked))
             }
         }
 
@@ -274,7 +274,6 @@ class FloatingControlService : Service() {
         val state = AndroidUiStateStore.getCachedState()
         isBindingUi = true
         try {
-            chkContinueOnError?.isChecked = state.continueOnError
             rebuildQueueRows(state)
             updateHeaderAndBadges()
         } finally {
@@ -286,13 +285,12 @@ class FloatingControlService : Service() {
         val container = layoutQueueList ?: return
         container.removeAllViews()
         val items = AndroidUiStateStore.normalizeQueueItems(state.queueItems)
-        val total = items.size
 
-        for ((index, item) in items.withIndex()) {
+        for ((idx, item) in items.withIndex()) {
             val row = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
-                setPadding(dp(2), dp(3), dp(2), dp(3))
+                setPadding(dp(2), dp(4), dp(4), dp(4))
             }
 
             val cb = CheckBox(this).apply {
@@ -300,7 +298,7 @@ class FloatingControlService : Service() {
                 buttonTintList = ColorStateList.valueOf(Color.parseColor("#60A5FA"))
                 minWidth = 0
                 minHeight = 0
-                setPadding(0, 0, dp(2), 0)
+                setPadding(0, 0, dp(4), 0)
                 setOnCheckedChangeListener { _, checked ->
                     if (isBindingUi) return@setOnCheckedChangeListener
                     AndroidUiStateStore.toggleQueueItem(bridge, item.taskKey, checked)
@@ -309,13 +307,11 @@ class FloatingControlService : Service() {
 
             val textCol = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
-                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-                    marginEnd = dp(4)
-                }
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
             }
 
             val titleTv = TextView(this).apply {
-                text = AndroidUiStateStore.taskDisplayName(item.taskKey)
+                text = "${idx + 1}. ${AndroidUiStateStore.taskDisplayName(item.taskKey)}"
                 setTextColor(if (item.enabled) Color.WHITE else Color.parseColor("#9CA3AF"))
                 textSize = 12f
                 setTypeface(typeface, android.graphics.Typeface.BOLD)
@@ -337,59 +333,9 @@ class FloatingControlService : Service() {
                 cb.isChecked = !cb.isChecked
             }
 
-            val btnUp = makeOrderTextButton(
-                symbol = "↑",
-                enabled = index > 0,
-                marginStartDp = 0,
-            ) {
-                AndroidUiStateStore.moveQueueItem(bridge, item.taskKey, -1)
-            }
-
-            val btnDown = makeOrderTextButton(
-                symbol = "↓",
-                enabled = index < total - 1,
-                marginStartDp = 2,
-            ) {
-                AndroidUiStateStore.moveQueueItem(bridge, item.taskKey, +1)
-            }
-
             row.addView(cb)
             row.addView(textCol)
-            row.addView(btnUp)
-            row.addView(btnDown)
             container.addView(row)
-        }
-    }
-
-    private fun makeOrderTextButton(
-        symbol: String,
-        enabled: Boolean,
-        marginStartDp: Int,
-        onTap: () -> Unit,
-    ): TextView {
-        val bg = GradientDrawable().apply {
-            shape = GradientDrawable.RECTANGLE
-            cornerRadius = dp(6).toFloat()
-            setColor(Color.parseColor(if (enabled) "#374151" else "#1F2937"))
-            setStroke(dp(1).coerceAtLeast(1), Color.parseColor(if (enabled) "#6B7280" else "#374151"))
-        }
-        return TextView(this).apply {
-            text = symbol
-            textSize = 13f
-            gravity = Gravity.CENTER
-            includeFontPadding = false
-            setTextColor(Color.parseColor(if (enabled) "#FFFFFF" else "#6B7280"))
-            background = bg
-            isEnabled = enabled
-            isClickable = enabled
-            layoutParams = LinearLayout.LayoutParams(dp(28), dp(26)).apply {
-                if (marginStartDp > 0) {
-                    marginStart = dp(marginStartDp)
-                }
-            }
-            if (enabled) {
-                setOnClickListener { onTap() }
-            }
         }
     }
 
@@ -454,43 +400,38 @@ class FloatingControlService : Service() {
         txtStatusLine?.text = String.format(Locale.US, "看谱偏移已调整为 %+.1f ms（下局生效）", nextOffset)
     }
 
-    private fun startQueueAsync() {
-        val snapshot = AndroidUiStateStore.getCachedState()
-        val enabledKeys = AndroidUiStateStore.normalizeQueueItems(snapshot.queueItems)
-            .filter { it.enabled }
-            .map { it.taskKey }
-        if (enabledKeys.isEmpty()) {
-            txtStatusLine?.text = "请至少勾选 1 个任务再开始执行"
-            return
+    private fun checkPermissionsOrWarn(): Boolean {
+        val err = AndroidUiStateStore.checkStartPrerequisites(bridge, ScreenCaptureService.isRunning())
+        if (err != null) {
+            txtStatusLine?.text = err
+            bridge.recordLog("WARNING", err)
+            return false
         }
+        return true
+    }
+
+    private fun launchBuiltQueue(
+        labelForStart: String,
+        stepCountHint: Int,
+        buildBlock: () -> AndroidUiStateStore.QueueBuildResult,
+    ) {
+        if (!checkPermissionsOrWarn()) return
 
         isPlaying = true
         queueIndex = 1
-        queueTotal = enabledKeys.size
-        currentStepLabel = AndroidUiStateStore.taskDisplayName(enabledKeys.first())
+        queueTotal = stepCountHint
+        currentStepLabel = labelForStart
         updateHeaderAndBadges()
-        txtStatusLine?.text = "正在校验并启动 ${enabledKeys.size} 项任务队列…"
+        txtStatusLine?.text = "正在启动：$labelForStart…"
 
         Thread {
             try {
-                val boardReady = if (AndroidUiStateStore.TASK_BOARD in enabledKeys) {
-                    try {
-                        val bObj = JSONObject(bridge.getSavedBoardPlanSummary())
-                        bObj.optBoolean("ok", false) && bObj.optBoolean("exists", false)
-                    } catch (_: Throwable) {
-                        false
-                    }
-                } else {
-                    hasSavedBoardPlan
-                }
-
-                val built = AndroidUiStateStore.buildTaskQueuePayloadJson(snapshot, boardReady)
+                val built = buildBlock()
                 for (w in built.warnings) {
                     bridge.recordLog("WARNING", w)
                 }
                 if (!built.ok) {
                     mainHandler.post {
-                        hasSavedBoardPlan = boardReady
                         isPlaying = false
                         queueIndex = 0
                         queueTotal = 0
@@ -504,7 +445,7 @@ class FloatingControlService : Service() {
                 val res = bridge.startTaskQueue(built.payloadJson, logListener)
                 val obj = JSONObject(res)
                 if (!obj.optBoolean("ok", false)) {
-                    val err = obj.optString("error", "队列启动失败")
+                    val err = obj.optString("error", "启动失败")
                     mainHandler.post {
                         isPlaying = false
                         queueIndex = 0
@@ -515,7 +456,6 @@ class FloatingControlService : Service() {
                     }
                 } else {
                     mainHandler.post {
-                        hasSavedBoardPlan = boardReady
                         queueIndex = 1
                         queueTotal = built.stepCount
                         updateHeaderAndBadges()
@@ -535,13 +475,51 @@ class FloatingControlService : Service() {
         }.start()
     }
 
+    private fun startQueueAsync() {
+        val snapshot = AndroidUiStateStore.getCachedState()
+        val enabledKeys = AndroidUiStateStore.normalizeQueueItems(snapshot.queueItems)
+            .filter { it.enabled }
+            .map { it.taskKey }
+        if (enabledKeys.isEmpty()) {
+            txtStatusLine?.text = "请至少勾选 1 个队列任务再开始执行"
+            return
+        }
+        launchBuiltQueue(
+            labelForStart = AndroidUiStateStore.taskDisplayName(enabledKeys.first()),
+            stepCountHint = enabledKeys.size,
+        ) {
+            AndroidUiStateStore.buildTaskQueuePayloadJson(snapshot, hasSavedBoardPlan)
+        }
+    }
+
+    private fun startQuickStandaloneAsync() {
+        val snapshot = AndroidUiStateStore.getCachedState()
+        launchBuiltQueue(labelForStart = "独立打歌", stepCountHint = 1) {
+            AndroidUiStateStore.buildStandaloneStepQueueJson(snapshot)
+        }
+    }
+
+    private fun startQuickBoardAsync() {
+        val snapshot = AndroidUiStateStore.getCachedState()
+        launchBuiltQueue(labelForStart = "自动点面板", stepCountHint = 1) {
+            val boardReady = try {
+                val bObj = JSONObject(bridge.getSavedBoardPlanSummary())
+                bObj.optBoolean("ok", false) && bObj.optBoolean("exists", false)
+            } catch (_: Throwable) {
+                false
+            }
+            hasSavedBoardPlan = boardReady
+            AndroidUiStateStore.buildBoardStepQueueJson(snapshot, boardReady)
+        }
+    }
+
     private fun stopPlayingAndRelease() {
         isPlaying = false
         queueIndex = 0
         queueTotal = 0
         currentStepLabel = ""
         updateHeaderAndBadges()
-        txtStatusLine?.text = "正在停止队列并释放触点..."
+        txtStatusLine?.text = "正在停止并释放触点..."
         Thread {
             try {
                 bridge.stopPlay()
@@ -588,6 +566,8 @@ class FloatingControlService : Service() {
         val selectedCount = state.queueItems.count { it.enabled }
 
         btnTogglePlay?.text = if (isPlaying) "⏹ 停止" else "▶ 开始"
+        btnQuickStandalone?.isEnabled = !isPlaying
+        btnQuickBoard?.isEnabled = !isPlaying
 
         txtTitle?.text = if (isPlaying) {
             if (queueTotal > 0 && queueIndex > 0) {

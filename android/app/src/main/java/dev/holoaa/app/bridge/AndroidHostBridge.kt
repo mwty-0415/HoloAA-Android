@@ -1,6 +1,7 @@
 package dev.holoaa.app.bridge
 
 import android.content.Context
+import android.content.Intent
 import android.os.Process
 import android.util.Log
 import com.chaquo.python.Python
@@ -61,8 +62,13 @@ class AndroidHostBridge(
         }
     }
 
+    private val initLock = Any()
+
     @Volatile
     private var runtimeInitialized = false
+
+    @Volatile
+    private var cachedInitResultJson: String? = null
 
     @Volatile
     private var lastRegionSeq: Long = -1L
@@ -173,57 +179,66 @@ class AndroidHostBridge(
     }
 
     fun ensureRuntimeInitialized(): String {
-        val py = ensurePythonStarted()
-        val overridePath = CoreHotUpdater.prepareOverrideForPythonBoot(appContext) { warnMsg ->
-            recordLog("WARNING", warnMsg)
+        if (runtimeInitialized) {
+            cachedInitResultJson?.let { return it }
         }
-        if (overridePath != null) {
-            try {
-                py.getModule("sys").get("path")!!.callAttr("insert", 0, overridePath)
-                recordLog("INFO", "已挂载热更核心目录至 sys.path[0]：$overridePath")
-            } catch (t: Throwable) {
-                CoreHotUpdater.rollbackToBuiltin(appContext)
-                recordLog("ERROR", "挂载热更核心 sys.path 失败，已回滚至内置核心，请重启应用：${t.message}")
-                throw t
+        synchronized(initLock) {
+            if (runtimeInitialized) {
+                cachedInitResultJson?.let { return it }
             }
-        }
-        return try {
-            val entry = py.getModule(ENTRY_MODULE)
-            val debugDir = File(appContext.getExternalFilesDir(null) ?: appContext.filesDir, "debug/nav")
-            try {
-                debugDir.mkdirs()
-            } catch (_: Throwable) {
+            val py = ensurePythonStarted()
+            val overridePath = CoreHotUpdater.prepareOverrideForPythonBoot(appContext) { warnMsg ->
+                recordLog("WARNING", warnMsg)
             }
-            val res = try {
-                entry.callAttr("init_runtime", appContext.filesDir.absolutePath, this, debugDir.absolutePath).toString()
-            } catch (argErr: Throwable) {
-                val msg = argErr.message.orEmpty()
-                if (msg.contains("TypeError") || msg.contains("positional argument") || msg.contains("takes 2")) {
-                    recordLog("WARNING", "当前热更核心 init_runtime 为旧版 2 参接口，已自动兼容回退；请更新核心热更包以启用外部调试截图目录")
-                    entry.callAttr("init_runtime", appContext.filesDir.absolutePath, this).toString()
-                } else {
-                    throw argErr
+            if (overridePath != null) {
+                try {
+                    py.getModule("sys").get("path")!!.callAttr("insert", 0, overridePath)
+                    recordLog("INFO", "已挂载热更核心目录至 sys.path[0]：$overridePath")
+                } catch (t: Throwable) {
+                    CoreHotUpdater.rollbackToBuiltin(appContext)
+                    recordLog("ERROR", "挂载热更核心 sys.path 失败，已回滚至内置核心，请重启应用：${t.message}")
+                    throw t
                 }
             }
-            val ok = try {
-                JSONObject(res).optBoolean("ok", false)
-            } catch (_: Throwable) {
-                false
+            return try {
+                val entry = py.getModule(ENTRY_MODULE)
+                val debugDir = File(appContext.getExternalFilesDir(null) ?: appContext.filesDir, "debug/nav")
+                try {
+                    debugDir.mkdirs()
+                } catch (_: Throwable) {
+                }
+                val res = try {
+                    entry.callAttr("init_runtime", appContext.filesDir.absolutePath, this, debugDir.absolutePath).toString()
+                } catch (argErr: Throwable) {
+                    val msg = argErr.message.orEmpty()
+                    if (msg.contains("TypeError") || msg.contains("positional argument") || msg.contains("takes 2")) {
+                        recordLog("WARNING", "当前热更核心 init_runtime 为旧版 2 参接口，已自动兼容回退；请更新核心热更包以启用外部调试截图目录")
+                        entry.callAttr("init_runtime", appContext.filesDir.absolutePath, this).toString()
+                    } else {
+                        throw argErr
+                    }
+                }
+                val ok = try {
+                    JSONObject(res).optBoolean("ok", false)
+                } catch (_: Throwable) {
+                    false
+                }
+                if (ok) {
+                    CoreHotUpdater.markPythonBootSucceeded(appContext)
+                    runtimeInitialized = true
+                    cachedInitResultJson = res
+                } else if (overridePath != null) {
+                    CoreHotUpdater.rollbackToBuiltin(appContext)
+                    recordLog("WARNING", "热更核心 init_runtime 返回失败，已自动回滚至内置核心，请重启应用")
+                }
+                res
+            } catch (t: Throwable) {
+                if (overridePath != null) {
+                    CoreHotUpdater.rollbackToBuiltin(appContext)
+                    recordLog("ERROR", "热更核心启动异常，已自动回滚至内置核心，请重启应用恢复内置版：${t.message}")
+                }
+                throw t
             }
-            if (ok) {
-                CoreHotUpdater.markPythonBootSucceeded(appContext)
-                runtimeInitialized = true
-            } else if (overridePath != null) {
-                CoreHotUpdater.rollbackToBuiltin(appContext)
-                recordLog("WARNING", "热更核心 init_runtime 返回失败，已自动回滚至内置核心，请重启应用")
-            }
-            res
-        } catch (t: Throwable) {
-            if (overridePath != null) {
-                CoreHotUpdater.rollbackToBuiltin(appContext)
-                recordLog("ERROR", "热更核心启动异常，已自动回滚至内置核心，请重启应用恢复内置版：${t.message}")
-            }
-            throw t
         }
     }
 
@@ -509,6 +524,100 @@ class AndroidHostBridge(
         return entry.callAttr("get_status").toString()
     }
 
+    fun getPlayRecords(limit: Int = 50): String {
+        if (!runtimeInitialized) ensureRuntimeInitialized()
+        val entry = ensurePythonStarted().getModule(ENTRY_MODULE)
+        return try {
+            entry.callAttr("get_play_records", limit.coerceAtLeast(1)).toString()
+        } catch (t: Throwable) {
+            JSONObject().apply {
+                put("ok", false)
+                put("total_plays", 0)
+                put("ap_count", 0)
+                put("ap_rate", 0.0)
+                put("avg_score", 0)
+                put("best_score", 0)
+                put("items", JSONArray())
+                put("error", "当前核心暂不支持演出记录查询，请检查热更新或升级 APK：${t.message}")
+            }.toString()
+        }
+    }
+
+    fun clearPlayRecords(): String {
+        if (!runtimeInitialized) ensureRuntimeInitialized()
+        val entry = ensurePythonStarted().getModule(ENTRY_MODULE)
+        return try {
+            entry.callAttr("clear_play_records").toString()
+        } catch (t: Throwable) {
+            JSONObject().apply {
+                put("ok", false)
+                put("error", "当前核心暂不支持清空演出记录：${t.message}")
+            }.toString()
+        }
+    }
+
+    fun listProfiles(): String {
+        if (!runtimeInitialized) ensureRuntimeInitialized()
+        val entry = ensurePythonStarted().getModule(ENTRY_MODULE)
+        return try {
+            entry.callAttr("list_profiles").toString()
+        } catch (_: Throwable) {
+            """{"ok":true,"active_id":"default","profiles":[{"id":"default","name":"默认配置","is_default":true,"active":true}]}"""
+        }
+    }
+
+    fun createProfile(name: String): String {
+        if (!runtimeInitialized) ensureRuntimeInitialized()
+        val entry = ensurePythonStarted().getModule(ENTRY_MODULE)
+        return try {
+            entry.callAttr("create_profile", name).toString()
+        } catch (t: Throwable) {
+            JSONObject().apply {
+                put("ok", false)
+                put("error", "当前核心暂不支持新建配置方案：${t.message}")
+            }.toString()
+        }
+    }
+
+    fun switchProfile(profileId: String): String {
+        if (!runtimeInitialized) ensureRuntimeInitialized()
+        val entry = ensurePythonStarted().getModule(ENTRY_MODULE)
+        return try {
+            entry.callAttr("switch_profile", profileId).toString()
+        } catch (t: Throwable) {
+            JSONObject().apply {
+                put("ok", false)
+                put("error", "当前核心暂不支持切换配置方案：${t.message}")
+            }.toString()
+        }
+    }
+
+    fun renameProfile(profileId: String, newName: String): String {
+        if (!runtimeInitialized) ensureRuntimeInitialized()
+        val entry = ensurePythonStarted().getModule(ENTRY_MODULE)
+        return try {
+            entry.callAttr("rename_profile", profileId, newName).toString()
+        } catch (t: Throwable) {
+            JSONObject().apply {
+                put("ok", false)
+                put("error", "当前核心暂不支持重命名配置方案：${t.message}")
+            }.toString()
+        }
+    }
+
+    fun deleteProfile(profileId: String): String {
+        if (!runtimeInitialized) ensureRuntimeInitialized()
+        val entry = ensurePythonStarted().getModule(ENTRY_MODULE)
+        return try {
+            entry.callAttr("delete_profile", profileId).toString()
+        } catch (t: Throwable) {
+            JSONObject().apply {
+                put("ok", false)
+                put("error", "当前核心暂不支持删除配置方案：${t.message}")
+            }.toString()
+        }
+    }
+
     // -----------------------------------------------------------------------
     // 以下方法供 Python holodreams_auto/device/android_local.py 反向回调
     // -----------------------------------------------------------------------
@@ -599,6 +708,37 @@ class AndroidHostBridge(
         val ok = touchClient.dispatchBatch(payload, capW, capH, dispW, dispH)
         if (!ok) {
             Log.w(TAG, "touch_flush_batch 注入失败（Shizuku 未授权或未绑定）")
+        }
+    }
+
+    @Suppress("FunctionName")
+    fun launch_game_app(pkg: String): Boolean {
+        val targetPkg = pkg.trim()
+        val autoMode = targetPkg.isEmpty() || targetPkg.equals("auto", ignoreCase = true)
+        val candidates = if (autoMode) {
+            listOf("game.qualiarts.hololive.dreams.com", "game.qualiarts.hololive.dreams.jp")
+        } else {
+            listOf(targetPkg)
+        }
+        return try {
+            for (cand in candidates) {
+                val launchIntent = appContext.packageManager.getLaunchIntentForPackage(cand)
+                if (launchIntent != null) {
+                    launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    appContext.startActivity(launchIntent)
+                    recordLog("INFO", "已拉起目标游戏：$cand")
+                    return true
+                }
+            }
+            if (autoMode) {
+                recordLog("WARNING", "未找到已安装的 hololive Dreams 游戏包（已检测：${candidates.joinToString(" / ")}）")
+            } else {
+                recordLog("WARNING", "未找到已安装的游戏包名：$targetPkg")
+            }
+            false
+        } catch (t: Throwable) {
+            recordLog("WARNING", "拉起目标游戏失败 (${targetPkg.ifEmpty { "auto" }})：${t.message}")
+            false
         }
     }
 

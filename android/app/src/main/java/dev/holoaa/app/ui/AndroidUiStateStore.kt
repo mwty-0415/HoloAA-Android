@@ -10,34 +10,47 @@ import java.util.Locale
 import java.util.concurrent.Executors
 
 /**
- * 移动端全量配置与多任务连续队列共享状态仓库。
+ * 移动端全量配置、10 项串联任务队列与独立小工具共享状态仓库。
  *
- * - 供 MainActivity 与 FloatingControlService 共同读写；
- * - 底层通过 AndroidHostBridge 的 `loadUiState()` / `saveUiState()` 原子持久化至
- *   `<files_dir>/android_ui_state.json`，并保留本地内存缓存与单线程串行落盘；
- * - 严格守卫 0 钻石红线（道具回体仅用恢复饮料，绝不消耗红/蓝钻石）与推送凭据脱敏。
+ * - 供 MainActivity（4 分页）与 FloatingControlService（清爽常驻悬浮窗）共同读写；
+ * - 兼容多配置方案（Profiles）：`preloadFromDiskSync` 先读 `<files_dir>/profiles.json` 的活跃方案，
+ *   通过 `^p_[0-9A-Za-z_]+$` + `canonicalFile` 路径防穿越校验加载对应方案的 `android_ui_state.json`；
+ * - 严格守卫 0 钻石红线与推送凭据脱敏。
  */
 object AndroidUiStateStore {
 
+    // 10 项连续串联任务队列（与 PC 端任务队列对齐）
+    const val TASK_START_GAME = "start_game"
     const val TASK_DAILY = "daily"
     const val TASK_CLEAR_SOLO = "clear_solo"
     const val TASK_MULTI_GRADE = "multi_grade"
     const val TASK_MULTI_PARTY = "multi_party"
     const val TASK_TARGET_SCORE = "target_score"
     const val TASK_AP_S = "ap_s"
+    const val TASK_HIGH_LOW = "high_low"
+    const val TASK_FISHING = "fishing"
+    const val TASK_PUKA_FIGHT = "puka_fight"
+
+    // 独立小工具（归入「小工具」分页与悬浮窗快捷区，不混入串联队列）
     const val TASK_BOARD = "board"
     const val TASK_STANDALONE = "standalone"
 
-    val ALL_TASK_KEYS: List<String> = listOf(
+    val QUEUE_TASK_KEYS: List<String> = listOf(
+        TASK_START_GAME,
         TASK_DAILY,
         TASK_CLEAR_SOLO,
         TASK_MULTI_GRADE,
         TASK_MULTI_PARTY,
         TASK_TARGET_SCORE,
         TASK_AP_S,
-        TASK_BOARD,
-        TASK_STANDALONE,
+        TASK_HIGH_LOW,
+        TASK_FISHING,
+        TASK_PUKA_FIGHT,
     )
+
+    val ALL_TASK_KEYS: List<String> = QUEUE_TASK_KEYS + listOf(TASK_BOARD, TASK_STANDALONE)
+
+    private val VALID_PROFILE_ID_REGEX = Regex("^p_[0-9A-Za-z_]+$")
 
     val PLAY_METHOD_VALUES: List<String> = listOf("chart", "vision", "auto_ticket")
     val PLAY_METHOD_LABELS: List<String> = listOf("看谱打歌（推荐）", "实时视觉打歌", "游戏内置 AUTO")
@@ -54,6 +67,15 @@ object AndroidUiStateStore {
 
     val APS_TARGET_VALUES: List<String> = listOf("both", "ap", "s")
     val APS_TARGET_LABELS: List<String> = listOf("补 AP+S", "仅补 AP", "仅补 S")
+
+    val HIGH_LOW_STRATEGY_VALUES: List<String> = listOf("balanced", "aggressive", "conservative")
+    val HIGH_LOW_STRATEGY_LABELS: List<String> = listOf("稳健 (balanced)", "激进 (aggressive)", "保守 (conservative)")
+
+    val PUKA_DIFF_VALUES: List<String> = listOf("auto", "easy", "normal", "hard")
+    val PUKA_DIFF_LABELS: List<String> = listOf("自动 (auto)", "简单 (easy)", "普通 (normal)", "困难 (hard)")
+
+    val PUKA_BOARD_SIZE_VALUES: List<String> = listOf("auto", "3x4", "4x4")
+    val PUKA_BOARD_SIZE_LABELS: List<String> = listOf("自动识别 (auto)", "3×4 棋盘", "4×4 棋盘")
 
     val NOTIFY_CHANNEL_VALUES: List<String> = listOf("", "ntfy", "serverchan", "bark", "webhook")
     val NOTIFY_CHANNEL_LABELS: List<String> = listOf("关闭", "ntfy", "Server酱", "Bark", "Webhook")
@@ -104,6 +126,26 @@ object AndroidUiStateStore {
         val taskKey: String,
         val enabled: Boolean,
     )
+
+    data class StartGameConfig(
+        val packageName: String = "",
+        val timeoutS: Int = 90,
+    ) {
+        fun toJson(): JSONObject = JSONObject().apply {
+            put("package", packageName)
+            put("timeout_s", timeoutS.coerceIn(10, 300))
+        }
+
+        companion object {
+            fun fromJson(obj: JSONObject?): StartGameConfig {
+                if (obj == null) return StartGameConfig()
+                return StartGameConfig(
+                    packageName = obj.optString("package", "").trim(),
+                    timeoutS = obj.optInt("timeout_s", 90).coerceIn(10, 300),
+                )
+            }
+        }
+    }
 
     data class DailyConfig(
         val park: Boolean = true,
@@ -283,6 +325,111 @@ object AndroidUiStateStore {
         }
     }
 
+    data class HighLowConfig(
+        val strategy: String = "balanced",
+        val maxCoins: Int = 20000,
+        val maxGames: Int = 0,
+        val maxSeconds: Int = 0,
+        val autoNav: Boolean = true,
+    ) {
+        fun toJson(): JSONObject = JSONObject().apply {
+            put("strategy", strategy)
+            put("max_coins", maxCoins.coerceAtLeast(0))
+            put("max_games", maxGames.coerceAtLeast(0))
+            put("max_seconds", maxSeconds.coerceAtLeast(0))
+            put("auto_nav", autoNav)
+        }
+
+        companion object {
+            fun fromJson(obj: JSONObject?): HighLowConfig {
+                if (obj == null) return HighLowConfig()
+                val st = obj.optString("strategy", "balanced").lowercase(Locale.US)
+                return HighLowConfig(
+                    strategy = if (st in HIGH_LOW_STRATEGY_VALUES) st else "balanced",
+                    maxCoins = obj.optInt("max_coins", 20000).coerceAtLeast(0),
+                    maxGames = obj.optInt("max_games", 0).coerceAtLeast(0),
+                    maxSeconds = obj.optInt("max_seconds", 0).coerceAtLeast(0),
+                    autoNav = obj.optBoolean("auto_nav", true),
+                )
+            }
+        }
+    }
+
+    data class FishingConfig(
+        val targetCatches: Int = 0,
+        val targetStreak: Int = 0,
+        val maxSeconds: Int = 0,
+        val once: Boolean = false,
+        val autoNav: Boolean = true,
+        val lead: Double = 0.20,
+        val fps: Int = 30,
+    ) {
+        fun toJson(): JSONObject = JSONObject().apply {
+            put("target_catches", targetCatches.coerceAtLeast(0))
+            put("target_streak", targetStreak.coerceAtLeast(0))
+            put("max_seconds", maxSeconds.coerceAtLeast(0))
+            put("once", once)
+            put("auto_nav", autoNav)
+            put("lead", lead.coerceIn(0.0, 0.8))
+            put("fps", fps.coerceIn(10, 60))
+        }
+
+        companion object {
+            fun fromJson(obj: JSONObject?): FishingConfig {
+                if (obj == null) return FishingConfig()
+                return FishingConfig(
+                    targetCatches = obj.optInt("target_catches", 0).coerceAtLeast(0),
+                    targetStreak = obj.optInt("target_streak", 0).coerceAtLeast(0),
+                    maxSeconds = obj.optInt("max_seconds", 0).coerceAtLeast(0),
+                    once = obj.optBoolean("once", false),
+                    autoNav = obj.optBoolean("auto_nav", true),
+                    lead = obj.optDouble("lead", 0.20).coerceIn(0.0, 0.8),
+                    fps = obj.optInt("fps", 30).coerceIn(10, 60),
+                )
+            }
+        }
+    }
+
+    data class PukaFightConfig(
+        val difficulty: String = "auto",
+        val boardSize: String = "auto",
+        val targetGames: Int = 0,
+        val targetWins: Int = 0,
+        val maxSeconds: Int = 0,
+        val moveDelay: Double = 0.35,
+        val once: Boolean = false,
+        val autoNav: Boolean = true,
+    ) {
+        fun toJson(): JSONObject = JSONObject().apply {
+            put("difficulty", difficulty)
+            put("board_size", boardSize)
+            put("target_games", targetGames.coerceAtLeast(0))
+            put("target_wins", targetWins.coerceAtLeast(0))
+            put("max_seconds", maxSeconds.coerceAtLeast(0))
+            put("move_delay", moveDelay.coerceIn(0.05, 3.0))
+            put("once", once)
+            put("auto_nav", autoNav)
+        }
+
+        companion object {
+            fun fromJson(obj: JSONObject?): PukaFightConfig {
+                if (obj == null) return PukaFightConfig()
+                val diff = obj.optString("difficulty", "auto").lowercase(Locale.US)
+                val sz = obj.optString("board_size", "auto").lowercase(Locale.US).replace("×", "x")
+                return PukaFightConfig(
+                    difficulty = if (diff in PUKA_DIFF_VALUES) diff else "auto",
+                    boardSize = if (sz in PUKA_BOARD_SIZE_VALUES) sz else "auto",
+                    targetGames = obj.optInt("target_games", 0).coerceAtLeast(0),
+                    targetWins = obj.optInt("target_wins", 0).coerceAtLeast(0),
+                    maxSeconds = obj.optInt("max_seconds", 0).coerceAtLeast(0),
+                    moveDelay = obj.optDouble("move_delay", 0.35).coerceIn(0.05, 3.0),
+                    once = obj.optBoolean("once", false),
+                    autoNav = obj.optBoolean("auto_nav", true),
+                )
+            }
+        }
+    }
+
     data class BoardConfig(
         val fastPath: Boolean = true,
         val equipConnectCards: Boolean = true,
@@ -391,14 +538,16 @@ object AndroidUiStateStore {
     )
 
     fun defaultQueueItems(): List<QueueItem> = listOf(
+        QueueItem(TASK_START_GAME, false),
         QueueItem(TASK_DAILY, true),
         QueueItem(TASK_CLEAR_SOLO, true),
         QueueItem(TASK_MULTI_GRADE, false),
         QueueItem(TASK_MULTI_PARTY, false),
         QueueItem(TASK_TARGET_SCORE, false),
         QueueItem(TASK_AP_S, false),
-        QueueItem(TASK_BOARD, false),
-        QueueItem(TASK_STANDALONE, false),
+        QueueItem(TASK_HIGH_LOW, false),
+        QueueItem(TASK_FISHING, false),
+        QueueItem(TASK_PUKA_FIGHT, false),
     )
 
     data class AndroidUiState(
@@ -411,13 +560,16 @@ object AndroidUiStateStore {
         val notifyEventDone: Boolean = true,
         val notifyEventError: Boolean = true,
         val notifyEventMaintenance: Boolean = true,
-        val selectedEditMode: String = TASK_DAILY,
+        val startGame: StartGameConfig = StartGameConfig(),
         val daily: DailyConfig = DailyConfig(),
         val clearSolo: LiveTaskConfig = defaultClearSolo(),
         val multiGrade: LiveTaskConfig = defaultMultiGrade(),
         val multiParty: LiveTaskConfig = defaultMultiParty(),
         val targetScore: LiveTaskConfig = defaultTargetScore(),
         val apS: ApSConfig = ApSConfig(),
+        val highLow: HighLowConfig = HighLowConfig(),
+        val fishing: FishingConfig = FishingConfig(),
+        val pukaFight: PukaFightConfig = PukaFightConfig(),
         val board: BoardConfig = BoardConfig(),
         val standalone: StandaloneConfig = StandaloneConfig(),
         val queueItems: List<QueueItem> = defaultQueueItems(),
@@ -429,22 +581,25 @@ object AndroidUiStateStore {
         }.joinToString(",").ifEmpty { "done,error,maintenance" }
 
         fun toJson(): JSONObject = JSONObject().apply {
-            put("schema_version", 2)
+            put("schema_version", 3)
             put("offset_ms", offsetMs)
             put("vision_offset_ms", visionOffsetMs)
             put("note_speed", noteSpeed.coerceIn(1.0, 15.0))
             put("continue_on_error", continueOnError)
-            // 顶层保留 notify_* 字段，与 Python android_entry.py init_runtime / save_ui_state 自动同步
+            // 顶层保留 notify_* 字段，与 Python android_entry.py 自动同步
             put("notify_channel", notifyChannel)
             put("notify_target", notifyTarget)
             put("notify_events", notifyEventsString())
-            put("selected_edit_mode", selectedEditMode)
+            put(TASK_START_GAME, startGame.toJson())
             put(TASK_DAILY, daily.toJson())
             put(TASK_CLEAR_SOLO, clearSolo.toJson())
             put(TASK_MULTI_GRADE, multiGrade.toJson())
             put(TASK_MULTI_PARTY, multiParty.toJson())
             put(TASK_TARGET_SCORE, targetScore.toJson())
             put(TASK_AP_S, apS.toJson())
+            put(TASK_HIGH_LOW, highLow.toJson())
+            put(TASK_FISHING, fishing.toJson())
+            put(TASK_PUKA_FIGHT, pukaFight.toJson())
             put(TASK_BOARD, board.toJson())
             put(TASK_STANDALONE, standalone.toJson())
             val qArr = JSONArray()
@@ -470,8 +625,6 @@ object AndroidUiStateStore {
                     .filter { it.isNotEmpty() }
                     .toSet()
                 val hasEv = evSet.isNotEmpty()
-                val rawEdit = obj.optString("selected_edit_mode", TASK_DAILY).trim().lowercase(Locale.US)
-                val editMode = if (rawEdit in ALL_TASK_KEYS) rawEdit else TASK_DAILY
 
                 val parsedQueue = mutableListOf<QueueItem>()
                 val qArr = obj.optJSONArray("queue_items")
@@ -479,7 +632,7 @@ object AndroidUiStateStore {
                     for (i in 0 until qArr.length()) {
                         val item = qArr.optJSONObject(i) ?: continue
                         val key = item.optString("task_key", "").trim().lowercase(Locale.US)
-                        if (key in ALL_TASK_KEYS) {
+                        if (key in QUEUE_TASK_KEYS) {
                             parsedQueue.add(QueueItem(key, item.optBoolean("enabled", false)))
                         }
                     }
@@ -495,13 +648,16 @@ object AndroidUiStateStore {
                     notifyEventDone = if (hasEv) ("done" in evSet) else true,
                     notifyEventError = if (hasEv) ("error" in evSet) else true,
                     notifyEventMaintenance = if (hasEv) ("maintenance" in evSet) else true,
-                    selectedEditMode = editMode,
+                    startGame = StartGameConfig.fromJson(obj.optJSONObject(TASK_START_GAME)),
                     daily = DailyConfig.fromJson(obj.optJSONObject(TASK_DAILY)),
                     clearSolo = LiveTaskConfig.fromJson(obj.optJSONObject(TASK_CLEAR_SOLO), defaultClearSolo()),
                     multiGrade = LiveTaskConfig.fromJson(obj.optJSONObject(TASK_MULTI_GRADE), defaultMultiGrade()),
                     multiParty = LiveTaskConfig.fromJson(obj.optJSONObject(TASK_MULTI_PARTY), defaultMultiParty()),
                     targetScore = LiveTaskConfig.fromJson(obj.optJSONObject(TASK_TARGET_SCORE), defaultTargetScore()),
                     apS = ApSConfig.fromJson(obj.optJSONObject(TASK_AP_S)),
+                    highLow = HighLowConfig.fromJson(obj.optJSONObject(TASK_HIGH_LOW)),
+                    fishing = FishingConfig.fromJson(obj.optJSONObject(TASK_FISHING)),
+                    pukaFight = PukaFightConfig.fromJson(obj.optJSONObject(TASK_PUKA_FIGHT)),
                     board = BoardConfig.fromJson(obj.optJSONObject(TASK_BOARD)),
                     standalone = StandaloneConfig.fromJson(obj.optJSONObject(TASK_STANDALONE)),
                     queueItems = if (parsedQueue.isNotEmpty()) {
@@ -547,8 +703,35 @@ object AndroidUiStateStore {
     fun getStateVersion(): Long = stateVersion
 
     /**
-     * 在主线程 UI 初始化前同步预加载 `<files_dir>/android_ui_state.json`（不依赖 Python 启动，耗时 <1ms）。
-     * 若文件存在且合法，立即填充内存缓存并标记 `loadedFromDisk = true`；若不存在则保留默认态且不写盘。
+     * 解析当前激活配置方案对应的 `android_ui_state.json` 文件路径（含路径防穿越校验）。
+     */
+    fun resolveActiveProfileStateFile(context: Context): File {
+        val filesDir = context.applicationContext.filesDir
+        val defaultFile = File(filesDir, "android_ui_state.json")
+        val profilesIndex = File(filesDir, "profiles.json")
+        if (!profilesIndex.isFile) {
+            return defaultFile
+        }
+        return try {
+            val obj = JSONObject(profilesIndex.readText(Charsets.UTF_8))
+            val activeId = obj.optString("active", "").trim()
+                .ifBlank { obj.optString("active_id", "").trim() }
+            if (activeId.isBlank() || activeId == "default" || !VALID_PROFILE_ID_REGEX.matches(activeId)) {
+                defaultFile
+            } else {
+                val profilesRoot = File(filesDir, "profiles").canonicalFile
+                val candidate = File(File(profilesRoot, activeId), "android_ui_state.json").canonicalFile
+                val prefix = profilesRoot.path + File.separator
+                if (candidate.path.startsWith(prefix)) candidate else defaultFile
+            }
+        } catch (_: Throwable) {
+            defaultFile
+        }
+    }
+
+    /**
+     * 主线程 UI 初始化前同步预加载当前活跃方案的 `android_ui_state.json`（耗时 <1ms，无需等待 Python）。
+     * 若文件存在且合法则立即加载并标记 `loadedFromDisk = true`；若不存在保持默认且不覆写磁盘。
      */
     fun preloadFromDiskSync(context: Context): AndroidUiState {
         synchronized(stateLock) {
@@ -557,7 +740,7 @@ object AndroidUiStateStore {
                 return cachedState
             }
             diskPreloadAttempted = true
-            val file = File(context.applicationContext.filesDir, "android_ui_state.json")
+            val file = resolveActiveProfileStateFile(context)
             if (file.isFile) {
                 try {
                     val raw = file.readText(Charsets.UTF_8)
@@ -573,14 +756,14 @@ object AndroidUiStateStore {
 
     fun normalizeQueueItems(items: List<QueueItem>): List<QueueItem> {
         val seen = LinkedHashSet<String>()
-        val result = ArrayList<QueueItem>(ALL_TASK_KEYS.size)
+        val result = ArrayList<QueueItem>(QUEUE_TASK_KEYS.size)
         for (it in items) {
-            if (it.taskKey in ALL_TASK_KEYS && seen.add(it.taskKey)) {
+            if (it.taskKey in QUEUE_TASK_KEYS && seen.add(it.taskKey)) {
                 result.add(it)
             }
         }
         val defaults = defaultQueueItems().associateBy { it.taskKey }
-        for (key in ALL_TASK_KEYS) {
+        for (key in QUEUE_TASK_KEYS) {
             if (seen.add(key)) {
                 result.add(defaults[key] ?: QueueItem(key, false))
             }
@@ -588,7 +771,11 @@ object AndroidUiStateStore {
         return result
     }
 
-    fun loadFromBridge(bridge: AndroidHostBridge, fallbackOffsetMs: Double? = null, fallbackNoteSpeed: Double? = null): AndroidUiState {
+    fun loadFromBridge(
+        bridge: AndroidHostBridge,
+        fallbackOffsetMs: Double? = null,
+        fallbackNoteSpeed: Double? = null,
+    ): AndroidUiState {
         val verAtEntry = synchronized(stateLock) {
             if (loadedFromDisk) {
                 return cachedState
@@ -613,7 +800,6 @@ object AndroidUiStateStore {
             ) to false
         }
         val applied = synchronized(stateLock) {
-            // 若期间已有磁盘加载或用户实时编辑，绝不用默认值或旧快照回滚用户改动
             if (loadedFromDisk || stateVersion != verAtEntry) {
                 return cachedState
             }
@@ -626,6 +812,34 @@ object AndroidUiStateStore {
         }
         bridge.notifyUiStateChanged()
         return applied
+    }
+
+    /**
+     * 切换配置方案后强制重载内存态并通知主界面与悬浮窗热刷新。
+     */
+    fun reloadAfterProfileSwitch(
+        bridge: AndroidHostBridge,
+        uiStateJsonObj: JSONObject?,
+        fallbackOffsetMs: Double? = null,
+        fallbackNoteSpeed: Double? = null,
+    ): AndroidUiState {
+        val next = if (uiStateJsonObj != null && uiStateJsonObj.length() > 0) {
+            AndroidUiState.fromJson(uiStateJsonObj)
+        } else {
+            AndroidUiState(
+                offsetMs = fallbackOffsetMs ?: -20.0,
+                noteSpeed = (fallbackNoteSpeed ?: 10.0).coerceIn(1.0, 15.0),
+            )
+        }
+        val normalized = next.copy(queueItems = normalizeQueueItems(next.queueItems))
+        synchronized(stateLock) {
+            cachedState = normalized
+            loadedFromDisk = true
+            diskPreloadAttempted = true
+            stateVersion += 1L
+        }
+        bridge.notifyUiStateChanged()
+        return normalized
     }
 
     fun updateState(bridge: AndroidHostBridge, newState: AndroidUiState, notifyListeners: Boolean = true) {
@@ -691,15 +905,33 @@ object AndroidUiStateStore {
         return next
     }
 
+    /**
+     * 启动前权限防呆检查（主界面与悬浮窗共用）：
+     * 未授权屏幕共享截帧或未授权 Shizuku 时返回明确中文提示并阻止空跑。
+     */
+    fun checkStartPrerequisites(bridge: AndroidHostBridge, isCaptureRunning: Boolean): String? {
+        if (!isCaptureRunning) {
+            return "尚未开启屏幕共享截帧，请先回主界面「设置」点「授权截屏」"
+        }
+        if (!bridge.touchClient.hasPermission()) {
+            return "Shizuku 尚未授权，请先在主界面「设置」完成 Shizuku 授权"
+        }
+        return null
+    }
+
     fun taskDisplayName(taskKey: String): String = when (taskKey) {
+        TASK_START_GAME -> "启动游戏"
         TASK_DAILY -> "一键日常"
         TASK_CLEAR_SOLO -> "单人清体力"
         TASK_MULTI_GRADE -> "多人公开匹配"
         TASK_MULTI_PARTY -> "多人派对房"
         TASK_TARGET_SCORE -> "目标刷分"
         TASK_AP_S -> "自动补 AP/S"
+        TASK_HIGH_LOW -> "猜高低"
+        TASK_FISHING -> "自动钓鱼"
+        TASK_PUKA_FIGHT -> "浮排大战"
         TASK_BOARD -> "自动点面板"
-        TASK_STANDALONE -> "单机打歌"
+        TASK_STANDALONE -> "独立打歌"
         else -> taskKey
     }
 
@@ -710,6 +942,11 @@ object AndroidUiStateStore {
     }
 
     fun taskSummary(state: AndroidUiState, taskKey: String, hasSavedBoardPlan: Boolean = true): String = when (taskKey) {
+        TASK_START_GAME -> {
+            val pkg = state.startGame.packageName.ifBlank { "默认包名" }
+            "拉起 $pkg · 超时 ${state.startGame.timeoutS}s"
+        }
+
         TASK_DAILY -> {
             val n = state.daily.selectedJobs().size
             "已选 $n/7 项 · 0钻保护"
@@ -757,6 +994,39 @@ object AndroidUiStateStore {
             "$tgt · $diffs · ${shortPlayMethod(c.playMethod)}$runs"
         }
 
+        TASK_HIGH_LOW -> {
+            val c = state.highLow
+            val stLabel = when (c.strategy) {
+                "aggressive" -> "激进"
+                "conservative" -> "保守"
+                else -> "稳健"
+            }
+            val cap = if (c.maxCoins > 0) "止盈${c.maxCoins}" else "不限币"
+            "$stLabel · $cap · 0钻保护"
+        }
+
+        TASK_FISHING -> {
+            val c = state.fishing
+            val tgt = when {
+                c.once -> "单次"
+                c.targetCatches > 0 -> "目标${c.targetCatches}条"
+                else -> "持续钓"
+            }
+            String.format(Locale.US, "%s · 前瞻%.2fs · %dfps", tgt, c.lead, c.fps)
+        }
+
+        TASK_PUKA_FIGHT -> {
+            val c = state.pukaFight
+            val sz = if (c.boardSize == "auto") "自动棋盘" else c.boardSize.uppercase(Locale.US)
+            val tgt = when {
+                c.once -> "单局"
+                c.targetWins > 0 -> "胜${c.targetWins}场"
+                c.targetGames > 0 -> "${c.targetGames}局"
+                else -> "持续对战"
+            }
+            "$sz · $tgt · 0钻保护"
+        }
+
         TASK_BOARD -> {
             if (!hasSavedBoardPlan) {
                 "尚未导入面板方案"
@@ -801,10 +1071,67 @@ object AndroidUiStateStore {
         }
     }
 
-    fun buildTaskQueuePayloadJson(state: AndroidUiState, hasSavedBoardPlan: Boolean): QueueBuildResult {
+    private fun wrapQueueRoot(state: AndroidUiState, steps: JSONArray): String {
+        val root = JSONObject().apply {
+            put("continue_on_error", state.continueOnError)
+            put("offset_ms", state.offsetMs)
+            put("vision_offset_ms", state.visionOffsetMs)
+            put("note_speed", state.noteSpeed.coerceIn(1.0, 15.0))
+            put("notify_channel", state.notifyChannel)
+            put("notify_target", state.notifyTarget)
+            put("notify_events", state.notifyEventsString())
+            put("tasks", steps)
+        }
+        return root.toString()
+    }
+
+    fun buildStandaloneStepQueueJson(state: AndroidUiState): QueueBuildResult {
+        val c = state.standalone
+        if (c.playMethod == "chart" && !c.autoDetect && c.songQuery.isBlank()) {
+            return QueueBuildResult(
+                ok = false,
+                error = "独立打歌：看谱模式下请先选择曲目或开启「自动识曲」",
+            )
+        }
+        val step = JSONObject().apply {
+            put("mode", "standalone")
+            put("play_method", c.playMethod)
+            put("song_query", c.songQuery.trim())
+            put("auto_detect", c.autoDetect)
+            put("difficulty", c.difficulty)
+            put("loop_mode", c.loopMode)
+            put("no_life_guard", c.noLifeGuard)
+            put("wait_for_hud", true)
+        }
+        c.humanize.applyToStepPayload(step, isChart = c.playMethod == "chart")
+        val steps = JSONArray().put(step)
+        return QueueBuildResult(ok = true, payloadJson = wrapQueueRoot(state, steps), stepCount = 1)
+    }
+
+    fun buildBoardStepQueueJson(state: AndroidUiState, hasSavedBoardPlan: Boolean): QueueBuildResult {
+        if (!hasSavedBoardPlan) {
+            return QueueBuildResult(
+                ok = false,
+                error = "自动点面板：尚未导入面板方案，请先在「小工具」页面抓取或从剪贴板导入 JSON",
+            )
+        }
+        val c = state.board
+        val step = JSONObject().apply {
+            put("mode", "board")
+            put("fast_path", c.fastPath)
+            put("equip_connect_cards", c.equipConnectCards)
+            put("skip_if_matched", c.skipIfMatched)
+            put("reconcile", c.reconcile)
+            put("dry_run", c.dryRun)
+        }
+        val steps = JSONArray().put(step)
+        return QueueBuildResult(ok = true, payloadJson = wrapQueueRoot(state, steps), stepCount = 1)
+    }
+
+    fun buildTaskQueuePayloadJson(state: AndroidUiState, hasSavedBoardPlan: Boolean = true): QueueBuildResult {
         val enabledItems = normalizeQueueItems(state.queueItems).filter { it.enabled }
         if (enabledItems.isEmpty()) {
-            return QueueBuildResult(ok = false, error = "请至少勾选 1 个任务再开始执行")
+            return QueueBuildResult(ok = false, error = "请至少勾选 1 个队列任务再开始执行")
         }
 
         val warnings = mutableListOf<String>()
@@ -812,6 +1139,19 @@ object AndroidUiStateStore {
 
         for (item in enabledItems) {
             when (item.taskKey) {
+                TASK_START_GAME -> {
+                    val c = state.startGame
+                    steps.put(
+                        JSONObject().apply {
+                            put("mode", "start_game")
+                            if (c.packageName.isNotBlank()) {
+                                put("package", c.packageName.trim())
+                            }
+                            put("timeout_s", c.timeoutS.coerceIn(10, 300))
+                        },
+                    )
+                }
+
                 TASK_DAILY -> {
                     val jobs = state.daily.selectedJobs()
                     if (jobs.isEmpty()) {
@@ -907,7 +1247,7 @@ object AndroidUiStateStore {
                 TASK_TARGET_SCORE -> {
                     val c = state.targetScore
                     if (c.targetScore <= 0L) {
-                        return QueueBuildResult(ok = false, error = "目标刷分：请先在详细设置中填写大于 0 的目标分数")
+                        return QueueBuildResult(ok = false, error = "目标刷分：请先点「⚙ 配置」填写大于 0 的目标分数")
                     }
                     val step = JSONObject().apply {
                         put("mode", "target_score")
@@ -949,63 +1289,72 @@ object AndroidUiStateStore {
                     steps.put(step)
                 }
 
-                TASK_BOARD -> {
-                    if (!hasSavedBoardPlan) {
-                        return QueueBuildResult(
-                            ok = false,
-                            error = "自动点面板：尚未导入面板方案，请先在详细设置中抓取或从剪贴板导入 JSON",
-                        )
-                    }
-                    val c = state.board
+                TASK_HIGH_LOW -> {
+                    val c = state.highLow
                     steps.put(
                         JSONObject().apply {
-                            put("mode", "board")
-                            put("fast_path", c.fastPath)
-                            put("equip_connect_cards", c.equipConnectCards)
-                            put("skip_if_matched", c.skipIfMatched)
-                            put("reconcile", c.reconcile)
-                            put("dry_run", c.dryRun)
+                            put("mode", "high_low")
+                            put("strategy", c.strategy)
+                            put("max_coins", c.maxCoins.coerceAtLeast(0))
+                            put("max_games", c.maxGames.coerceAtLeast(0))
+                            put("max_seconds", c.maxSeconds.coerceAtLeast(0))
+                            put("auto_nav", c.autoNav)
                         },
                     )
                 }
 
+                TASK_FISHING -> {
+                    val c = state.fishing
+                    steps.put(
+                        JSONObject().apply {
+                            put("mode", "fishing")
+                            put("target_catches", c.targetCatches.coerceAtLeast(0))
+                            put("target_streak", c.targetStreak.coerceAtLeast(0))
+                            put("max_seconds", c.maxSeconds.coerceAtLeast(0))
+                            put("once", c.once)
+                            put("auto_nav", c.autoNav)
+                            put("lead", c.lead.coerceIn(0.0, 0.8))
+                            put("fps", c.fps.coerceIn(10, 60))
+                        },
+                    )
+                }
+
+                TASK_PUKA_FIGHT -> {
+                    val c = state.pukaFight
+                    steps.put(
+                        JSONObject().apply {
+                            put("mode", "puka_fight")
+                            put("difficulty", c.difficulty)
+                            put("board_size", c.boardSize)
+                            put("target_games", c.targetGames.coerceAtLeast(0))
+                            put("target_wins", c.targetWins.coerceAtLeast(0))
+                            put("max_seconds", c.maxSeconds.coerceAtLeast(0))
+                            put("move_delay", c.moveDelay.coerceIn(0.05, 3.0))
+                            put("once", c.once)
+                            put("auto_nav", c.autoNav)
+                        },
+                    )
+                }
+
+                TASK_BOARD -> {
+                    val b = buildBoardStepQueueJson(state, hasSavedBoardPlan)
+                    if (!b.ok) return b
+                    val arr = JSONObject(b.payloadJson).getJSONArray("tasks")
+                    steps.put(arr.getJSONObject(0))
+                }
+
                 TASK_STANDALONE -> {
-                    val c = state.standalone
-                    if (c.playMethod == "chart" && !c.autoDetect && c.songQuery.isBlank()) {
-                        return QueueBuildResult(
-                            ok = false,
-                            error = "单机打歌：看谱模式下请先选择曲目或开启「自动识曲」",
-                        )
-                    }
-                    val step = JSONObject().apply {
-                        put("mode", "standalone")
-                        put("play_method", c.playMethod)
-                        put("song_query", c.songQuery.trim())
-                        put("auto_detect", c.autoDetect)
-                        put("difficulty", c.difficulty)
-                        put("loop_mode", c.loopMode)
-                        put("no_life_guard", c.noLifeGuard)
-                        put("wait_for_hud", true)
-                    }
-                    c.humanize.applyToStepPayload(step, isChart = c.playMethod == "chart")
-                    steps.put(step)
+                    val s = buildStandaloneStepQueueJson(state)
+                    if (!s.ok) return s
+                    val arr = JSONObject(s.payloadJson).getJSONArray("tasks")
+                    steps.put(arr.getJSONObject(0))
                 }
             }
         }
 
-        val root = JSONObject().apply {
-            put("continue_on_error", state.continueOnError)
-            put("offset_ms", state.offsetMs)
-            put("vision_offset_ms", state.visionOffsetMs)
-            put("note_speed", state.noteSpeed.coerceIn(1.0, 15.0))
-            put("notify_channel", state.notifyChannel)
-            put("notify_target", state.notifyTarget)
-            put("notify_events", state.notifyEventsString())
-            put("tasks", steps)
-        }
         return QueueBuildResult(
             ok = true,
-            payloadJson = root.toString(),
+            payloadJson = wrapQueueRoot(state, steps),
             warnings = warnings,
             stepCount = steps.length(),
         )

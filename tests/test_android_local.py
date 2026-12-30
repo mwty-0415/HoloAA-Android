@@ -1028,6 +1028,323 @@ class TestAndroidLocalMilestoneM0(unittest.TestCase):
         self.assertIs(classify(wide_items, wide_frame), Screen.MULTI_SONG_SELECT)
         self.assertIsNotNone(find_multi_pickup(wide_items, multi_pickup_btn_roi(1600, 720)))
 
+    def test_batch_c_wide_20_9_multi_lb_cost_anchor_buffer_retry_and_16_9_identity(self) -> None:
+        """批次 C：20:9 共同演出难度页卡体力回归（首帧缓冲、EASY 锚点/兜底 705、胶囊读取、重试重算与 16:9 恒等）。"""
+        from holodreams_auto.config import Config
+        from holodreams_auto.nav.navigator import BTN_MULTI_LB_COST, GameNavigator
+        from holodreams_auto.nav.screens import Screen
+        from holodreams_auto.result_reader import OcrItem
+
+        frame20 = np.full((900, 2000, 3), 25, dtype=np.uint8)
+        frame16 = np.full((720, 1280, 3), 25, dtype=np.uint8)
+
+        # 1) 16:9 数学恒等：无火焰钮时仍返回 BTN_MULTI_LB_COST
+        nav16 = GameNavigator(Config(), source=None, touch=None, ocr=None)
+        nav16._frame = frame16
+        nav16.last_screen = Screen.MULTI_DIFFICULTY
+        nav16._items = [OcrItem(725, 650, 48, 22, "EASY")]
+        self.assertEqual(nav16._multi_lb_cost_point(), BTN_MULTI_LB_COST)
+
+        # 2) 20:9 无火焰钮时：优先按 EASY 锚点 (x≈845 -> 705, 652)，无 EASY 时兜底 wide_x(722)≈706，绝不落到 576
+        nav20 = GameNavigator(Config(), source=None, touch=None, ocr=None)
+        nav20._frame = frame20
+        nav20.last_screen = Screen.MULTI_DIFFICULTY
+        nav20._items = [
+            OcrItem(550, 640, 56, 24, "普通"),
+            OcrItem(540, 588, 56, 22, "有MV"),
+            OcrItem(670, 588, 92, 24, "×3 | 🎁×17"),
+            OcrItem(820, 650, 50, 24, "EASY"),
+        ]
+        pt_easy = nav20._multi_lb_cost_point()
+        self.assertLessEqual(abs(pt_easy[0] - 705), 4, f"EASY 锚点应落在 ~705 而非 {pt_easy}")
+        self.assertEqual(pt_easy[1], 652)
+        disp_val, red_flag = nav20._displayed_lb_cost()
+        self.assertEqual(disp_val, 3)
+        self.assertFalse(red_flag)
+
+        nav20_no_easy = GameNavigator(Config(), source=None, touch=None, ocr=None)
+        nav20_no_easy._frame = frame20
+        nav20_no_easy.last_screen = Screen.MULTI_DIFFICULTY
+        nav20_no_easy._items = [OcrItem(670, 588, 92, 24, "×3 | 🎁×17")]
+        pt_fb = nav20_no_easy._multi_lb_cost_point()
+        self.assertLessEqual(abs(pt_fb[0] - 706), 4, f"无 EASY 兜底应落在 ~706 而非 {pt_fb}")
+        self.assertEqual(nav20_no_easy._displayed_lb_cost()[0], 3)
+
+        # 3) 首帧无火焰钮过渡帧缓冲：缓冲 0.4s 重检后命中火焰钮与 ×3，直接跳过弹窗不误点
+        flame_frm = frame20.copy()
+        fx_px = round(705 * 2000 / 1280.0)
+        fy_px = round(651 * 900 / 720.0)
+        cv2.circle(flame_frm, (fx_px, fy_px), 24, (40, 120, 235), -1)
+
+        class _BufferSkipNav(GameNavigator):
+            def __init__(self) -> None:
+                super().__init__(Config(), source=None, touch=None, ocr=None)
+                self._frame = frame20.copy()
+                self.last_screen = Screen.MULTI_DIFFICULTY
+                self._items = [OcrItem(1080, 40, 68, 24, "10/10")]
+                self.look_calls = 0
+                self.taps: list[tuple[tuple[int, int], str]] = []
+
+            def _sleep(self, _seconds: float) -> None:
+                pass
+
+            def tap(self, point, what: str = "") -> None:
+                self.taps.append(((int(point[0]), int(point[1])), what))
+
+            def look(self, still_ok: bool = False):
+                self.look_calls += 1
+                self._frame = flame_frm
+                self.last_screen = Screen.MULTI_DIFFICULTY
+                self._items = [
+                    OcrItem(1080, 40, 68, 24, "10/10"),
+                    OcrItem(670, 588, 92, 24, "×3 | 🎁×17"),
+                ]
+                return Screen.MULTI_DIFFICULTY, self._items
+
+        bnav = _BufferSkipNav()
+        eff = bnav.set_boost_cost(3)
+        self.assertEqual(eff, 3)
+        self.assertGreaterEqual(bnav.look_calls, 1)
+        self.assertEqual(bnav.taps, [], "缓冲重检后已读出 ×3 应直接跳过弹窗")
+
+        # 4) 重试分支（poll_i==2）：先复核最新帧，若已显示目标值则提前返回；否则重算火焰钮新坐标再点
+        class _RetryRecomputeNav(GameNavigator):
+            def __init__(self, resolve_on_retry: bool) -> None:
+                super().__init__(Config(), source=None, touch=None, ocr=None)
+                self.resolve_on_retry = resolve_on_retry
+                self._frame = frame20.copy()
+                self.last_screen = Screen.MULTI_DIFFICULTY
+                self._items = [OcrItem(1080, 40, 68, 24, "10/10")]
+                self.polls = 0
+                self.taps: list[tuple[tuple[int, int], str]] = []
+
+            def _sleep(self, _seconds: float) -> None:
+                pass
+
+            def tap(self, point, what: str = "") -> None:
+                self.taps.append(((int(point[0]), int(point[1])), what))
+
+            def look(self, still_ok: bool = False):
+                self.polls += 1
+                # 第 1 次为首帧缓冲重检（仍无火焰钮与胶囊），随后 poll 阶段出现真实火焰钮
+                if self.polls >= 4:
+                    self._frame = flame_frm
+                    its = [OcrItem(1080, 40, 68, 24, "10/10")]
+                    if self.resolve_on_retry:
+                        its.append(OcrItem(670, 588, 92, 24, "×5 | 🎁×17"))
+                    else:
+                        its.append(OcrItem(670, 588, 92, 24, "×3 | 🎁×17"))
+                    self.last_screen = Screen.MULTI_DIFFICULTY
+                    self._items = its
+                    return Screen.MULTI_DIFFICULTY, its
+                if not self.resolve_on_retry and self.polls >= 6:
+                    self.last_screen = Screen.LB_SETTING
+                    self._items = [OcrItem(899, 115, 122, 27, "充能设定"), OcrItem(1061, 648, 47, 25, "决定")]
+                    return Screen.LB_SETTING, self._items
+                self.last_screen = Screen.MULTI_DIFFICULTY
+                self._items = [OcrItem(1080, 40, 68, 24, "10/10")]
+                return Screen.MULTI_DIFFICULTY, self._items
+
+        r_skip = _RetryRecomputeNav(resolve_on_retry=True)
+        r_skip.set_boost_cost(5)
+        self.assertEqual([lbl for _, lbl in r_skip.taps], ["充能设定"], "poll_i==2 复检已达标应提前返回不再重试点击")
+
+        r_recalc = _RetryRecomputeNav(resolve_on_retry=False)
+        r_recalc.set_boost_cost(5)
+        retry_pts = [pt for pt, lbl in r_recalc.taps if lbl == "充能设定(重试)"]
+        self.assertTrue(len(retry_pts) >= 1)
+        self.assertLessEqual(abs(retry_pts[0][0] - 705), 4, "重试分支必须用最新帧重算火焰钮坐标")
+
+    def test_batch_c_mobile_minigames_pure_python_engines_and_zero_diamond_guard(self) -> None:
+        """批次 C：移动端纯净 Python 小游戏（猜高低/自动钓鱼/浮排大战）决策、求解器、触点释放与 0 钻石拦截。"""
+        from holodreams_auto.config import Config
+        from holodreams_auto.mobile_minigames import (
+            HighLowEngine,
+            PukaFightSolver,
+            decide_fishing_hold,
+            detect_fishing_bar_state,
+            detect_puka_board,
+            parse_card_rank,
+            run_mobile_fishing,
+            run_mobile_high_low,
+            run_mobile_puka_fight,
+        )
+        from holodreams_auto.nav.navigator import GameNavigator
+        from holodreams_auto.nav.screens import Screen, wide_roi
+        from holodreams_auto.result_reader import OcrItem
+
+        # 1) 猜高低概率决策引擎（牌面解析、极值必选、Joker 规则、记牌与止盈）
+        self.assertEqual(parse_card_rank("A"), 14)
+        self.assertEqual(parse_card_rank("10"), 10)
+        self.assertEqual(parse_card_rank("JOKER"), 15)
+        eng = HighLowEngine(strategy="balanced", include_jokers=1)
+        self.assertEqual(eng.decide(2, current_coins=0, max_coins=20000).action, "high")
+        self.assertEqual(eng.decide(15, current_coins=0, max_coins=20000).action, "low")
+        self.assertEqual(eng.decide(7, current_coins=25000, max_coins=20000).action, "cashout")
+        # 记牌：把所有 2..7 记完后，当前 8 必然选 high
+        for r in range(2, 8):
+            for _ in range(4):
+                eng.record_seen(r)
+        self.assertEqual(eng.decide(8, current_coins=0, max_coins=20000).action, "high")
+
+        # 猜高低 0 钻石拦截验证
+        class _DangerMiniNav(GameNavigator):
+            def __init__(self, items_seq) -> None:
+                super().__init__(Config(), source=None, touch=_DummyTouch(), ocr=None)  # type: ignore[arg-type]
+                self._frame = np.zeros((720, 1600, 3), dtype=np.uint8)
+                self._seq = list(items_seq)
+                self._idx = 0
+                self.taps: list[tuple[tuple[int, int], str]] = []
+
+            def _sleep(self, _seconds: float) -> None:
+                pass
+
+            def tap(self, point, what: str = "") -> None:
+                self.taps.append(((int(point[0]), int(point[1])), what))
+
+            def look(self, still_ok: bool = False):
+                its = self._seq[min(self._idx, len(self._seq) - 1)]
+                self._idx += 1
+                self._items = its
+                self.last_screen = Screen.UNKNOWN
+                return Screen.UNKNOWN, its
+
+        class _DummyTouch:
+            def __init__(self) -> None:
+                self.released = 0
+                self.downs = 0
+                self.ups = 0
+
+            def down(self, f, x, y):
+                self.downs += 1
+
+            def up(self, f):
+                self.ups += 1
+
+            def flush(self):
+                pass
+
+            def release_all(self):
+                self.released += 1
+
+        hl_danger = _DangerMiniNav(
+            [[OcrItem(520, 320, 240, 30, "消耗红色钻石继续"), OcrItem(440, 540, 90, 30, "取消")]]
+        )
+        hl_res = run_mobile_high_low(hl_danger, auto_nav=False)
+        self.assertTrue(hl_res["danger_blocked"])
+        self.assertTrue(any("安全取消付费提示" in lbl for _, lbl in hl_danger.taps))
+        self.assertGreaterEqual(hl_danger.touch.released, 1)
+
+        # 2) 自动钓鱼：20:9 张力条视觉检测 + 前瞻控条 + 完整抛竿/咬钩/结算循环与触点释放
+        bar_frm = np.zeros((720, 1600, 3), dtype=np.uint8)
+        rx, ry, rw, rh = wide_roi((360, 560, 560, 95), 1600, 720, anchor="center")
+        bx0, by0 = round(rx * 1600 / 1280), round(ry)
+        bx1, by1 = round((rx + rw) * 1600 / 1280), round(ry + rh)
+        bw = bx1 - bx0
+        # 绿色安全区放在 [0.55..0.80]，白色游标放在 0.25（在目标左侧，应按住）
+        bar_frm[by0 + 15 : by1 - 15, bx0 + int(bw * 0.55) : bx0 + int(bw * 0.80)] = (80, 230, 60)
+        bar_frm[by0 + 10 : by1 - 10, bx0 + int(bw * 0.24) : bx0 + int(bw * 0.26)] = (255, 255, 255)
+        bar_st = detect_fishing_bar_state(bar_frm)
+        self.assertTrue(bar_st.active)
+        self.assertLess(bar_st.cursor, bar_st.zone_low)
+        self.assertTrue(decide_fishing_hold(bar_st, lead=0.20))
+
+        class _FishNav(GameNavigator):
+            def __init__(self) -> None:
+                self._dummy_touch = _DummyTouch()
+                self._src_frames = [bar_frm, np.zeros((720, 1600, 3), dtype=np.uint8)]
+                self._src_idx = 0
+                super().__init__(Config(), source=self, touch=self._dummy_touch, ocr=None)  # type: ignore[arg-type]
+                self.size = (1600, 720)
+                self._frame = np.zeros((720, 1600, 3), dtype=np.uint8)
+                self.step = 0
+                self.taps: list[str] = []
+
+            def grab(self):
+                f = self._src_frames[min(self._src_idx, len(self._src_frames) - 1)]
+                self._src_idx += 1
+                return f, time.perf_counter()
+
+            def _sleep(self, _seconds: float) -> None:
+                pass
+
+            def tap(self, point, what: str = "") -> None:
+                self.taps.append(what)
+
+            def look(self, still_ok: bool = False):
+                self.step += 1
+                if self.step == 1:
+                    self._frame = np.zeros((720, 1600, 3), dtype=np.uint8)
+                    its = [OcrItem(1040, 570, 90, 30, "抛竿")]
+                elif self.step == 2:
+                    self._frame = np.zeros((720, 1600, 3), dtype=np.uint8)
+                    its = [OcrItem(600, 260, 100, 30, "咬钩")]
+                else:
+                    self._frame = np.zeros((720, 1600, 3), dtype=np.uint8)
+                    its = [OcrItem(580, 260, 120, 30, "钓到了"), OcrItem(600, 600, 90, 30, "继续")]
+                self._items = its
+                self.last_screen = Screen.UNKNOWN
+                return Screen.UNKNOWN, its
+
+        fnav = _FishNav()
+        fres = run_mobile_fishing(fnav, once=True, auto_nav=False, fps=60)
+        self.assertEqual(fres["catches"], 1)
+        self.assertEqual(fres["streak"], 1)
+        self.assertIn("移动钓鱼·抛竿", fnav.taps)
+        self.assertIn("移动钓鱼·咬钩提竿", fnav.taps)
+        self.assertIn("移动钓鱼·结算继续", fnav.taps)
+        self.assertGreaterEqual(fnav._dummy_touch.downs, 1)
+        self.assertGreaterEqual(fnav._dummy_touch.released, 1)
+
+        # 3) 浮排大战：3×4 与 4×4 纯 Python 求解器（必胜、必堵、胜负判定、<120ms）与盘面视觉识别
+        s34 = PukaFightSolver(3, 4)
+        # 3×4 第一行已有两枚我方棋子 (0,0),(0,1)，必胜落子应为 (0,2)
+        b_win34 = (1, 1, 0, 0, -1, 0, 0, 0, 0, 0, 0, 0)
+        t0 = time.perf_counter()
+        mv_w34 = s34.best_move(b_win34, player=1)
+        self.assertEqual(mv_w34, (0, 2))
+        self.assertLess(time.perf_counter() - t0, 0.12)
+        self.assertEqual(s34.check_winner(s34.apply_move(b_win34, 2, 1)), 1)
+
+        # 3×4 敌方第二行两连 (-1,-1,0,0)，我方无一步胜，必须堵在 (1,2)
+        b_blk34 = (1, 0, 0, 0, -1, -1, 0, 0, 0, 0, 0, 0)
+        self.assertEqual(s34.best_move(b_blk34, player=1), (1, 2))
+
+        # 4×4 求解器：主对角线 3 连必胜落 (3,3) 且耗时 < 120ms
+        s44 = PukaFightSolver(4, 4)
+        b_win44 = (
+            1, 0, 0, -1,
+            0, 1, 0, -1,
+            0, 0, 1, 0,
+            0, 0, 0, 0,
+        )
+        t1 = time.perf_counter()
+        self.assertEqual(s44.best_move(b_win44, player=1), (3, 3))
+        self.assertLess(time.perf_counter() - t1, 0.12)
+
+        # 4×4 20:9 宽屏盘面视觉识别
+        puka_frm = np.full((720, 1600, 3), 35, dtype=np.uint8)
+        prx, pry, prw, prh = wide_roi((300, 120, 680, 480), 1600, 720, anchor="center")
+        # 在 (0,0) 绘蓝色我方棋子，(0,1) 绘红色敌方棋子
+        c00_x = round((prx + prw / 8.0) * 1600 / 1280)
+        c00_y = round(pry + prh / 8.0)
+        c01_x = round((prx + 3.0 * prw / 8.0) * 1600 / 1280)
+        cv2.circle(puka_frm, (c00_x, c00_y), 26, (235, 160, 30), -1)  # BGR 蓝
+        cv2.circle(puka_frm, (c01_x, c00_y), 26, (30, 40, 235), -1)  # BGR 红
+        det_b = detect_puka_board(puka_frm, board_size="4x4")
+        self.assertIsNotNone(det_b)
+        assert det_b is not None
+        self.assertEqual(det_b.board[0], 1)
+        self.assertEqual(det_b.board[1], -1)
+        self.assertEqual(det_b.board[2], 0)
+
+        puka_danger = _DangerMiniNav(
+            [[OcrItem(520, 320, 220, 30, "购买钻石入场券"), OcrItem(440, 540, 90, 30, "取消")]]
+        )
+        pres = run_mobile_puka_fight(puka_danger, once=True, auto_nav=False)
+        self.assertTrue(pres["danger_blocked"])
+        self.assertGreaterEqual(puka_danger.touch.released, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

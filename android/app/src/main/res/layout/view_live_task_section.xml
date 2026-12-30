@@ -2,100 +2,126 @@
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
     android:layout_width="match_parent"
     android:layout_height="wrap_content"
-    android:layout_marginTop="8dp"
-    android:background="#0D000000"
     android:orientation="vertical"
-    android:padding="10dp"
-    android:visibility="gone">
+    android:padding="4dp">
 
     <TextView
         android:id="@+id/txt_live_mode_hint"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:textColor="#374151"
-        android:textSize="12sp"
-        android:textStyle="bold" />
+        android:background="@drawable/bg_card_accent"
+        android:padding="10dp"
+        android:textColor="#1E3A8A"
+        android:textSize="12sp" />
 
-    <!-- 目标分数行（仅目标刷分模式可见） -->
+    <!-- 目标分数（仅目标刷分模式可见） -->
     <LinearLayout
         android:id="@+id/layout_target_score_row"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:layout_marginTop="6dp"
-        android:gravity="center_vertical"
-        android:orientation="horizontal"
+        android:layout_marginTop="10dp"
+        android:orientation="vertical"
         android:visibility="gone">
 
         <TextView
-            android:layout_width="wrap_content"
+            android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:text="@string/label_target_score"
+            android:textColor="#111827"
+            android:textSize="13sp"
             android:textStyle="bold" />
 
         <EditText
             android:id="@+id/edit_live_target_score"
-            android:layout_width="0dp"
+            android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginStart="6dp"
-            android:layout_weight="1"
             android:hint="@string/hint_target_score_only"
-            android:inputType="number" />
+            android:inputType="number"
+            android:minHeight="44dp" />
     </LinearLayout>
 
-    <!-- 执行方式 + 难度 -->
+    <!-- 打歌方式 -->
+    <TextView
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="10dp"
+        android:text="@string/label_play_method"
+        android:textColor="#374151"
+        android:textSize="12sp"
+        android:textStyle="bold" />
+
+    <Spinner
+        android:id="@+id/spinner_live_play_method"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:minHeight="44dp" />
+
+    <!-- 难度 + 单局能耗（两列短字段） -->
     <LinearLayout
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:layout_marginTop="6dp"
-        android:gravity="center_vertical"
+        android:layout_marginTop="8dp"
         android:orientation="horizontal">
 
-        <TextView
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:text="@string/label_play_method" />
-
-        <Spinner
-            android:id="@+id/spinner_live_play_method"
+        <LinearLayout
             android:layout_width="0dp"
             android:layout_height="wrap_content"
-            android:layout_marginStart="4dp"
-            android:layout_weight="1.2" />
+            android:layout_weight="1"
+            android:orientation="vertical">
 
-        <TextView
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:layout_marginStart="6dp"
-            android:text="@string/label_difficulty" />
+            <TextView
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="@string/label_difficulty"
+                android:textColor="#374151"
+                android:textSize="12sp"
+                android:textStyle="bold" />
 
-        <Spinner
-            android:id="@+id/spinner_live_difficulty"
+            <Spinner
+                android:id="@+id/spinner_live_difficulty"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:minHeight="44dp" />
+        </LinearLayout>
+
+        <LinearLayout
             android:layout_width="0dp"
             android:layout_height="wrap_content"
-            android:layout_marginStart="4dp"
-            android:layout_weight="0.8" />
+            android:layout_marginStart="10dp"
+            android:layout_weight="1"
+            android:orientation="vertical">
+
+            <TextView
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="@string/label_lb_cost"
+                android:textColor="#374151"
+                android:textSize="12sp"
+                android:textStyle="bold" />
+
+            <Spinner
+                android:id="@+id/spinner_live_lb_cost"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:minHeight="44dp" />
+        </LinearLayout>
     </LinearLayout>
 
     <!-- 选曲方式 -->
-    <LinearLayout
+    <TextView
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:layout_marginTop="6dp"
-        android:gravity="center_vertical"
-        android:orientation="horizontal">
+        android:layout_marginTop="8dp"
+        android:text="@string/label_song_mode"
+        android:textColor="#374151"
+        android:textSize="12sp"
+        android:textStyle="bold" />
 
-        <TextView
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:text="@string/label_song_mode" />
-
-        <Spinner
-            android:id="@+id/spinner_live_song_mode"
-            android:layout_width="0dp"
-            android:layout_height="wrap_content"
-            android:layout_marginStart="6dp"
-            android:layout_weight="1" />
-    </LinearLayout>
+    <Spinner
+        android:id="@+id/spinner_live_song_mode"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:minHeight="44dp" />
 
     <AutoCompleteTextView
         android:id="@+id/input_live_song"
@@ -104,6 +130,7 @@
         android:layout_marginTop="4dp"
         android:completionThreshold="1"
         android:hint="@string/hint_farm_song"
+        android:minHeight="44dp"
         android:singleLine="true" />
 
     <EditText
@@ -113,50 +140,34 @@
         android:layout_marginTop="4dp"
         android:hint="@string/hint_song_list"
         android:inputType="text"
+        android:minHeight="44dp"
         android:singleLine="true" />
 
-    <!-- 能耗 + 最大局数 -->
-    <LinearLayout
+    <!-- 最大局数 -->
+    <TextView
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:layout_marginTop="6dp"
-        android:gravity="center_vertical"
-        android:orientation="horizontal">
+        android:layout_marginTop="8dp"
+        android:text="@string/label_farm_runs"
+        android:textColor="#374151"
+        android:textSize="12sp"
+        android:textStyle="bold" />
 
-        <TextView
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:text="@string/label_lb_cost" />
-
-        <Spinner
-            android:id="@+id/spinner_live_lb_cost"
-            android:layout_width="0dp"
-            android:layout_height="wrap_content"
-            android:layout_marginStart="4dp"
-            android:layout_weight="1" />
-
-        <TextView
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:layout_marginStart="8dp"
-            android:text="@string/label_farm_runs" />
-
-        <EditText
-            android:id="@+id/edit_live_runs"
-            android:layout_width="0dp"
-            android:layout_height="wrap_content"
-            android:layout_marginStart="4dp"
-            android:layout_weight="0.8"
-            android:hint="@string/hint_farm_runs"
-            android:inputType="number"
-            android:text="0" />
-    </LinearLayout>
+    <EditText
+        android:id="@+id/edit_live_runs"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:hint="@string/hint_farm_runs"
+        android:inputType="number"
+        android:minHeight="44dp"
+        android:text="0" />
 
     <!-- 多人专属选项（Pickup + 切领队） -->
     <LinearLayout
         android:id="@+id/layout_multi_options"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
+        android:layout_marginTop="6dp"
         android:orientation="vertical"
         android:visibility="gone">
 
@@ -165,6 +176,7 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:checked="true"
+            android:minHeight="44dp"
             android:text="@string/label_multi_pickup" />
 
         <com.google.android.material.switchmaterial.SwitchMaterial
@@ -172,6 +184,7 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:checked="false"
+            android:minHeight="44dp"
             android:text="@string/label_multi_reselect_leader" />
     </LinearLayout>
 
@@ -179,52 +192,65 @@
         android:id="@+id/switch_live_clear_boost"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
+        android:layout_marginTop="4dp"
         android:checked="true"
+        android:minHeight="44dp"
         android:text="@string/label_clear_boost" />
 
-    <!-- 活动 Pt / 徽章停止目标 -->
+    <!-- 活动 Pt / 徽章停止目标（2 列） -->
     <LinearLayout
         android:id="@+id/layout_event_targets"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:layout_marginTop="4dp"
-        android:gravity="center_vertical"
+        android:layout_marginTop="8dp"
         android:orientation="horizontal">
 
-        <TextView
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:text="@string/label_target_event_pt"
-            android:textSize="12sp" />
-
-        <EditText
-            android:id="@+id/edit_target_event_pt"
+        <LinearLayout
             android:layout_width="0dp"
             android:layout_height="wrap_content"
-            android:layout_marginStart="4dp"
             android:layout_weight="1"
-            android:hint="0"
-            android:inputType="number"
-            android:text="0"
-            android:textSize="13sp" />
+            android:orientation="vertical">
 
-        <TextView
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:layout_marginStart="6dp"
-            android:text="@string/label_target_event_badges"
-            android:textSize="12sp" />
+            <TextView
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="@string/label_target_event_pt"
+                android:textColor="#374151"
+                android:textSize="12sp" />
 
-        <EditText
-            android:id="@+id/edit_target_event_badges"
+            <EditText
+                android:id="@+id/edit_target_event_pt"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:hint="0"
+                android:inputType="number"
+                android:minHeight="44dp"
+                android:text="0" />
+        </LinearLayout>
+
+        <LinearLayout
             android:layout_width="0dp"
             android:layout_height="wrap_content"
-            android:layout_marginStart="4dp"
+            android:layout_marginStart="10dp"
             android:layout_weight="1"
-            android:hint="0"
-            android:inputType="number"
-            android:text="0"
-            android:textSize="13sp" />
+            android:orientation="vertical">
+
+            <TextView
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="@string/label_target_event_badges"
+                android:textColor="#374151"
+                android:textSize="12sp" />
+
+            <EditText
+                android:id="@+id/edit_target_event_badges"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:hint="0"
+                android:inputType="number"
+                android:minHeight="44dp"
+                android:text="0" />
+        </LinearLayout>
     </LinearLayout>
 
     <!-- 0 钻石道具回体 -->
@@ -232,36 +258,36 @@
         android:id="@+id/switch_live_lb_refill"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
+        android:layout_marginTop="6dp"
         android:checked="false"
+        android:minHeight="44dp"
         android:text="@string/label_lb_refill_zero_diamond" />
 
     <LinearLayout
         android:id="@+id/layout_live_lb_refill_limit"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:gravity="center_vertical"
-        android:orientation="horizontal"
+        android:layout_marginTop="4dp"
+        android:orientation="vertical"
         android:visibility="gone">
 
         <TextView
-            android:layout_width="wrap_content"
+            android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:text="@string/label_lb_refill_limit"
+            android:textColor="#374151"
             android:textSize="12sp" />
 
         <EditText
             android:id="@+id/edit_live_lb_refill_limit"
-            android:layout_width="0dp"
+            android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginStart="6dp"
-            android:layout_weight="1"
             android:hint="@string/hint_lb_refill_limit"
             android:inputType="number"
-            android:text="0"
-            android:textSize="13sp" />
+            android:minHeight="44dp"
+            android:text="0" />
     </LinearLayout>
 
-    <!-- 模式独立看谱拟人化折叠区 -->
     <include
         android:id="@+id/humanize"
         layout="@layout/view_humanize_section" />

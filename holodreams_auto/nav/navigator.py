@@ -2240,12 +2240,36 @@ class GameNavigator(DailyMixin):
         return self.lb_status()
 
     def _multi_lb_cost_point(self) -> tuple[int, int]:
-        """共同演出难度页底部橙红火焰充能钮坐标：优先视觉检出火焰钮，未检出回退居中锚点（16:9 恒等）。"""
+        """共同演出难度页底部橙红火焰充能钮坐标：优先视觉检出火焰钮；宽屏下基于底栏 EASY/NORMAL 相对锚点或 (722,652) 居中映射，16:9 恒等。"""
         sw, sh = self._screen_size()
         flame = detect_multi_lb_flame_button(self._frame)
         if flame is not None:
             return flame
-        return wide_point(BTN_MULTI_LB_COST, sw, sh, anchor="center")
+        if is_wide_aspect(sw, sh):
+            sx = wide_x_scale(sw, sh)
+            easy_x: float | None = None
+            normal_x: float | None = None
+            for it in self._items or ():
+                if it.cy < 595.0 or it.x < 550.0:
+                    continue
+                up = re.sub(r"\s+", "", it.text).upper()
+                if not up or len(up) > 16:
+                    continue
+                if up == "EASY":
+                    easy_x = float(center(it)[0])
+                    break
+                if "EASY" in up and "NORMAL" in up:
+                    easy_x = float(it.x) + float(it.w) * 0.25
+                    break
+                if up == "NORMAL" and normal_x is None:
+                    normal_x = float(center(it)[0])
+            if easy_x is not None:
+                # 实机 20:9 下 EASY 中心约 x=845、火焰钮中心约 x=705（间距 140 = 175 * 0.8）
+                return (max(620, min(790, round(easy_x - 175.0 * sx))), 652)
+            if normal_x is not None:
+                return (max(620, min(790, round(normal_x - 249.0 * sx))), 652)
+            return (round(wide_x(722.0, sw, sh, anchor="center")), 652)
+        return BTN_MULTI_LB_COST
 
     @staticmethod
     def _parse_lb_pill_text(text: str) -> int | None:
@@ -2272,15 +2296,17 @@ class GameNavigator(DailyMixin):
         wide = is_wide_aspect(sw, sh)
         wide_solo = (not is_multi) and wide
         multi_flame = detect_multi_lb_flame_button(self._frame) if (is_multi and wide) else None
+        multi_anchor = (
+            multi_flame
+            if multi_flame is not None
+            else (self._multi_lb_cost_point() if (is_multi and wide) else None)
+        )
         if is_multi:
-            if multi_flame is not None:
-                fx, fy = multi_flame
+            if multi_anchor is not None:
+                fx, fy = multi_anchor
                 sx = wide_x_scale(sw, sh)
-                text_roi: Rect = (fx - 65.0 * sx, fy - 72.0, 165.0 * sx, 40.0)
-                left_max_x = fx + 18.0 * sx
-            elif wide:
-                text_roi = wide_roi((490, 582, 165, 42), sw, sh, anchor="center")
-                left_max_x = wide_x(548.0, sw, sh, anchor="center")
+                text_roi: Rect = (fx - 72.0 * sx, fy - 72.0, 175.0 * sx, 42.0)
+                left_max_x = fx + 22.0 * sx
             else:
                 text_roi = (490, 582, 165, 42)
                 left_max_x = 548.0
@@ -2312,14 +2338,16 @@ class GameNavigator(DailyMixin):
 
             fh, fw = self._frame.shape[:2]
             if is_multi:
-                if multi_flame is not None:
-                    fx, fy = multi_flame
+                if multi_anchor is not None:
+                    fx, fy = multi_anchor
                     sx_f = wide_x_scale(fw, fh)
-                    left_roi: Rect = (fx - 65.0 * sx_f, fy - 72.0, 83.0 * sx_f, 40.0)
-                    full_roi: Rect = (fx - 65.0 * sx_f, fy - 72.0, 165.0 * sx_f, 40.0)
+                    left_roi: Rect = (fx - 72.0 * sx_f, fy - 72.0, 94.0 * sx_f, 42.0)
+                    full_roi: Rect = (fx - 72.0 * sx_f, fy - 72.0, 175.0 * sx_f, 42.0)
                 elif is_wide_aspect(fw, fh):
-                    left_roi = wide_roi((485, 585, 65, 38), fw, fh, anchor="center")
-                    full_roi = wide_roi((485, 585, 165, 38), fw, fh, anchor="center")
+                    fx, fy = self._multi_lb_cost_point()
+                    sx_f = wide_x_scale(fw, fh)
+                    left_roi = (fx - 72.0 * sx_f, fy - 72.0, 94.0 * sx_f, 42.0)
+                    full_roi = (fx - 72.0 * sx_f, fy - 72.0, 175.0 * sx_f, 42.0)
                 else:
                     left_roi = (485, 585, 65, 38)
                     full_roi = (485, 585, 165, 38)
@@ -2377,12 +2405,14 @@ class GameNavigator(DailyMixin):
         if has_frame:
             fh, fw = self._frame.shape[:2]
             if is_multi:
-                if multi_flame is not None:
-                    fx, fy = multi_flame
+                if multi_anchor is not None:
+                    fx, fy = multi_anchor
                     sx_f = wide_x_scale(fw, fh)
-                    rx0, ry0, rw, rh = (fx - 60.0 * sx_f, fy - 72.0, 78.0 * sx_f, 40.0)
+                    rx0, ry0, rw, rh = (fx - 68.0 * sx_f, fy - 72.0, 88.0 * sx_f, 42.0)
                 elif is_wide_aspect(fw, fh):
-                    rx0, ry0, rw, rh = wide_roi((495, 585, 65, 37), fw, fh, anchor="center")
+                    fx, fy = self._multi_lb_cost_point()
+                    sx_f = wide_x_scale(fw, fh)
+                    rx0, ry0, rw, rh = (fx - 68.0 * sx_f, fy - 72.0, 88.0 * sx_f, 42.0)
                 else:
                     rx0, ry0, rw, rh = (495, 585, 65, 37)
             elif is_wide_aspect(fw, fh):
@@ -2450,6 +2480,16 @@ class GameNavigator(DailyMixin):
                     if held is not None and held < target:
                         effective = held
 
+        # 宽屏刚进入共同演出难度页时底栏可能仍在滑入过渡帧：首帧未检出火焰钮则缓冲 0.4s 重检一次
+        if (
+            self.last_screen is Screen.MULTI_DIFFICULTY
+            and is_wide_aspect(*self._screen_size())
+            and detect_multi_lb_flame_button(self._frame) is None
+            and (self.source is not None or type(self).look is not GameNavigator.look)
+        ):
+            self._sleep(0.4)
+            self.look()
+
         disp, red_capped = self._displayed_lb_cost()
         partial_ok = held is not None and 0 < held < target and (self._lb_cost == target or red_capped)
         if disp is not None:
@@ -2490,7 +2530,17 @@ class GameNavigator(DailyMixin):
             screen, items = self.look()
             if is_multi and loading(items):
                 return effective
-            if poll_i == 2 and screen in (Screen.MULTI_DIFFICULTY, Screen.UNIT_CONFIRM):
+            if poll_i in (2, 5) and screen in (Screen.MULTI_DIFFICULTY, Screen.UNIT_CONFIRM):
+                disp_now, red_now = self._displayed_lb_cost()
+                if disp_now is not None and not red_now and disp_now == target and (held is None or held >= target):
+                    self._lb_cost = target
+                    logger.info("复检当前体力消耗已显示为 ×%d，符合设定，跳过充能设定弹窗", target)
+                    return effective
+                cost_btn = (
+                    self._multi_lb_cost_point()
+                    if screen is Screen.MULTI_DIFFICULTY
+                    else self._button(items, "消耗LB", self._solo_lb_cost_point())
+                )
                 self.tap(cost_btn, "充能设定(重试)")
                 continue
             if screen is Screen.LB_SETTING:

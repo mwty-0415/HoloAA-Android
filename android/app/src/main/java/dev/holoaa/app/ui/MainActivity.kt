@@ -7,6 +7,9 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
 import android.media.projection.MediaProjectionManager
 import android.net.Uri
 import android.os.Build
@@ -16,12 +19,17 @@ import android.os.Looper
 import android.os.Process
 import android.provider.Settings
 import android.text.Editable
+import android.text.TextUtils
 import android.text.TextWatcher
+import android.view.Gravity
 import android.view.View
 import android.widget.AdapterView
 import android.widget.ArrayAdapter
+import android.widget.CheckBox
 import android.widget.EditText
+import android.widget.LinearLayout
 import android.widget.Spinner
+import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
@@ -33,7 +41,6 @@ import dev.holoaa.app.bridge.AndroidHostBridge
 import dev.holoaa.app.capture.ScreenCaptureService
 import dev.holoaa.app.databinding.ActivityMainBinding
 import dev.holoaa.app.databinding.ViewHumanizeSectionBinding
-import dev.holoaa.app.databinding.ViewLiveTaskSectionBinding
 import dev.holoaa.app.shizuku.ShizukuTouchClient
 import dev.holoaa.app.update.CoreHotUpdater
 import kotlinx.coroutines.Dispatchers
@@ -43,15 +50,15 @@ import org.json.JSONArray
 import org.json.JSONObject
 import rikka.shizuku.Shizuku
 import java.io.File
+import java.text.NumberFormat
 import java.util.Locale
 
 /**
- * 独立 Android APK 主界面：
- * - 权限检查向导（Shizuku 授权 + 小米/澎湃OS「USB调试（安全设置）」提示、悬浮窗、通知、屏幕共享）；
- * - 核心热更新卡片；
- * - 多任务连续队列总览（与常驻悬浮窗实时双向同步，一次开启无需切换重按）；
- * - 8 个独立模式全量 PC 配置编辑器（所有修改自动持久化至 `android_ui_state.json`）；
- * - 全局打歌偏移/流速、任务推送通知（密钥遮罩防泄露）、调试截图管理与相册导出、实时运行日志。
+ * HoloAA 独立 Android APK 4 分页清爽主界面：
+ * - 分页 1「队列」：10 项串联任务直观展示、直接勾选/大号 ↑↓ 调序/独立配置弹窗、权限提醒与底部常驻操作条；
+ * - 分页 2「小工具」：独立打歌、自动点面板（0 钻石保护）、调试截图管理与相册导出；
+ * - 分页 3「记录/日志」：顶层独立 ScrollView 丝滑自由拖动日志 + 本地演出记录统计与明细；
+ * - 分页 4「设置」：权限引导、多配置方案 Profiles 管理、全局打歌偏移/流速、密码遮罩推送通知、核心热更新。
  */
 class MainActivity : AppCompatActivity() {
 
@@ -61,17 +68,34 @@ class MainActivity : AppCompatActivity() {
         private const val AUTO_SAVE_DEBOUNCE_MS = 250L
     }
 
+    private data class ProfileItem(
+        val id: String,
+        val name: String,
+        val isDefault: Boolean,
+        val active: Boolean,
+    )
+
     private lateinit var binding: ActivityMainBinding
     private lateinit var bridge: AndroidHostBridge
     private val mainHandler = Handler(Looper.getMainLooper())
 
     private val songLabels = mutableListOf<String>()
     private val songLabelToQuery = linkedMapOf<String, String>()
+    private val profileItems = mutableListOf<ProfileItem>()
+    private var activeProfileId: String = "default"
     private var hasSavedBoardPlan: Boolean = false
+    private var currentMainTab: Int = 0
+    private var showingRecordsSubTab: Boolean = false
+
     private var bindingDepth: Int = 0
     private val isBindingUi: Boolean
         get() = bindingDepth > 0
     private var hasPendingSave: Boolean = false
+
+    private val pendingSaveRunnable = Runnable {
+        hasPendingSave = false
+        persistCurrentUiToStore()
+    }
 
     private inline fun runWhileBinding(deferUnlock: Boolean = false, block: () -> Unit) {
         bindingDepth++
@@ -93,11 +117,6 @@ class MainActivity : AppCompatActivity() {
         spinner.setSelection(position, false)
     }
 
-    private val pendingSaveRunnable = Runnable {
-        hasPendingSave = false
-        persistCurrentUiToStore()
-    }
-
     private val bridgeLogListener = object : AndroidHostBridge.LogListener {
         override fun onLog(level: String, message: String) {
             runOnUiThread {
@@ -115,7 +134,7 @@ class MainActivity : AppCompatActivity() {
                 if (isBindingUi) return@runOnUiThread
                 val st = AndroidUiStateStore.getCachedState()
                 runWhileBinding {
-                    renderQueueSummary(st)
+                    rebuildMainQueueCards(st)
                     binding.switchContinueOnError.isChecked = st.continueOnError
                     if (!binding.editOffsetMs.hasFocus()) {
                         binding.editOffsetMs.setText(String.format(Locale.US, "%.1f", st.offsetMs))
@@ -189,11 +208,14 @@ class MainActivity : AppCompatActivity() {
         Shizuku.addBinderReceivedListenerSticky(shizukuBinderListener)
 
         runWhileBinding(deferUnlock = true) {
-            setupTaskModeAndSpinners()
+            setupSpinners()
+            setupNavigationAndSubTabs()
             setupAutoPersistListeners()
             setupClickListeners()
             applyStateToUi(initialState)
         }
+        selectMainTab(0)
+        selectRecordsSubTab(showRecords = false)
         refreshPermissionBadges()
         refreshCoreHotUpdateStatus()
         binding.txtDebugDirPath.text = "目录：${bridge.getDebugDirPath()}"
@@ -206,15 +228,18 @@ class MainActivity : AppCompatActivity() {
         bridge.addStateListener(bridgeStateListener)
         syncLogsFromBridge()
         refreshPermissionBadges()
-        renderQueueSummary(AndroidUiStateStore.getCachedState())
+        rebuildMainQueueCards(AndroidUiStateStore.getCachedState())
     }
 
     override fun onResume() {
         super.onResume()
         syncLogsFromBridge()
         refreshPermissionBadges()
-        renderQueueSummary(AndroidUiStateStore.getCachedState())
+        rebuildMainQueueCards(AndroidUiStateStore.getCachedState())
         refreshDebugScreenshotsStatus()
+        if (currentMainTab == 2 && showingRecordsSubTab) {
+            refreshPlayRecords()
+        }
     }
 
     override fun onPause() {
@@ -235,111 +260,86 @@ class MainActivity : AppCompatActivity() {
         super.onDestroy()
     }
 
+    private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
+
     private fun makeSpinnerAdapter(items: List<String>): ArrayAdapter<String> =
         ArrayAdapter(this, android.R.layout.simple_spinner_item, items).apply {
             setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
         }
 
-    private fun setupTaskModeAndSpinners() {
-        val modeLabels = listOf(
-            "1. 一键日常（7 项全自动，0 钻石保护）",
-            "2. 单人清体力（Solo 清体/刷活动）",
-            "3. 多人公开匹配（GRADE 共同演出）",
-            "4. 多人派对房（PARTY 组排，含退房保护）",
-            "5. 目标刷分（精准刷分停止）",
-            "6. 自动补 AP/S（多难度筛选补标）",
-            "7. 自动点面板（0 钻石保护）",
-            "8. 单机打歌（看谱 10 指 / 实时视觉）",
-        )
-        binding.spinnerTaskMode.adapter = makeSpinnerAdapter(modeLabels)
-        watchSpinner(binding.spinnerTaskMode) { position, _ ->
-            updateModeCardsVisibility(position)
-        }
-
-        setupLiveSectionSpinners(
-            section = binding.cardModeClearSolo,
-            hint = "单人清体力：支持看谱 / 视觉 / AUTO券、歌单轮询、活动停止目标与 0 钻石道具回体",
-            showTargetScore = false,
-            showMultiOptions = false,
-            showEventTargets = true,
-            showClearBoost = true,
-            defaultLbCost = "自动",
-        )
-        setupLiveSectionSpinners(
-            section = binding.cardModeMultiGrade,
-            hint = "多人公开匹配（GRADE）：默认开启 Pickup 加成曲；切领队默认关闭以防耗时",
-            showTargetScore = false,
-            showMultiOptions = true,
-            showEventTargets = true,
-            showClearBoost = true,
-            defaultLbCost = "自动",
-        )
-        setupLiveSectionSpinners(
-            section = binding.cardModeMultiParty,
-            hint = "多人派对房（PARTY）：默认 0 能耗、不清体即停、含退房保护与 Pickup 默认开启",
-            showTargetScore = false,
-            showMultiOptions = true,
-            showEventTargets = true,
-            showClearBoost = true,
-            defaultLbCost = "0",
-        )
-        setupLiveSectionSpinners(
-            section = binding.cardModeTargetScore,
-            hint = "目标刷分：单人达到目标分数后自动停止，默认 0 能耗",
-            showTargetScore = true,
-            showMultiOptions = false,
-            showEventTargets = false,
-            showClearBoost = false,
-            defaultLbCost = "0",
-        )
-
-        binding.spinnerApsTarget.adapter = makeSpinnerAdapter(AndroidUiStateStore.APS_TARGET_LABELS)
-        binding.spinnerApsPlayMethod.adapter = makeSpinnerAdapter(AndroidUiStateStore.PLAY_METHOD_LABELS)
-        binding.spinnerApsLbCost.adapter = makeSpinnerAdapter(AndroidUiStateStore.LB_COST_OPTIONS)
-
+    private fun setupSpinners() {
         binding.spinnerStandalonePlayMethod.adapter = makeSpinnerAdapter(AndroidUiStateStore.STANDALONE_PLAY_METHOD_LABELS)
         binding.spinnerDifficulty.adapter = makeSpinnerAdapter(AndroidUiStateStore.DIFFICULTY_VALUES)
-
         binding.spinnerNotifyChannel.adapter = makeSpinnerAdapter(AndroidUiStateStore.NOTIFY_CHANNEL_LABELS)
-
-        setSpinnerSelection(binding.spinnerTaskMode, 0)
-        updateModeCardsVisibility(0)
+        binding.spinnerProfiles.adapter = makeSpinnerAdapter(listOf("默认配置"))
     }
 
-    private fun setupLiveSectionSpinners(
-        section: ViewLiveTaskSectionBinding,
-        hint: String,
-        showTargetScore: Boolean,
-        showMultiOptions: Boolean,
-        showEventTargets: Boolean,
-        showClearBoost: Boolean,
-        defaultLbCost: String,
-    ) {
-        section.txtLiveModeHint.text = hint
-        section.layoutTargetScoreRow.visibility = if (showTargetScore) View.VISIBLE else View.GONE
-        section.layoutMultiOptions.visibility = if (showMultiOptions) View.VISIBLE else View.GONE
-        section.layoutEventTargets.visibility = if (showEventTargets) View.VISIBLE else View.GONE
-        section.switchLiveClearBoost.visibility = if (showClearBoost) View.VISIBLE else View.GONE
+    private fun setupNavigationAndSubTabs() {
+        binding.btnNavQueue.setOnClickListener { selectMainTab(0) }
+        binding.btnNavTools.setOnClickListener { selectMainTab(1) }
+        binding.btnNavRecords.setOnClickListener { selectMainTab(2) }
+        binding.btnNavSettings.setOnClickListener { selectMainTab(3) }
 
-        section.spinnerLivePlayMethod.adapter = makeSpinnerAdapter(AndroidUiStateStore.PLAY_METHOD_LABELS)
-        section.spinnerLiveDifficulty.adapter = makeSpinnerAdapter(AndroidUiStateStore.DIFFICULTY_VALUES)
-        section.spinnerLiveSongMode.adapter = makeSpinnerAdapter(AndroidUiStateStore.SONG_MODE_LABELS)
-        section.spinnerLiveLbCost.adapter = makeSpinnerAdapter(AndroidUiStateStore.LB_COST_OPTIONS)
-        val lbIdx = AndroidUiStateStore.LB_COST_OPTIONS.indexOf(defaultLbCost).coerceAtLeast(0)
-        setSpinnerSelection(section.spinnerLiveLbCost, lbIdx)
+        binding.txtHeaderPermBadge.setOnClickListener { selectMainTab(3) }
+        binding.txtHeaderProfileBadge.setOnClickListener { selectMainTab(3) }
+        binding.btnQueueGotoSettings.setOnClickListener { selectMainTab(3) }
+
+        binding.btnSubtabLogs.setOnClickListener { selectRecordsSubTab(showRecords = false) }
+        binding.btnSubtabRecords.setOnClickListener { selectRecordsSubTab(showRecords = true) }
     }
 
-    private fun updateModeCardsVisibility(position: Int) {
-        binding.cardModeDaily.visibility = if (position == 0) View.VISIBLE else View.GONE
-        binding.cardModeClearSolo.root.visibility = if (position == 1) View.VISIBLE else View.GONE
-        binding.cardModeMultiGrade.root.visibility = if (position == 2) View.VISIBLE else View.GONE
-        binding.cardModeMultiParty.root.visibility = if (position == 3) View.VISIBLE else View.GONE
-        binding.cardModeTargetScore.root.visibility = if (position == 4) View.VISIBLE else View.GONE
-        binding.cardModeAps.visibility = if (position == 5) View.VISIBLE else View.GONE
-        binding.cardModeBoard.visibility = if (position == 6) View.VISIBLE else View.GONE
-        binding.cardModeStandalone.visibility = if (position == 7) View.VISIBLE else View.GONE
-        if (position == 6) {
+    private fun selectMainTab(tabIdx: Int) {
+        currentMainTab = tabIdx.coerceIn(0, 3)
+        binding.pageQueue.visibility = if (currentMainTab == 0) View.VISIBLE else View.GONE
+        binding.pageTools.visibility = if (currentMainTab == 1) View.VISIBLE else View.GONE
+        binding.pageRecordsLogs.visibility = if (currentMainTab == 2) View.VISIBLE else View.GONE
+        binding.pageSettings.visibility = if (currentMainTab == 3) View.VISIBLE else View.GONE
+
+        val tabs = listOf(
+            binding.btnNavQueue,
+            binding.btnNavTools,
+            binding.btnNavRecords,
+            binding.btnNavSettings,
+        )
+        for ((idx, tv) in tabs.withIndex()) {
+            val active = idx == currentMainTab
+            if (active) {
+                tv.setBackgroundResource(R.drawable.bg_tab_active)
+                tv.setTextColor(Color.parseColor("#1D4ED8"))
+                tv.setTypeface(null, Typeface.BOLD)
+            } else {
+                tv.background = null
+                tv.setTextColor(Color.parseColor("#4B5563"))
+                tv.setTypeface(null, Typeface.NORMAL)
+            }
+        }
+
+        if (currentMainTab == 1) {
             refreshBoardPlanSummary()
+            refreshDebugScreenshotsStatus()
+        } else if (currentMainTab == 2) {
+            if (showingRecordsSubTab) {
+                refreshPlayRecords()
+            } else {
+                syncLogsFromBridge()
+            }
+        } else if (currentMainTab == 3) {
+            refreshPermissionBadges()
+            refreshCoreHotUpdateStatus()
+            refreshProfilesList()
+        }
+    }
+
+    private fun selectRecordsSubTab(showRecords: Boolean) {
+        showingRecordsSubTab = showRecords
+        binding.layoutSubpageLogs.visibility = if (showRecords) View.GONE else View.VISIBLE
+        binding.layoutSubpageRecords.visibility = if (showRecords) View.VISIBLE else View.GONE
+        binding.btnSubtabLogs.alpha = if (showRecords) 0.6f else 1.0f
+        binding.btnSubtabRecords.alpha = if (showRecords) 1.0f else 0.6f
+        if (showRecords) {
+            refreshPlayRecords()
+        } else {
+            syncLogsFromBridge()
         }
     }
 
@@ -375,9 +375,7 @@ class MainActivity : AppCompatActivity() {
                 spinner.tag = position
                 val userChanged = !isBindingUi && prevPos != position
                 onChanged?.invoke(position, userChanged)
-                if (!userChanged) {
-                    return
-                }
+                if (!userChanged) return
                 persistCurrentUiToStore()
             }
 
@@ -388,67 +386,11 @@ class MainActivity : AppCompatActivity() {
     private fun wireHumanizeSection(h: ViewHumanizeSectionBinding) {
         h.switchHumanizeEnabled.setOnCheckedChangeListener { _, checked ->
             h.layoutHumanizeFields.visibility = if (checked) View.VISIBLE else View.GONE
-            if (!isBindingUi) {
-                persistCurrentUiToStore()
-            }
+            if (!isBindingUi) persistCurrentUiToStore()
         }
         watchText(h.editHumanizeCount)
         watchText(h.editHumanizeMinMs)
         watchText(h.editHumanizeMaxMs)
-    }
-
-    private fun wireLiveSectionListeners(section: ViewLiveTaskSectionBinding, enforceNonZeroWhenClearBoost: Boolean) {
-        watchSpinner(section.spinnerLivePlayMethod) { pos, _ ->
-            val isChart = AndroidUiStateStore.PLAY_METHOD_VALUES.getOrNull(pos) == "chart"
-            section.humanize.root.visibility = if (isChart) View.VISIBLE else View.GONE
-        }
-        watchSpinner(section.spinnerLiveDifficulty)
-        watchSpinner(section.spinnerLiveSongMode) { pos, _ ->
-            val sm = AndroidUiStateStore.SONG_MODE_VALUES.getOrNull(pos) ?: "current"
-            section.editLiveSongList.visibility = if (sm == "list") View.VISIBLE else View.GONE
-            section.inputLiveSong.visibility = if (sm == "random") View.GONE else View.VISIBLE
-        }
-        watchSpinner(section.spinnerLiveLbCost) { pos, userChanged ->
-            if (userChanged && enforceNonZeroWhenClearBoost && section.switchLiveClearBoost.isChecked) {
-                val lbSel = AndroidUiStateStore.LB_COST_OPTIONS.getOrNull(pos)
-                if (lbSel == "0") {
-                    val autoIdx = AndroidUiStateStore.LB_COST_OPTIONS.indexOf("自动").coerceAtLeast(0)
-                    setSpinnerSelection(section.spinnerLiveLbCost, autoIdx)
-                    Toast.makeText(this, "清体力模式不能使用 0 能耗，已自动切换为「自动」", Toast.LENGTH_LONG).show()
-                    appendLog("WARNING", "清体力模式检测到能耗为 0，已自动切换为「自动」")
-                }
-            }
-        }
-        watchText(section.editLiveTargetScore)
-        watchText(section.inputLiveSong)
-        watchText(section.editLiveSongList)
-        watchText(section.editLiveRuns)
-        watchText(section.editTargetEventPt)
-        watchText(section.editTargetEventBadges)
-        watchText(section.editLiveLbRefillLimit)
-
-        section.switchLiveClearBoost.setOnCheckedChangeListener { _, checked ->
-            if (!isBindingUi && enforceNonZeroWhenClearBoost && checked) {
-                val lbSel = section.spinnerLiveLbCost.selectedItem?.toString()
-                if (lbSel == "0") {
-                    val autoIdx = AndroidUiStateStore.LB_COST_OPTIONS.indexOf("自动").coerceAtLeast(0)
-                    setSpinnerSelection(section.spinnerLiveLbCost, autoIdx)
-                    Toast.makeText(this, "清体力模式不能使用 0 能耗，已自动切换为「自动」", Toast.LENGTH_LONG).show()
-                }
-            }
-            if (!isBindingUi) persistCurrentUiToStore()
-        }
-        section.switchMultiPickup.setOnCheckedChangeListener { _, _ ->
-            if (!isBindingUi) persistCurrentUiToStore()
-        }
-        section.switchMultiReselectLeader.setOnCheckedChangeListener { _, _ ->
-            if (!isBindingUi) persistCurrentUiToStore()
-        }
-        section.switchLiveLbRefill.setOnCheckedChangeListener { _, checked ->
-            section.layoutLiveLbRefillLimit.visibility = if (checked) View.VISIBLE else View.GONE
-            if (!isBindingUi) persistCurrentUiToStore()
-        }
-        wireHumanizeSection(section.humanize)
     }
 
     private fun setupAutoPersistListeners() {
@@ -456,66 +398,7 @@ class MainActivity : AppCompatActivity() {
             if (!isBindingUi) persistCurrentUiToStore()
         }
 
-        // 1. Daily
-        val dailySwitches = listOf(
-            binding.switchDailyPark,
-            binding.switchDailyCapsule,
-            binding.switchDailyMissions,
-            binding.switchDailyPass,
-            binding.switchDailyEvent,
-            binding.switchDailyShop,
-            binding.switchDailyGifts,
-        )
-        for (sw in dailySwitches) {
-            sw.setOnCheckedChangeListener { _, _ ->
-                if (!isBindingUi) persistCurrentUiToStore()
-            }
-        }
-
-        // 2-5. Live sections
-        wireLiveSectionListeners(binding.cardModeClearSolo, enforceNonZeroWhenClearBoost = true)
-        wireLiveSectionListeners(binding.cardModeMultiGrade, enforceNonZeroWhenClearBoost = true)
-        wireLiveSectionListeners(binding.cardModeMultiParty, enforceNonZeroWhenClearBoost = false)
-        wireLiveSectionListeners(binding.cardModeTargetScore, enforceNonZeroWhenClearBoost = false)
-
-        // 6. AP/S
-        watchSpinner(binding.spinnerApsTarget)
-        watchSpinner(binding.spinnerApsPlayMethod) { pos, _ ->
-            val isChart = AndroidUiStateStore.PLAY_METHOD_VALUES.getOrNull(pos) == "chart"
-            binding.humanizeAps.root.visibility = if (isChart) View.VISIBLE else View.GONE
-        }
-        watchSpinner(binding.spinnerApsLbCost)
-        for (cb in listOf(binding.chkApsEasy, binding.chkApsNormal, binding.chkApsHard, binding.chkApsExpert)) {
-            cb.setOnCheckedChangeListener { _, _ ->
-                if (!isBindingUi) persistCurrentUiToStore()
-            }
-        }
-        watchText(binding.editApsMaxRetries)
-        watchText(binding.editApsRuns)
-        watchText(binding.editApsLbRefillLimit)
-        binding.switchApsUseFilter.setOnCheckedChangeListener { _, _ ->
-            if (!isBindingUi) persistCurrentUiToStore()
-        }
-        binding.switchApsLbRefill.setOnCheckedChangeListener { _, checked ->
-            binding.layoutApsLbRefillLimit.visibility = if (checked) View.VISIBLE else View.GONE
-            if (!isBindingUi) persistCurrentUiToStore()
-        }
-        wireHumanizeSection(binding.humanizeAps)
-
-        // 7. Board
-        for (sw in listOf(
-            binding.switchBoardFastPath,
-            binding.switchBoardConnectCards,
-            binding.switchBoardSkipMatched,
-            binding.switchBoardReconcile,
-            binding.switchBoardDryRun,
-        )) {
-            sw.setOnCheckedChangeListener { _, _ ->
-                if (!isBindingUi) persistCurrentUiToStore()
-            }
-        }
-
-        // 8. Standalone
+        // Tools: Standalone
         watchSpinner(binding.spinnerStandalonePlayMethod) { pos, _ ->
             val isChart = AndroidUiStateStore.STANDALONE_PLAY_METHOD_VALUES.getOrNull(pos) == "chart"
             binding.humanizeStandalone.root.visibility = if (isChart) View.VISIBLE else View.GONE
@@ -533,7 +416,20 @@ class MainActivity : AppCompatActivity() {
         }
         wireHumanizeSection(binding.humanizeStandalone)
 
-        // Global + Notify
+        // Tools: Board
+        for (sw in listOf(
+            binding.switchBoardFastPath,
+            binding.switchBoardConnectCards,
+            binding.switchBoardSkipMatched,
+            binding.switchBoardReconcile,
+            binding.switchBoardDryRun,
+        )) {
+            sw.setOnCheckedChangeListener { _, _ ->
+                if (!isBindingUi) persistCurrentUiToStore()
+            }
+        }
+
+        // Settings: Global + Notify
         watchText(binding.editOffsetMs)
         watchText(binding.editVisionOffsetMs)
         watchText(binding.editNoteSpeed)
@@ -544,9 +440,29 @@ class MainActivity : AppCompatActivity() {
                 if (!isBindingUi) persistCurrentUiToStore()
             }
         }
+
+        // Settings: Profiles Spinner
+        binding.spinnerProfiles.tag = 0
+        binding.spinnerProfiles.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
+                val prev = binding.spinnerProfiles.tag as? Int
+                binding.spinnerProfiles.tag = position
+                if (isBindingUi || prev == position) return
+                val target = profileItems.getOrNull(position) ?: return
+                if (target.id != activeProfileId) {
+                    performSwitchProfile(target.id)
+                }
+            }
+
+            override fun onNothingSelected(parent: AdapterView<*>?) = Unit
+        }
     }
 
-    private fun applyHumanizeToUi(h: ViewHumanizeSectionBinding, cfg: AndroidUiStateStore.HumanizeConfig, isChart: Boolean) {
+    private fun applyHumanizeToUi(
+        h: ViewHumanizeSectionBinding,
+        cfg: AndroidUiStateStore.HumanizeConfig,
+        isChart: Boolean,
+    ) {
         h.root.visibility = if (isChart) View.VISIBLE else View.GONE
         h.switchHumanizeEnabled.isChecked = cfg.enabled
         h.layoutHumanizeFields.visibility = if (cfg.enabled) View.VISIBLE else View.GONE
@@ -567,125 +483,12 @@ class MainActivity : AppCompatActivity() {
         )
     }
 
-    private fun applyLiveSectionToUi(section: ViewLiveTaskSectionBinding, cfg: AndroidUiStateStore.LiveTaskConfig) {
-        val pmIdx = AndroidUiStateStore.PLAY_METHOD_VALUES.indexOf(cfg.playMethod).coerceAtLeast(0)
-        setSpinnerSelection(section.spinnerLivePlayMethod, pmIdx)
-        val diffIdx = AndroidUiStateStore.DIFFICULTY_VALUES.indexOf(cfg.difficulty).coerceAtLeast(0)
-        setSpinnerSelection(section.spinnerLiveDifficulty, diffIdx)
-        val smIdx = AndroidUiStateStore.SONG_MODE_VALUES.indexOf(cfg.songMode).coerceAtLeast(0)
-        setSpinnerSelection(section.spinnerLiveSongMode, smIdx)
-        section.inputLiveSong.setText(cfg.song)
-        section.editLiveSongList.setText(cfg.songList)
-        section.inputLiveSong.visibility = if (cfg.songMode == "random") View.GONE else View.VISIBLE
-        section.editLiveSongList.visibility = if (cfg.songMode == "list") View.VISIBLE else View.GONE
-
-        val lbIdx = AndroidUiStateStore.LB_COST_OPTIONS.indexOf(cfg.lbCost).coerceAtLeast(0)
-        setSpinnerSelection(section.spinnerLiveLbCost, lbIdx)
-        section.editLiveRuns.setText(cfg.runs.toString())
-        section.switchLiveClearBoost.isChecked = cfg.clearBoost
-        section.switchMultiPickup.isChecked = cfg.multiPickup
-        section.switchMultiReselectLeader.isChecked = cfg.multiReselectLeader
-        section.editTargetEventPt.setText(cfg.targetEventPt.toString())
-        section.editTargetEventBadges.setText(cfg.targetEventBadges.toString())
-        section.editLiveTargetScore.setText(if (cfg.targetScore > 0L) cfg.targetScore.toString() else "")
-        section.switchLiveLbRefill.isChecked = cfg.lbRefill
-        section.layoutLiveLbRefillLimit.visibility = if (cfg.lbRefill) View.VISIBLE else View.GONE
-        section.editLiveLbRefillLimit.setText(cfg.lbRefillLimit.toString())
-        applyHumanizeToUi(section.humanize, cfg.humanize, isChart = cfg.playMethod == "chart")
-    }
-
-    private fun readLiveSectionFromUi(
-        section: ViewLiveTaskSectionBinding,
-        isMulti: Boolean,
-        isTargetScore: Boolean,
-    ): AndroidUiStateStore.LiveTaskConfig {
-        val pm = AndroidUiStateStore.PLAY_METHOD_VALUES
-            .getOrElse(section.spinnerLivePlayMethod.selectedItemPosition) { "chart" }
-        val diff = AndroidUiStateStore.DIFFICULTY_VALUES
-            .getOrElse(section.spinnerLiveDifficulty.selectedItemPosition) { "expert" }
-        val sm = AndroidUiStateStore.SONG_MODE_VALUES
-            .getOrElse(section.spinnerLiveSongMode.selectedItemPosition) { "current" }
-        val rawSong = section.inputLiveSong.text?.toString()?.trim().orEmpty()
-        val resolvedSong = songLabelToQuery[rawSong] ?: rawSong
-        val lb = AndroidUiStateStore.LB_COST_OPTIONS
-            .getOrElse(section.spinnerLiveLbCost.selectedItemPosition) { "自动" }
-        val runs = section.editLiveRuns.text?.toString()?.trim()?.toIntOrNull()?.coerceAtLeast(0) ?: 0
-        val pt = section.editTargetEventPt.text?.toString()?.replace(",", "")?.trim()?.toLongOrNull()?.coerceAtLeast(0L) ?: 0L
-        val badges = section.editTargetEventBadges.text?.toString()?.replace(",", "")?.trim()?.toLongOrNull()?.coerceAtLeast(0L) ?: 0L
-        val tScore = section.editLiveTargetScore.text?.toString()?.replace(",", "")?.trim()?.toLongOrNull()?.coerceAtLeast(0L) ?: 0L
-        val refillLimit = section.editLiveLbRefillLimit.text?.toString()?.trim()?.toIntOrNull()?.coerceAtLeast(0) ?: 0
-
-        return AndroidUiStateStore.LiveTaskConfig(
-            playMethod = pm,
-            difficulty = diff,
-            songMode = sm,
-            song = resolvedSong,
-            songList = section.editLiveSongList.text?.toString()?.trim().orEmpty(),
-            lbCost = lb,
-            runs = runs,
-            clearBoost = if (isTargetScore) false else section.switchLiveClearBoost.isChecked,
-            lbRefill = section.switchLiveLbRefill.isChecked,
-            lbRefillLimit = refillLimit,
-            targetEventPt = if (isTargetScore) 0L else pt,
-            targetEventBadges = if (isTargetScore) 0L else badges,
-            targetScore = if (isTargetScore) tScore else 0L,
-            multiPickup = if (isMulti) section.switchMultiPickup.isChecked else false,
-            multiReselectLeader = if (isMulti) section.switchMultiReselectLeader.isChecked else false,
-            humanize = readHumanizeFromUi(section.humanize),
-        )
-    }
-
     private fun applyStateToUi(state: AndroidUiStateStore.AndroidUiState) {
         runWhileBinding(deferUnlock = true) {
             binding.switchContinueOnError.isChecked = state.continueOnError
-            renderQueueSummary(state)
+            rebuildMainQueueCards(state)
 
-            val editIdx = AndroidUiStateStore.ALL_TASK_KEYS.indexOf(state.selectedEditMode).coerceAtLeast(0)
-            setSpinnerSelection(binding.spinnerTaskMode, editIdx)
-            updateModeCardsVisibility(editIdx)
-
-            // 1. Daily
-            binding.switchDailyPark.isChecked = state.daily.park
-            binding.switchDailyCapsule.isChecked = state.daily.capsule
-            binding.switchDailyMissions.isChecked = state.daily.missions
-            binding.switchDailyPass.isChecked = state.daily.pass
-            binding.switchDailyEvent.isChecked = state.daily.event
-            binding.switchDailyShop.isChecked = state.daily.shop
-            binding.switchDailyGifts.isChecked = state.daily.gifts
-
-            // 2-5. Live sections
-            applyLiveSectionToUi(binding.cardModeClearSolo, state.clearSolo)
-            applyLiveSectionToUi(binding.cardModeMultiGrade, state.multiGrade)
-            applyLiveSectionToUi(binding.cardModeMultiParty, state.multiParty)
-            applyLiveSectionToUi(binding.cardModeTargetScore, state.targetScore)
-
-            // 6. AP/S
-            val apsTgtIdx = AndroidUiStateStore.APS_TARGET_VALUES.indexOf(state.apS.target).coerceAtLeast(0)
-            setSpinnerSelection(binding.spinnerApsTarget, apsTgtIdx)
-            val apsPmIdx = AndroidUiStateStore.PLAY_METHOD_VALUES.indexOf(state.apS.playMethod).coerceAtLeast(0)
-            setSpinnerSelection(binding.spinnerApsPlayMethod, apsPmIdx)
-            binding.chkApsEasy.isChecked = state.apS.diffEasy
-            binding.chkApsNormal.isChecked = state.apS.diffNormal
-            binding.chkApsHard.isChecked = state.apS.diffHard
-            binding.chkApsExpert.isChecked = state.apS.diffExpert
-            binding.editApsMaxRetries.setText(state.apS.maxRetries.toString())
-            binding.editApsRuns.setText(state.apS.runs.toString())
-            val apsLbIdx = AndroidUiStateStore.LB_COST_OPTIONS.indexOf(state.apS.lbCost).coerceAtLeast(0)
-            setSpinnerSelection(binding.spinnerApsLbCost, apsLbIdx)
-            binding.switchApsUseFilter.isChecked = state.apS.useFilter
-            binding.switchApsLbRefill.isChecked = state.apS.lbRefill
-            binding.layoutApsLbRefillLimit.visibility = if (state.apS.lbRefill) View.VISIBLE else View.GONE
-            binding.editApsLbRefillLimit.setText(state.apS.lbRefillLimit.toString())
-            applyHumanizeToUi(binding.humanizeAps, state.apS.humanize, isChart = state.apS.playMethod == "chart")
-
-            // 7. Board
-            binding.switchBoardFastPath.isChecked = state.board.fastPath
-            binding.switchBoardConnectCards.isChecked = state.board.equipConnectCards
-            binding.switchBoardSkipMatched.isChecked = state.board.skipIfMatched
-            binding.switchBoardReconcile.isChecked = state.board.reconcile
-            binding.switchBoardDryRun.isChecked = state.board.dryRun
-
-            // 8. Standalone
+            // Tools: Standalone
             val stPmIdx = AndroidUiStateStore.STANDALONE_PLAY_METHOD_VALUES.indexOf(state.standalone.playMethod).coerceAtLeast(0)
             setSpinnerSelection(binding.spinnerStandalonePlayMethod, stPmIdx)
             binding.inputSong.setText(state.standalone.songQuery)
@@ -700,7 +503,14 @@ class MainActivity : AppCompatActivity() {
                 isChart = state.standalone.playMethod == "chart",
             )
 
-            // Global + Notify
+            // Tools: Board
+            binding.switchBoardFastPath.isChecked = state.board.fastPath
+            binding.switchBoardConnectCards.isChecked = state.board.equipConnectCards
+            binding.switchBoardSkipMatched.isChecked = state.board.skipIfMatched
+            binding.switchBoardReconcile.isChecked = state.board.reconcile
+            binding.switchBoardDryRun.isChecked = state.board.dryRun
+
+            // Settings: Global + Notify
             binding.editOffsetMs.setText(String.format(Locale.US, "%.1f", state.offsetMs))
             binding.editVisionOffsetMs.setText(String.format(Locale.US, "%.1f", state.visionOffsetMs))
             binding.editNoteSpeed.setText(String.format(Locale.US, "%.1f", state.noteSpeed))
@@ -714,47 +524,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun collectStateFromUi(): AndroidUiStateStore.AndroidUiState {
-        val currentQueue = AndroidUiStateStore.getCachedState().queueItems
-        val selectedKey = AndroidUiStateStore.ALL_TASK_KEYS
-            .getOrElse(binding.spinnerTaskMode.selectedItemPosition) { AndroidUiStateStore.TASK_DAILY }
-
-        val daily = AndroidUiStateStore.DailyConfig(
-            park = binding.switchDailyPark.isChecked,
-            capsule = binding.switchDailyCapsule.isChecked,
-            missions = binding.switchDailyMissions.isChecked,
-            pass = binding.switchDailyPass.isChecked,
-            event = binding.switchDailyEvent.isChecked,
-            shop = binding.switchDailyShop.isChecked,
-            gifts = binding.switchDailyGifts.isChecked,
-        )
-
-        val aps = AndroidUiStateStore.ApSConfig(
-            target = AndroidUiStateStore.APS_TARGET_VALUES
-                .getOrElse(binding.spinnerApsTarget.selectedItemPosition) { "both" },
-            playMethod = AndroidUiStateStore.PLAY_METHOD_VALUES
-                .getOrElse(binding.spinnerApsPlayMethod.selectedItemPosition) { "chart" },
-            diffEasy = binding.chkApsEasy.isChecked,
-            diffNormal = binding.chkApsNormal.isChecked,
-            diffHard = binding.chkApsHard.isChecked,
-            diffExpert = binding.chkApsExpert.isChecked,
-            maxRetries = binding.editApsMaxRetries.text?.toString()?.trim()?.toIntOrNull()?.coerceAtLeast(1) ?: 2,
-            runs = binding.editApsRuns.text?.toString()?.trim()?.toIntOrNull()?.coerceAtLeast(0) ?: 0,
-            lbCost = AndroidUiStateStore.LB_COST_OPTIONS
-                .getOrElse(binding.spinnerApsLbCost.selectedItemPosition) { "0" },
-            useFilter = binding.switchApsUseFilter.isChecked,
-            lbRefill = binding.switchApsLbRefill.isChecked,
-            lbRefillLimit = binding.editApsLbRefillLimit.text?.toString()?.trim()?.toIntOrNull()?.coerceAtLeast(0) ?: 0,
-            humanize = readHumanizeFromUi(binding.humanizeAps),
-        )
-
-        val board = AndroidUiStateStore.BoardConfig(
-            fastPath = binding.switchBoardFastPath.isChecked,
-            equipConnectCards = binding.switchBoardConnectCards.isChecked,
-            skipIfMatched = binding.switchBoardSkipMatched.isChecked,
-            reconcile = binding.switchBoardReconcile.isChecked,
-            dryRun = binding.switchBoardDryRun.isChecked,
-        )
-
+        val base = AndroidUiStateStore.getCachedState()
         val standalone = AndroidUiStateStore.StandaloneConfig(
             playMethod = AndroidUiStateStore.STANDALONE_PLAY_METHOD_VALUES
                 .getOrElse(binding.spinnerStandalonePlayMethod.selectedItemPosition) { "chart" },
@@ -766,11 +536,17 @@ class MainActivity : AppCompatActivity() {
             noLifeGuard = binding.switchStandaloneNoLifeGuard.isChecked,
             humanize = readHumanizeFromUi(binding.humanizeStandalone),
         )
-
+        val board = AndroidUiStateStore.BoardConfig(
+            fastPath = binding.switchBoardFastPath.isChecked,
+            equipConnectCards = binding.switchBoardConnectCards.isChecked,
+            skipIfMatched = binding.switchBoardSkipMatched.isChecked,
+            reconcile = binding.switchBoardReconcile.isChecked,
+            dryRun = binding.switchBoardDryRun.isChecked,
+        )
         val notifyChannel = AndroidUiStateStore.NOTIFY_CHANNEL_VALUES
             .getOrElse(binding.spinnerNotifyChannel.selectedItemPosition) { "" }
 
-        return AndroidUiStateStore.AndroidUiState(
+        return base.copy(
             offsetMs = parseOffsetMs(),
             visionOffsetMs = parseVisionOffsetMs(),
             noteSpeed = parseNoteSpeed(),
@@ -780,46 +556,342 @@ class MainActivity : AppCompatActivity() {
             notifyEventDone = binding.chkNotifyDone.isChecked,
             notifyEventError = binding.chkNotifyError.isChecked,
             notifyEventMaintenance = binding.chkNotifyMaintenance.isChecked,
-            selectedEditMode = selectedKey,
-            daily = daily,
-            clearSolo = readLiveSectionFromUi(binding.cardModeClearSolo, isMulti = false, isTargetScore = false),
-            multiGrade = readLiveSectionFromUi(binding.cardModeMultiGrade, isMulti = true, isTargetScore = false),
-            multiParty = readLiveSectionFromUi(binding.cardModeMultiParty, isMulti = true, isTargetScore = false),
-            targetScore = readLiveSectionFromUi(binding.cardModeTargetScore, isMulti = false, isTargetScore = true),
-            apS = aps,
             board = board,
             standalone = standalone,
-            queueItems = currentQueue,
         )
     }
 
     private fun persistCurrentUiToStore() {
         val next = collectStateFromUi()
         AndroidUiStateStore.updateState(bridge, next)
-        renderQueueSummary(next)
     }
 
-    private fun renderQueueSummary(state: AndroidUiStateStore.AndroidUiState) {
-        val enabled = AndroidUiStateStore.normalizeQueueItems(state.queueItems).filter { it.enabled }
-        binding.txtQueueSummary.text = if (enabled.isEmpty()) {
-            "当前未勾选任何队列任务（请点下方「开启 / 唤出悬浮控制台」在悬浮窗中勾选任务与调整顺序）"
-        } else {
-            buildString {
-                append("当前执行顺序（共 ${enabled.size} 步，悬浮窗可随时勾选与调序）：")
-                for ((i, item) in enabled.withIndex()) {
-                    val name = AndroidUiStateStore.taskDisplayName(item.taskKey)
-                    val sub = AndroidUiStateStore.taskSummary(state, item.taskKey, hasSavedBoardPlan)
-                    append("\n${i + 1}. $name（$sub）")
+    /**
+     * 在主界面 Tab 1 渲染 10 项串联任务卡片（直观勾选 + 清晰摘要 + 大号 ↑/↓ 调序 + ⚙ 配置弹窗）。
+     */
+    private fun rebuildMainQueueCards(state: AndroidUiStateStore.AndroidUiState) {
+        val container = binding.layoutMainQueueList
+        container.removeAllViews()
+        val items = AndroidUiStateStore.normalizeQueueItems(state.queueItems)
+        val enabledCount = items.count { it.enabled }
+        binding.txtQueueHeaderInfo.text = "已选 $enabledCount/${items.size} 项 · 按顺序连续执行"
+
+        for ((index, item) in items.withIndex()) {
+            val card = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setBackgroundResource(if (item.enabled) R.drawable.bg_card_surface else R.drawable.bg_card_surface)
+                alpha = if (item.enabled) 1.0f else 0.78f
+                setPadding(dp(10), dp(10), dp(10), dp(10))
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                ).apply {
+                    bottomMargin = dp(8)
+                }
+            }
+
+            val cb = CheckBox(this).apply {
+                isChecked = item.enabled
+                minWidth = 0
+                minHeight = dp(36)
+                setOnCheckedChangeListener { _, checked ->
+                    if (isBindingUi) return@setOnCheckedChangeListener
+                    AndroidUiStateStore.toggleQueueItem(bridge, item.taskKey, checked)
+                }
+            }
+
+            val textCol = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    marginStart = dp(4)
+                    marginEnd = dp(6)
+                }
+            }
+
+            val titleTv = TextView(this).apply {
+                text = "${index + 1}. ${AndroidUiStateStore.taskDisplayName(item.taskKey)}"
+                setTextColor(Color.parseColor(if (item.enabled) "#111827" else "#6B7280"))
+                textSize = 14f
+                setTypeface(null, Typeface.BOLD)
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+            }
+
+            val subTv = TextView(this).apply {
+                text = AndroidUiStateStore.taskSummary(state, item.taskKey, hasSavedBoardPlan)
+                setTextColor(Color.parseColor("#4B5563"))
+                textSize = 11f
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+            }
+
+            textCol.addView(titleTv)
+            textCol.addView(subTv)
+            textCol.setOnClickListener {
+                TaskConfigDialogHelper.showTaskConfigDialog(
+                    this,
+                    bridge,
+                    item.taskKey,
+                    songLabels,
+                    songLabelToQuery,
+                )
+            }
+
+            val btnUp = makeMainOrderPill(symbol = "↑", enabled = index > 0, marginStartDp = 0) {
+                AndroidUiStateStore.moveQueueItem(bridge, item.taskKey, -1)
+            }
+            val btnDown = makeMainOrderPill(symbol = "↓", enabled = index < items.lastIndex, marginStartDp = 4) {
+                AndroidUiStateStore.moveQueueItem(bridge, item.taskKey, +1)
+            }
+            val btnConfig = makeMainConfigPill {
+                TaskConfigDialogHelper.showTaskConfigDialog(
+                    this,
+                    bridge,
+                    item.taskKey,
+                    songLabels,
+                    songLabelToQuery,
+                )
+            }
+
+            card.addView(cb)
+            card.addView(textCol)
+            card.addView(btnUp)
+            card.addView(btnDown)
+            card.addView(btnConfig)
+            container.addView(card)
+        }
+    }
+
+    private fun makeMainOrderPill(
+        symbol: String,
+        enabled: Boolean,
+        marginStartDp: Int,
+        onTap: () -> Unit,
+    ): TextView {
+        val bg = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = dp(8).toFloat()
+            setColor(Color.parseColor(if (enabled) "#EFF6FF" else "#F3F4F6"))
+            setStroke(dp(1).coerceAtLeast(1), Color.parseColor(if (enabled) "#93C5FD" else "#E5E7EB"))
+        }
+        return TextView(this).apply {
+            text = symbol
+            textSize = 15f
+            gravity = Gravity.CENTER
+            includeFontPadding = false
+            setTextColor(Color.parseColor(if (enabled) "#1D4ED8" else "#9CA3AF"))
+            background = bg
+            isEnabled = enabled
+            isClickable = enabled
+            layoutParams = LinearLayout.LayoutParams(dp(34), dp(34)).apply {
+                if (marginStartDp > 0) marginStart = dp(marginStartDp)
+            }
+            if (enabled) setOnClickListener { onTap() }
+        }
+    }
+
+    private fun makeMainConfigPill(onTap: () -> Unit): TextView {
+        val bg = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = dp(8).toFloat()
+            setColor(Color.parseColor("#F9FAFB"))
+            setStroke(dp(1).coerceAtLeast(1), Color.parseColor("#D1D5DB"))
+        }
+        return TextView(this).apply {
+            text = "⚙ 配置"
+            textSize = 12f
+            gravity = Gravity.CENTER
+            setTextColor(Color.parseColor("#111827"))
+            setTypeface(null, Typeface.BOLD)
+            background = bg
+            setPadding(dp(8), 0, dp(8), 0)
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(34)).apply {
+                marginStart = dp(6)
+            }
+            setOnClickListener { onTap() }
+        }
+    }
+
+    private fun checkPermissionsOrShowDialog(): Boolean {
+        val err = AndroidUiStateStore.checkStartPrerequisites(bridge, ScreenCaptureService.isRunning())
+        if (err != null) {
+            appendLog("WARNING", err)
+            AlertDialog.Builder(this)
+                .setTitle("请先完成必要授权")
+                .setMessage(err)
+                .setPositiveButton("前往设置页授权") { _, _ -> selectMainTab(3) }
+                .setNegativeButton("取消", null)
+                .show()
+            return false
+        }
+        return true
+    }
+
+    private fun startQueueFromMain() {
+        flushPendingSaveNow()
+        if (!checkPermissionsOrShowDialog()) return
+        val snapshot = AndroidUiStateStore.getCachedState()
+        val built = AndroidUiStateStore.buildTaskQueuePayloadJson(snapshot, hasSavedBoardPlan)
+        for (w in built.warnings) appendLog("WARNING", w)
+        if (!built.ok) {
+            Toast.makeText(this, built.error, Toast.LENGTH_LONG).show()
+            return
+        }
+        lifecycleScope.launch(Dispatchers.IO) {
+            val res = bridge.startTaskQueue(built.payloadJson, null)
+            val obj = try {
+                JSONObject(res)
+            } catch (_: Throwable) {
+                JSONObject().put("ok", false).put("error", res)
+            }
+            withContext(Dispatchers.Main) {
+                if (obj.optBoolean("ok", false)) {
+                    Toast.makeText(this@MainActivity, "已启动 ${built.stepCount} 项连续任务队列", Toast.LENGTH_SHORT).show()
+                } else {
+                    val err = obj.optString("error", "队列启动失败")
+                    appendLog("ERROR", err)
+                    Toast.makeText(this@MainActivity, err, Toast.LENGTH_LONG).show()
+                }
+            }
+        }
+    }
+
+    private fun startStandaloneFromMain() {
+        flushPendingSaveNow()
+        if (!checkPermissionsOrShowDialog()) return
+        val snapshot = AndroidUiStateStore.getCachedState()
+        val built = AndroidUiStateStore.buildStandaloneStepQueueJson(snapshot)
+        if (!built.ok) {
+            Toast.makeText(this, built.error, Toast.LENGTH_LONG).show()
+            return
+        }
+        lifecycleScope.launch(Dispatchers.IO) {
+            val res = bridge.startTaskQueue(built.payloadJson, null)
+            val obj = try {
+                JSONObject(res)
+            } catch (_: Throwable) {
+                JSONObject().put("ok", false).put("error", res)
+            }
+            withContext(Dispatchers.Main) {
+                if (obj.optBoolean("ok", false)) {
+                    Toast.makeText(this@MainActivity, "已启动独立打歌", Toast.LENGTH_SHORT).show()
+                } else {
+                    val err = obj.optString("error", "独立打歌启动失败")
+                    appendLog("ERROR", err)
+                    Toast.makeText(this@MainActivity, err, Toast.LENGTH_LONG).show()
+                }
+            }
+        }
+    }
+
+    private fun startBoardFromMain() {
+        flushPendingSaveNow()
+        if (!checkPermissionsOrShowDialog()) return
+        val snapshot = AndroidUiStateStore.getCachedState()
+        lifecycleScope.launch(Dispatchers.IO) {
+            val boardReady = try {
+                val bObj = JSONObject(bridge.getSavedBoardPlanSummary())
+                bObj.optBoolean("ok", false) && bObj.optBoolean("exists", false)
+            } catch (_: Throwable) {
+                false
+            }
+            val built = AndroidUiStateStore.buildBoardStepQueueJson(snapshot, boardReady)
+            if (!built.ok) {
+                withContext(Dispatchers.Main) {
+                    hasSavedBoardPlan = boardReady
+                    Toast.makeText(this@MainActivity, built.error, Toast.LENGTH_LONG).show()
+                }
+                return@launch
+            }
+            val res = bridge.startTaskQueue(built.payloadJson, null)
+            val obj = try {
+                JSONObject(res)
+            } catch (_: Throwable) {
+                JSONObject().put("ok", false).put("error", res)
+            }
+            withContext(Dispatchers.Main) {
+                hasSavedBoardPlan = boardReady
+                if (obj.optBoolean("ok", false)) {
+                    Toast.makeText(this@MainActivity, "已启动自动点面板（0 钻石保护）", Toast.LENGTH_SHORT).show()
+                } else {
+                    val err = obj.optString("error", "自动点面板启动失败")
+                    appendLog("ERROR", err)
+                    Toast.makeText(this@MainActivity, err, Toast.LENGTH_LONG).show()
                 }
             }
         }
     }
 
     private fun setupClickListeners() {
-        binding.btnOpenOrDownloadShizuku.setOnClickListener {
-            openOrDownloadShizuku()
+        // Tab 1 actions
+        binding.btnStartFloating.setOnClickListener {
+            if (!Settings.canDrawOverlays(this)) {
+                Toast.makeText(this, "请先在「设置」页授予「悬浮窗」权限", Toast.LENGTH_SHORT).show()
+                selectMainTab(3)
+                return@setOnClickListener
+            }
+            flushPendingSaveNow()
+            persistCurrentUiToStore()
+            val intent = Intent(this, FloatingControlService::class.java).apply {
+                action = FloatingControlService.ACTION_SHOW
+            }
+            startService(intent)
+            val cnt = AndroidUiStateStore.getCachedState().queueItems.count { it.enabled }
+            appendLog("INFO", "已唤出清爽常驻悬浮窗（当前已选 $cnt 项队列任务）")
         }
 
+        binding.btnStartQueueMain.setOnClickListener { startQueueFromMain() }
+
+        binding.btnStopAll.setOnClickListener {
+            lifecycleScope.launch(Dispatchers.IO) {
+                bridge.stopPlay()
+                withContext(Dispatchers.Main) {
+                    stopService(Intent(this@MainActivity, FloatingControlService::class.java))
+                    appendLog("INFO", "已停止全部任务并关闭悬浮控制台")
+                }
+            }
+        }
+
+        // Tab 2 tools
+        binding.btnRefreshSongs.setOnClickListener { initPythonAndSongs(refreshSongs = true) }
+        binding.btnTestOcr.setOnClickListener { runTestOcrOnce() }
+        binding.btnStartStandaloneTool.setOnClickListener { startStandaloneFromMain() }
+
+        binding.btnOpenBoardWebview.setOnClickListener {
+            boardWebViewLauncher.launch(Intent(this, BoardWebViewActivity::class.java))
+        }
+        binding.btnImportBoardClipboard.setOnClickListener { importBoardPlanFromClipboard() }
+        binding.btnStartBoardTool.setOnClickListener { startBoardFromMain() }
+
+        binding.btnRefreshDebugScreenshots.setOnClickListener { refreshDebugScreenshotsStatus() }
+        binding.btnExportDebugAlbum.setOnClickListener { exportDebugScreenshotsToAlbum() }
+        binding.btnClearDebugScreenshots.setOnClickListener { clearDebugScreenshotsNow() }
+
+        // Tab 3 logs & records
+        binding.btnLogsBottom.setOnClickListener {
+            binding.scrollLogs.post { binding.scrollLogs.fullScroll(View.FOCUS_DOWN) }
+        }
+        binding.btnCopyLogs.setOnClickListener {
+            val text = bridge.getRecentLogsText()
+            if (text.isBlank()) {
+                Toast.makeText(this, "暂无可复制日志", Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
+            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            cm.setPrimaryClip(ClipData.newPlainText("HoloAA Logs", text))
+            Toast.makeText(this, "已复制日志到剪贴板", Toast.LENGTH_SHORT).show()
+        }
+        binding.btnClearLogs.setOnClickListener {
+            bridge.clearLogs()
+            syncLogsFromBridge()
+            Toast.makeText(this, "日志已清空", Toast.LENGTH_SHORT).show()
+        }
+        binding.btnRefreshRecords.setOnClickListener { refreshPlayRecords() }
+        binding.btnClearRecords.setOnClickListener { confirmAndClearPlayRecords() }
+
+        // Tab 4 settings: permissions
+        binding.btnOpenOrDownloadShizuku.setOnClickListener { openOrDownloadShizuku() }
         binding.btnGrantShizuku.setOnClickListener {
             if (!bridge.touchClient.isShizukuAvailable()) {
                 Toast.makeText(this, "请先安装并启动 Shizuku 服务", Toast.LENGTH_LONG).show()
@@ -838,7 +910,6 @@ class MainActivity : AppCompatActivity() {
                 bridge.touchClient.requestPermission()
             }
         }
-
         binding.btnGrantOverlay.setOnClickListener {
             if (!Settings.canDrawOverlays(this)) {
                 val intent = Intent(
@@ -850,7 +921,6 @@ class MainActivity : AppCompatActivity() {
                 Toast.makeText(this, "悬浮窗权限已就绪", Toast.LENGTH_SHORT).show()
             }
         }
-
         binding.btnGrantNotif.setOnClickListener {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
@@ -858,100 +928,316 @@ class MainActivity : AppCompatActivity() {
                 Toast.makeText(this, "当前系统无需单独申请通知权限", Toast.LENGTH_SHORT).show()
             }
         }
-
         binding.btnGrantCapture.setOnClickListener {
             val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
             screenCaptureLauncher.launch(mpm.createScreenCaptureIntent())
         }
 
-        binding.btnCheckHotUpdate.setOnClickListener {
-            runCheckHotUpdate()
-        }
+        // Tab 4 settings: profiles
+        binding.btnProfileCreate.setOnClickListener { promptCreateProfile() }
+        binding.btnProfileRename.setOnClickListener { promptRenameProfile() }
+        binding.btnProfileDelete.setOnClickListener { confirmDeleteActiveProfile() }
 
-        binding.btnRollbackCore.setOnClickListener {
-            runRollbackBuiltinCore()
-        }
-
-        binding.btnRefreshSongs.setOnClickListener {
-            initPythonAndSongs(refreshSongs = true)
-        }
-
-        binding.btnTestOcr.setOnClickListener {
-            runTestOcrOnce()
-        }
-
-        binding.btnOpenBoardWebview.setOnClickListener {
-            boardWebViewLauncher.launch(Intent(this, BoardWebViewActivity::class.java))
-        }
-
-        binding.btnImportBoardClipboard.setOnClickListener {
-            importBoardPlanFromClipboard()
-        }
-
+        // Tab 4 settings: global offset & hot update
         binding.btnSaveOffset.setOnClickListener {
             flushPendingSaveNow()
             val off = parseOffsetMs()
             AndroidUiStateStore.updateOffsetAndSave(bridge, off)
             appendLog("INFO", String.format(Locale.US, "已保存看谱偏移：%+.1f ms（悬浮窗已同步）", off))
         }
+        binding.btnCheckHotUpdate.setOnClickListener { runCheckHotUpdate() }
+        binding.btnRollbackCore.setOnClickListener { runRollbackBuiltinCore() }
+    }
 
-        binding.btnStartFloating.setOnClickListener {
-            if (!Settings.canDrawOverlays(this)) {
-                Toast.makeText(this, "请先授予「悬浮窗」权限", Toast.LENGTH_SHORT).show()
-                return@setOnClickListener
-            }
-            if (!ScreenCaptureService.isRunning()) {
-                Toast.makeText(this, "提示：尚未启动屏幕共享，请先点「授权截屏」", Toast.LENGTH_SHORT).show()
-            }
-            flushPendingSaveNow()
-            persistCurrentUiToStore()
-            val intent = Intent(this, FloatingControlService::class.java).apply {
-                action = FloatingControlService.ACTION_SHOW
-            }
-            startService(intent)
-            val cnt = AndroidUiStateStore.getCachedState().queueItems.count { it.enabled }
-            appendLog("INFO", "已唤出常驻多任务悬浮控制台（当前已勾选 $cnt 项任务，修改配置即时生效）")
-        }
+    // -----------------------------------------------------------------------
+    // 多配置方案管理（Profiles）
+    // -----------------------------------------------------------------------
 
-        binding.btnStopAll.setOnClickListener {
-            lifecycleScope.launch(Dispatchers.IO) {
-                bridge.stopPlay()
-                withContext(Dispatchers.Main) {
-                    stopService(Intent(this@MainActivity, FloatingControlService::class.java))
-                    appendLog("INFO", "已停止全部任务并关闭悬浮控制台")
+    private fun refreshProfilesList() {
+        lifecycleScope.launch(Dispatchers.IO) {
+            try {
+                val obj = JSONObject(bridge.listProfiles())
+                if (!obj.optBoolean("ok", false)) return@launch
+                val actId = obj.optString("active_id", "default")
+                val arr = obj.optJSONArray("profiles") ?: JSONArray()
+                val list = mutableListOf<ProfileItem>()
+                for (i in 0 until arr.length()) {
+                    val it = arr.optJSONObject(i) ?: continue
+                    list.add(
+                        ProfileItem(
+                            id = it.optString("id", "default"),
+                            name = it.optString("name", "默认配置"),
+                            isDefault = it.optBoolean("is_default", false),
+                            active = it.optBoolean("active", false),
+                        ),
+                    )
                 }
+                withContext(Dispatchers.Main) {
+                    applyProfilesListToUi(list, actId)
+                }
+            } catch (_: Throwable) {
             }
-        }
-
-        binding.btnRefreshDebugScreenshots.setOnClickListener {
-            refreshDebugScreenshotsStatus()
-        }
-
-        binding.btnExportDebugAlbum.setOnClickListener {
-            exportDebugScreenshotsToAlbum()
-        }
-
-        binding.btnClearDebugScreenshots.setOnClickListener {
-            clearDebugScreenshotsNow()
-        }
-
-        binding.btnCopyLogs.setOnClickListener {
-            val text = bridge.getRecentLogsText()
-            if (text.isBlank()) {
-                Toast.makeText(this, "暂无可复制日志", Toast.LENGTH_SHORT).show()
-                return@setOnClickListener
-            }
-            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-            cm.setPrimaryClip(ClipData.newPlainText("HoloAA Logs", text))
-            Toast.makeText(this, "已复制日志到剪贴板", Toast.LENGTH_SHORT).show()
-        }
-
-        binding.btnClearLogs.setOnClickListener {
-            bridge.clearLogs()
-            syncLogsFromBridge()
-            Toast.makeText(this, "日志已清空", Toast.LENGTH_SHORT).show()
         }
     }
+
+    private fun applyProfilesListToUi(list: List<ProfileItem>, actId: String) {
+        if (list.isEmpty()) return
+        profileItems.clear()
+        profileItems.addAll(list)
+        activeProfileId = actId
+        val names = list.map { if (it.isDefault) "${it.name}（默认）" else it.name }
+        val activeIdx = list.indexOfFirst { it.id == actId }.coerceAtLeast(0)
+        val activeItem = list[activeIdx]
+        binding.txtHeaderProfileBadge.text = activeItem.name
+        binding.btnProfileDelete.isEnabled = !activeItem.isDefault
+        runWhileBinding(deferUnlock = true) {
+            binding.spinnerProfiles.adapter = makeSpinnerAdapter(names)
+            setSpinnerSelection(binding.spinnerProfiles, activeIdx)
+        }
+    }
+
+    private fun promptCreateProfile() {
+        val input = EditText(this).apply {
+            hint = "输入新配置方案名称（如 活动冲榜）"
+            setSingleLine(true)
+        }
+        AlertDialog.Builder(this)
+            .setTitle("新建配置方案")
+            .setMessage("将复制当前方案配置到独立目录，与默认配置完全隔离。")
+            .setView(input)
+            .setPositiveButton("创建并切换") { _, _ ->
+                val name = input.text?.toString()?.trim().orEmpty()
+                if (name.isBlank()) {
+                    Toast.makeText(this, "方案名称不能为空", Toast.LENGTH_SHORT).show()
+                    return@setPositiveButton
+                }
+                flushPendingSaveNow()
+                lifecycleScope.launch(Dispatchers.IO) {
+                    val res = JSONObject(bridge.createProfile(name))
+                    if (!res.optBoolean("ok", false)) {
+                        withContext(Dispatchers.Main) {
+                            Toast.makeText(this@MainActivity, res.optString("error", "创建失败"), Toast.LENGTH_LONG).show()
+                        }
+                        return@launch
+                    }
+                    val newId = res.optJSONObject("profile")?.optString("id", "").orEmpty()
+                    if (newId.isNotBlank()) {
+                        withContext(Dispatchers.Main) {
+                            appendLog("INFO", "已新建配置方案「$name」，正在切换…")
+                            performSwitchProfile(newId)
+                        }
+                    } else {
+                        withContext(Dispatchers.Main) { refreshProfilesList() }
+                    }
+                }
+            }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
+    private fun promptRenameProfile() {
+        val current = profileItems.firstOrNull { it.id == activeProfileId } ?: return
+        val input = EditText(this).apply {
+            setText(current.name)
+            setSingleLine(true)
+        }
+        AlertDialog.Builder(this)
+            .setTitle("重命名配置方案")
+            .setView(input)
+            .setPositiveButton("保存") { _, _ ->
+                val newName = input.text?.toString()?.trim().orEmpty()
+                if (newName.isBlank()) return@setPositiveButton
+                lifecycleScope.launch(Dispatchers.IO) {
+                    val res = JSONObject(bridge.renameProfile(current.id, newName))
+                    withContext(Dispatchers.Main) {
+                        if (res.optBoolean("ok", false)) {
+                            appendLog("INFO", "配置方案已重命名为「$newName」")
+                            refreshProfilesList()
+                        } else {
+                            Toast.makeText(this@MainActivity, res.optString("error", "重命名失败"), Toast.LENGTH_LONG).show()
+                        }
+                    }
+                }
+            }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
+    private fun confirmDeleteActiveProfile() {
+        val current = profileItems.firstOrNull { it.id == activeProfileId } ?: return
+        if (current.isDefault) {
+            Toast.makeText(this, "默认配置不可删除", Toast.LENGTH_SHORT).show()
+            return
+        }
+        AlertDialog.Builder(this)
+            .setTitle("删除配置方案")
+            .setMessage("确认删除「${current.name}」及其独立配置与记录吗？删除后将自动切回默认配置。")
+            .setPositiveButton("确认删除") { _, _ ->
+                lifecycleScope.launch(Dispatchers.IO) {
+                    val res = JSONObject(bridge.deleteProfile(current.id))
+                    if (!res.optBoolean("ok", false)) {
+                        withContext(Dispatchers.Main) {
+                            Toast.makeText(this@MainActivity, res.optString("error", "删除失败"), Toast.LENGTH_LONG).show()
+                        }
+                        return@launch
+                    }
+                    val loaded = JSONObject(bridge.loadUiState())
+                    val stateObj = loaded.optJSONObject("state")
+                    val st = AndroidUiStateStore.reloadAfterProfileSwitch(bridge, stateObj)
+                    withContext(Dispatchers.Main) {
+                        applyStateToUi(st)
+                        refreshProfilesList()
+                        refreshPlayRecords()
+                        appendLog("INFO", "已删除配置方案「${current.name}」并切回默认配置")
+                    }
+                }
+            }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
+    private fun performSwitchProfile(targetProfileId: String) {
+        flushPendingSaveNow()
+        lifecycleScope.launch(Dispatchers.IO) {
+            val res = JSONObject(bridge.switchProfile(targetProfileId))
+            if (!res.optBoolean("ok", false)) {
+                withContext(Dispatchers.Main) {
+                    Toast.makeText(this@MainActivity, res.optString("error", "切换方案失败"), Toast.LENGTH_LONG).show()
+                    refreshProfilesList()
+                }
+                return@launch
+            }
+            val uiObj = res.optJSONObject("ui_state")
+            val off = res.optDouble("offset_ms", -20.0)
+            val spd = res.optDouble("note_speed", 10.0)
+            val reloaded = AndroidUiStateStore.reloadAfterProfileSwitch(
+                bridge = bridge,
+                uiStateJsonObj = uiObj,
+                fallbackOffsetMs = off,
+                fallbackNoteSpeed = spd,
+            )
+            val profName = res.optJSONObject("profile")?.optString("name", targetProfileId) ?: targetProfileId
+            withContext(Dispatchers.Main) {
+                applyStateToUi(reloaded)
+                refreshProfilesList()
+                refreshPlayRecords()
+                appendLog("INFO", "已切换至配置方案「$profName」，主界面与悬浮窗已热刷新")
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // 演出记录查询与渲染
+    // -----------------------------------------------------------------------
+
+    private fun refreshPlayRecords() {
+        lifecycleScope.launch(Dispatchers.IO) {
+            try {
+                val obj = JSONObject(bridge.getPlayRecords(limit = 50))
+                withContext(Dispatchers.Main) {
+                    if (!obj.optBoolean("ok", false)) {
+                        binding.txtRecordsEmpty.visibility = View.VISIBLE
+                        binding.txtRecordsEmpty.text = obj.optString("error", "读取演出记录失败")
+                        return@withContext
+                    }
+                    val total = obj.optInt("total_plays", 0)
+                    val apCount = obj.optInt("ap_count", 0)
+                    val apRate = obj.optDouble("ap_rate", 0.0)
+                    val avgScore = obj.optLong("avg_score", 0L)
+                    val bestScore = obj.optLong("best_score", 0L)
+                    val numFmt = NumberFormat.getIntegerInstance(Locale.US)
+
+                    binding.txtStatTotalPlays.text = total.toString()
+                    binding.txtStatApSummary.text = String.format(Locale.US, "%d (%.1f%%)", apCount, apRate)
+                    binding.txtStatBestScore.text = numFmt.format(bestScore)
+                    binding.txtStatAvgScore.text = numFmt.format(avgScore)
+
+                    val itemsArr = obj.optJSONArray("items") ?: JSONArray()
+                    val listContainer = binding.layoutRecordsList
+                    listContainer.removeAllViews()
+                    if (itemsArr.length() == 0) {
+                        binding.txtRecordsEmpty.visibility = View.VISIBLE
+                        binding.txtRecordsEmpty.text = "暂无本地演出记录，完成打歌后将自动汇总展示"
+                        listContainer.addView(binding.txtRecordsEmpty)
+                        return@withContext
+                    }
+
+                    for (i in 0 until itemsArr.length()) {
+                        val rec = itemsArr.optJSONObject(i) ?: continue
+                        val card = LinearLayout(this@MainActivity).apply {
+                            orientation = LinearLayout.VERTICAL
+                            setBackgroundResource(R.drawable.bg_card_surface)
+                            setPadding(dp(12), dp(10), dp(12), dp(10))
+                            layoutParams = LinearLayout.LayoutParams(
+                                LinearLayout.LayoutParams.MATCH_PARENT,
+                                LinearLayout.LayoutParams.WRAP_CONTENT,
+                            ).apply { bottomMargin = dp(8) }
+                        }
+
+                        val title = rec.optString("title", "未知曲目")
+                        val diff = rec.optString("difficulty", "expert").uppercase(Locale.US)
+                        val method = rec.optString("method", "chart")
+                        val isAp = rec.optBoolean("is_ap", false)
+                        val score = rec.optLong("score", 0L)
+                        val p = rec.optInt("perfect", 0)
+                        val gr = rec.optInt("great", 0)
+                        val go = rec.optInt("good", 0)
+                        val bd = rec.optInt("bad", 0)
+                        val ms = rec.optInt("miss", 0)
+                        val ts = rec.optString("ts", "")
+
+                        val topRow = TextView(this@MainActivity).apply {
+                            val apBadge = if (isAp) "  [AP]" else ""
+                            text = "$title [$diff]$apBadge"
+                            setTextColor(Color.parseColor(if (isAp) "#047857" else "#111827"))
+                            textSize = 14f
+                            setTypeface(null, Typeface.BOLD)
+                        }
+                        val detailRow = TextView(this@MainActivity).apply {
+                            text = "得分 ${numFmt.format(score)}  ·  P:$p / Gr:$gr / Go:$go / B:$bd / M:$ms"
+                            setTextColor(Color.parseColor("#374151"))
+                            textSize = 12f
+                            setPadding(0, dp(3), 0, 0)
+                        }
+                        val metaRow = TextView(this@MainActivity).apply {
+                            text = "$ts  ·  $method  ·  ${rec.optString("live_mode", "solo")}"
+                            setTextColor(Color.parseColor("#6B7280"))
+                            textSize = 11f
+                            setPadding(0, dp(2), 0, 0)
+                        }
+                        card.addView(topRow)
+                        card.addView(detailRow)
+                        card.addView(metaRow)
+                        listContainer.addView(card)
+                    }
+                }
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    private fun confirmAndClearPlayRecords() {
+        AlertDialog.Builder(this)
+            .setTitle("清空演出记录")
+            .setMessage("确认清空当前配置方案的全部本地演出记录吗？此操作不可撤销。")
+            .setPositiveButton("清空") { _, _ ->
+                lifecycleScope.launch(Dispatchers.IO) {
+                    val res = JSONObject(bridge.clearPlayRecords())
+                    withContext(Dispatchers.Main) {
+                        val cleared = res.optInt("cleared", 0)
+                        appendLog("INFO", "已清空当前方案演出记录（共 $cleared 条）")
+                        Toast.makeText(this@MainActivity, "已清空 $cleared 条记录", Toast.LENGTH_SHORT).show()
+                        refreshPlayRecords()
+                    }
+                }
+            }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
+    // -----------------------------------------------------------------------
+    // 调试截图 / 热更新 / 面板 / OCR / 初始化
+    // -----------------------------------------------------------------------
 
     private fun refreshDebugScreenshotsStatus() {
         val dirPath = bridge.getDebugDirPath()
@@ -1130,9 +1416,7 @@ class MainActivity : AppCompatActivity() {
         AlertDialog.Builder(this)
             .setTitle("已恢复内置核心")
             .setMessage("已删除热更覆盖包，是否立即重启应用生效？")
-            .setPositiveButton("立即重启生效") { _, _ ->
-                restartAppProcess()
-            }
+            .setPositiveButton("立即重启生效") { _, _ -> restartAppProcess() }
             .setNegativeButton("稍后重启", null)
             .show()
     }
@@ -1149,9 +1433,7 @@ class MainActivity : AppCompatActivity() {
                 val launch = packageManager.getLaunchIntentForPackage(packageName)?.apply {
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
                 }
-                if (launch != null) {
-                    startActivity(launch)
-                }
+                if (launch != null) startActivity(launch)
                 finishAffinity()
                 Process.killProcess(Process.myPid())
             }
@@ -1224,7 +1506,6 @@ class MainActivity : AppCompatActivity() {
                         binding.txtBoardSummary.text =
                             "已就绪面板方案：$mc 名成员（重置 $resets / 解锁 $unlocks / 连结卡 $cards）$tail"
                     }
-                    renderQueueSummary(AndroidUiStateStore.getCachedState())
                 }
             } catch (_: Throwable) {
             }
@@ -1356,22 +1637,17 @@ class MainActivity : AppCompatActivity() {
                     songLabels.addAll(labels)
                     songLabelToQuery.clear()
                     songLabelToQuery.putAll(map)
-                    val songAdapter = {
+                    binding.inputSong.setAdapter(
                         ArrayAdapter(
                             this@MainActivity,
                             android.R.layout.simple_dropdown_item_1line,
                             songLabels,
-                        )
-                    }
-                    binding.inputSong.setAdapter(songAdapter())
-                    binding.cardModeClearSolo.inputLiveSong.setAdapter(songAdapter())
-                    binding.cardModeMultiGrade.inputLiveSong.setAdapter(songAdapter())
-                    binding.cardModeMultiParty.inputLiveSong.setAdapter(songAdapter())
-                    binding.cardModeTargetScore.inputLiveSong.setAdapter(songAdapter())
-
+                        ),
+                    )
                     appendLog("INFO", "Python 核心就绪，已加载曲库 ${labels.size} 首，配置已自动恢复")
                     refreshPermissionBadges()
                     refreshCoreHotUpdateStatus()
+                    refreshProfilesList()
                     refreshBoardPlanSummary()
                     refreshDebugScreenshotsStatus()
                 }
@@ -1443,6 +1719,22 @@ class MainActivity : AppCompatActivity() {
             append("\n5. OCR: ").append(if (ocrOk) "离线就绪" else "未就绪")
         }
 
+        val allCoreReady = shizukuOk && captureOk
+        binding.txtHeaderPermBadge.text = if (allCoreReady) "✓ 权限就绪" else "⚠ 待授权"
+        binding.txtHeaderPermBadge.setTextColor(Color.parseColor(if (allCoreReady) "#047857" else "#B45309"))
+        binding.txtHeaderPermBadge.setBackgroundResource(if (allCoreReady) R.drawable.bg_card_accent else R.drawable.bg_card_warn)
+
+        val missing = buildList {
+            if (!shizukuOk) add("Shizuku 触控")
+            if (!captureOk) add("屏幕共享截帧")
+        }
+        if (missing.isNotEmpty()) {
+            binding.cardQueuePermBanner.visibility = View.VISIBLE
+            binding.txtQueuePermWarn.text = "尚未授权：${missing.joinToString("、")}（启动前需先授权）"
+        } else {
+            binding.cardQueuePermBanner.visibility = View.GONE
+        }
+
         val preempted = bridge.isCapturePreempted() && !captureOk
         binding.txtCaptureWarning.visibility = if (preempted) View.VISIBLE else View.GONE
         if (preempted) {
@@ -1453,8 +1745,10 @@ class MainActivity : AppCompatActivity() {
     private fun syncLogsFromBridge() {
         val text = bridge.getRecentLogsText()
         binding.txtLogs.text = if (text.isBlank()) getString(R.string.log_placeholder) else text
-        binding.scrollLogs.post {
-            binding.scrollLogs.fullScroll(View.FOCUS_DOWN)
+        if (binding.chkLogAutoScroll.isChecked) {
+            binding.scrollLogs.post {
+                binding.scrollLogs.fullScroll(View.FOCUS_DOWN)
+            }
         }
     }
 

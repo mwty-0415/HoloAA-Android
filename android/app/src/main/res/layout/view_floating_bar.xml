@@ -5,13 +5,13 @@
 
     <LinearLayout
         android:id="@+id/layout_expanded"
-        android:layout_width="304dp"
+        android:layout_width="276dp"
         android:layout_height="wrap_content"
         android:background="@drawable/bg_floating_pill"
         android:orientation="vertical"
         android:padding="10dp">
 
-        <!-- 顶部控制栏：拖拽把手 + 标题/进度 + 开始/停止 + 收起 -->
+        <!-- 顶部栏：拖拽把手 + 队列状态标题 + 开始/停止 + 收起 -->
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
@@ -72,11 +72,11 @@
             android:layout_marginVertical="6dp"
             android:background="#33FFFFFF" />
 
-        <!-- 中间可滚动多任务队列区（8 项勾选 + 参数摘要 + 上下调序） -->
+        <!-- 中间清爽任务快捷勾选列表（排序已移回主界面，此处无 ↑/↓ 按钮） -->
         <ScrollView
             android:id="@+id/scroll_float_queue"
             android:layout_width="match_parent"
-            android:layout_height="210dp"
+            android:layout_height="196dp"
             android:fadeScrollbars="false">
 
             <LinearLayout
@@ -92,18 +92,52 @@
             android:layout_marginVertical="6dp"
             android:background="#33FFFFFF" />
 
+        <!-- 独立小工具快捷启动行 -->
+        <LinearLayout
+            android:id="@+id/layout_float_quick_tools"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="horizontal">
+
+            <Button
+                android:id="@+id/btn_float_quick_standalone"
+                android:layout_width="0dp"
+                android:layout_height="32dp"
+                android:layout_weight="1"
+                android:minHeight="0dp"
+                android:minWidth="0dp"
+                android:paddingHorizontal="6dp"
+                android:paddingVertical="0dp"
+                android:text="🎵 独立打歌"
+                android:textSize="11sp" />
+
+            <Button
+                android:id="@+id/btn_float_quick_board"
+                android:layout_width="0dp"
+                android:layout_height="32dp"
+                android:layout_marginStart="6dp"
+                android:layout_weight="1"
+                android:minHeight="0dp"
+                android:minWidth="0dp"
+                android:paddingHorizontal="6dp"
+                android:paddingVertical="0dp"
+                android:text="🧩 点面板"
+                android:textSize="11sp" />
+        </LinearLayout>
+
         <!-- 单行最新状态日志 -->
         <TextView
             android:id="@+id/txt_float_status"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
+            android:layout_marginTop="6dp"
             android:ellipsize="end"
             android:maxLines="1"
             android:text="就绪"
             android:textColor="#D1D5DB"
             android:textSize="11sp" />
 
-        <!-- 底部紧凑工具行：遇错继续 + 详细设置 + 偏移折叠按钮 -->
+        <!-- 底部栏：主界面跳转 + 默认折叠的偏移微调按钮 -->
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
@@ -111,43 +145,27 @@
             android:gravity="center_vertical"
             android:orientation="horizontal">
 
-            <CheckBox
-                android:id="@+id/chk_float_continue_on_error"
-                android:layout_width="wrap_content"
-                android:layout_height="30dp"
-                android:buttonTint="#60A5FA"
-                android:checked="true"
-                android:minHeight="0dp"
-                android:minWidth="0dp"
-                android:paddingEnd="4dp"
-                android:text="遇错继续"
-                android:textColor="#E5E7EB"
-                android:textSize="11sp" />
-
-            <View
-                android:layout_width="0dp"
-                android:layout_height="1dp"
-                android:layout_weight="1" />
-
             <Button
                 android:id="@+id/btn_float_settings"
-                android:layout_width="wrap_content"
+                android:layout_width="0dp"
                 android:layout_height="30dp"
+                android:layout_weight="1"
                 android:minHeight="0dp"
                 android:minWidth="0dp"
-                android:paddingHorizontal="7dp"
+                android:paddingHorizontal="8dp"
                 android:paddingVertical="0dp"
-                android:text="⚙ 详细设置"
+                android:text="⚙ 主界面"
                 android:textSize="11sp" />
 
             <Button
                 android:id="@+id/btn_float_offset_toggle"
-                android:layout_width="wrap_content"
+                android:layout_width="0dp"
                 android:layout_height="30dp"
-                android:layout_marginStart="4dp"
+                android:layout_marginStart="6dp"
+                android:layout_weight="1.2"
                 android:minHeight="0dp"
                 android:minWidth="0dp"
-                android:paddingHorizontal="7dp"
+                android:paddingHorizontal="8dp"
                 android:paddingVertical="0dp"
                 android:text="偏移 -20ms ▾"
                 android:textSize="11sp" />

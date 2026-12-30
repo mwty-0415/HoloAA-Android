@@ -74,6 +74,8 @@ class TestAndroidM1EntryAndProject(unittest.TestCase):
         unregister_android_local_host()
         sys.path[:] = self._orig_sys_path
         android_entry._debug_dir = None
+        android_entry._ui_state_file_path = None
+        android_entry._active_profile_id = android_entry.DEFAULT_PROFILE_ID
         if self._orig_debug_env is None:
             os.environ.pop("HOLODREAMS_DEBUG_DIR", None)
         else:
@@ -348,6 +350,11 @@ class TestAndroidM1EntryAndProject(unittest.TestCase):
             "POST_NOTIFICATIONS",
             "<queries>",
             'android:name="moe.shizuku.privileged.api"',
+            'android:name="game.qualiarts.hololive.dreams.com"',
+            'android:name="game.qualiarts.hololive.dreams.jp"',
+            "<intent>",
+            'android:name="android.intent.action.MAIN"',
+            'android:name="android.intent.category.LAUNCHER"',
             'android:theme="@style/Theme.HoloAA"',
             'android:foregroundServiceType="mediaProjection"',
             "rikka.shizuku.ShizukuProvider",
@@ -500,11 +507,24 @@ class TestAndroidM1EntryAndProject(unittest.TestCase):
             "fun startAutoTask(",
             "fun startTaskQueue(",
             "当前热更核心版本过旧，不支持多任务队列",
+            "private val initLock = Any()",
+            "cachedInitResultJson",
             "fun loadUiState(",
             "fun saveUiState(",
             "fun listDebugScreenshots(",
             "fun clearDebugScreenshots(",
             "fun getDebugDirPath(",
+            "fun getPlayRecords(",
+            "fun clearPlayRecords(",
+            "fun listProfiles(",
+            "fun createProfile(",
+            "fun switchProfile(",
+            "fun renameProfile(",
+            "fun deleteProfile(",
+            "fun launch_game_app(",
+            'targetPkg.equals("auto", ignoreCase = true)',
+            '"game.qualiarts.hololive.dreams.com"',
+            '"game.qualiarts.hololive.dreams.jp"',
             "interface StateListener",
             "fun addStateListener(",
             "fun removeStateListener(",
@@ -583,25 +603,36 @@ class TestAndroidM1EntryAndProject(unittest.TestCase):
         ):
             self.assertIn(token, ocr_runner_txt, f"AndroidOnnxOcrRunner.kt 缺少关键逻辑: {token}")
 
-        # Batch B：AndroidUiStateStore 与 DebugScreenshotExporter 静态审计
+        # Batch B/D：AndroidUiStateStore、TaskConfigDialogHelper 与 DebugScreenshotExporter 静态审计
         ui_dir = android_root / "app" / "src" / "main" / "java" / "dev" / "holoaa" / "app" / "ui"
         state_store_txt = (ui_dir / "AndroidUiStateStore.kt").read_text(encoding="utf-8")
         for token in (
             "object AndroidUiStateStore",
+            'TASK_START_GAME = "start_game"',
             'TASK_DAILY = "daily"',
             'TASK_CLEAR_SOLO = "clear_solo"',
             'TASK_MULTI_GRADE = "multi_grade"',
             'TASK_MULTI_PARTY = "multi_party"',
             'TASK_TARGET_SCORE = "target_score"',
             'TASK_AP_S = "ap_s"',
+            'TASK_HIGH_LOW = "high_low"',
+            'TASK_FISHING = "fishing"',
+            'TASK_PUKA_FIGHT = "puka_fight"',
             'TASK_BOARD = "board"',
             'TASK_STANDALONE = "standalone"',
+            "QUEUE_TASK_KEYS",
+            "VALID_PROFILE_ID_REGEX",
+            "fun resolveActiveProfileStateFile(",
             "fun preloadFromDiskSync(",
+            "fun reloadAfterProfileSwitch(",
             "fun loadFromBridge(",
             "fun updateState(",
             "fun toggleQueueItem(",
             "fun moveQueueItem(",
+            "fun checkStartPrerequisites(",
             "fun buildTaskQueuePayloadJson(",
+            "fun buildStandaloneStepQueueJson(",
+            "fun buildBoardStepQueueJson(",
             "fun taskSummary(",
             "multi_pickup",
             "multi_reselect_leader",
@@ -616,6 +647,19 @@ class TestAndroidM1EntryAndProject(unittest.TestCase):
         ):
             self.assertIn(token, state_store_txt, f"AndroidUiStateStore.kt 缺少关键逻辑: {token}")
 
+        dialog_helper_txt = (ui_dir / "TaskConfigDialogHelper.kt").read_text(encoding="utf-8")
+        for token in (
+            "object TaskConfigDialogHelper",
+            "fun showTaskConfigDialog(",
+            "DialogConfigDailyBinding",
+            "ViewLiveTaskSectionBinding",
+            "DialogConfigApsBinding",
+            "DialogConfigMinigameBinding",
+            "清体力模式不能使用 0 能耗",
+            "AndroidUiStateStore.updateState",
+        ):
+            self.assertIn(token, dialog_helper_txt, f"TaskConfigDialogHelper.kt 缺少关键逻辑: {token}")
+
         exporter_txt = (ui_dir / "DebugScreenshotExporter.kt").read_text(encoding="utf-8")
         for token in (
             "object DebugScreenshotExporter",
@@ -626,7 +670,7 @@ class TestAndroidM1EntryAndProject(unittest.TestCase):
         ):
             self.assertIn(token, exporter_txt, f"DebugScreenshotExporter.kt 缺少关键逻辑: {token}")
 
-        # MainActivity / FloatingControlService 与布局/文案：Shizuku 引导、日志复制、全量 PC 配置与常驻多任务队列悬浮窗
+        # MainActivity：4 分页重构、排序放主界面、小工具独立、丝滑日志、记录与多配置方案管理、权限防呆
         main_act_txt = (ui_dir / "MainActivity.kt").read_text(encoding="utf-8")
         for token in (
             "moe.shizuku.privileged.api",
@@ -649,37 +693,42 @@ class TestAndroidM1EntryAndProject(unittest.TestCase):
             "bridge.testOcrOnce()",
             "OCR: ",
             "BoardWebViewActivity",
-            "spinnerTaskMode",
             "btnOpenBoardWebview",
             "btnImportBoardClipboard",
             "bridge.saveBoardPlanJson",
             "bridge.getSavedBoardPlanSummary",
-            'AndroidUiStateStore.LB_COST_OPTIONS.indexOf("自动")',
-            "清体力模式不能使用 0 能耗",
             "CoreHotUpdater",
             "btnCheckHotUpdate",
             "btnRollbackCore",
-            "cardModeDaily",
-            "cardModeClearSolo",
-            "cardModeMultiGrade",
-            "cardModeMultiParty",
-            "cardModeTargetScore",
-            "cardModeAps",
-            "cardModeBoard",
-            "cardModeStandalone",
+            "selectMainTab(",
+            "selectRecordsSubTab(",
+            "rebuildMainQueueCards(",
+            "makeMainOrderPill(",
+            "TaskConfigDialogHelper.showTaskConfigDialog",
             "AndroidUiStateStore.preloadFromDiskSync",
+            "AndroidUiStateStore.reloadAfterProfileSwitch",
+            "AndroidUiStateStore.checkStartPrerequisites",
+            "AndroidUiStateStore.buildStandaloneStepQueueJson",
+            "AndroidUiStateStore.buildBoardStepQueueJson",
             "AndroidUiStateStore.loadFromBridge",
             "AndroidUiStateStore.updateState",
             "bindingDepth",
             "runWhileBinding(deferUnlock = true)",
             "setSpinnerSelection(",
+            "bridge.getPlayRecords(",
+            "bridge.clearPlayRecords(",
+            "bridge.listProfiles(",
+            "bridge.createProfile(",
+            "bridge.switchProfile(",
+            "bridge.renameProfile(",
+            "bridge.deleteProfile(",
             "DebugScreenshotExporter.exportDirectoryToGallery",
             "bridge.listDebugScreenshots",
             "bridge.clearDebugScreenshots",
         ):
             self.assertIn(token, main_act_txt, f"MainActivity.kt 缺少关键逻辑: {token}")
         # 凭据安全红线：绝不将 notifyTarget 输出到日志或 Toast
-        self.assertNotIn("appendLog(\"INFO\", state.notifyTarget", main_act_txt)
+        self.assertNotIn('appendLog("INFO", state.notifyTarget', main_act_txt)
         self.assertNotIn("Log.d(", main_act_txt)
         self.assertNotIn("Log.i(", main_act_txt)
 
@@ -710,17 +759,17 @@ class TestAndroidM1EntryAndProject(unittest.TestCase):
         for token in ("web_board", "btn_board_back", "btn_board_refresh", "btn_board_extract", "txt_board_web_status"):
             self.assertIn(token, board_layout_txt, f"activity_board_webview.xml 缺少元素: {token}")
 
+        # 清爽版悬浮窗：严禁使用 Material 控件，移除 ↑/↓ 调序，保留小工具快捷启动与权限防呆
         floating_txt = (ui_dir / "FloatingControlService.kt").read_text(encoding="utf-8")
         for token in (
             "FLAG_NOT_FOCUSABLE",
             "AndroidUiStateStore.preloadFromDiskSync",
             "AndroidUiStateStore.loadFromBridge",
             "AndroidUiStateStore.buildTaskQueuePayloadJson",
+            "AndroidUiStateStore.buildStandaloneStepQueueJson",
+            "AndroidUiStateStore.buildBoardStepQueueJson",
+            "AndroidUiStateStore.checkStartPrerequisites",
             "AndroidUiStateStore.toggleQueueItem",
-            "AndroidUiStateStore.moveQueueItem",
-            "GradientDrawable",
-            "makeOrderTextButton(",
-            "includeFontPadding = false",
             "bridge.startTaskQueue(",
             "bridge.addStateListener(",
             "bridge.removeStateListener(",
@@ -731,68 +780,96 @@ class TestAndroidM1EntryAndProject(unittest.TestCase):
             "单机打歌已停止",
             "自动任务已停止",
             "自动点面板已停止",
+            "btn_float_quick_standalone",
+            "btn_float_quick_board",
             "btn_float_offset_toggle",
             "layout_float_offset_row",
-            "chk_float_continue_on_error",
             "btn_float_settings",
             "MainActivity::class.java",
         ):
             self.assertIn(token, floating_txt, f"FloatingControlService.kt 缺少常驻队列逻辑: {token}")
+        self.assertNotIn("SwitchMaterial", floating_txt, "悬浮窗 Service 严禁使用 SwitchMaterial")
+        self.assertNotIn("MaterialButton", floating_txt, "悬浮窗 Service 严禁使用 MaterialButton")
+        self.assertNotIn("moveQueueItem", floating_txt, "悬浮窗已移除 ↑/↓ 调序按钮（排序归回主界面）")
 
         layout_dir = android_root / "app" / "src" / "main" / "res" / "layout"
         layout_txt = (layout_dir / "activity_main.xml").read_text(encoding="utf-8")
         live_sec_txt = (layout_dir / "view_live_task_section.xml").read_text(encoding="utf-8")
         hum_sec_txt = (layout_dir / "view_humanize_section.xml").read_text(encoding="utf-8")
+        daily_dlg_txt = (layout_dir / "dialog_config_daily.xml").read_text(encoding="utf-8")
+        aps_dlg_txt = (layout_dir / "dialog_config_aps.xml").read_text(encoding="utf-8")
+        mini_dlg_txt = (layout_dir / "dialog_config_minigame.xml").read_text(encoding="utf-8")
         float_bar_txt = (layout_dir / "view_floating_bar.xml").read_text(encoding="utf-8")
-        ET.fromstring(layout_txt)
+        main_xml_root = ET.fromstring(layout_txt)
         ET.fromstring(live_sec_txt)
         ET.fromstring(hum_sec_txt)
+        ET.fromstring(daily_dlg_txt)
+        ET.fromstring(aps_dlg_txt)
+        ET.fromstring(mini_dlg_txt)
         ET.fromstring(float_bar_txt)
 
+        # 关键防回归：scroll_logs 必须是独立顶层 ScrollView，其所有祖先节点中绝不能再套 ScrollView（彻底根治日志拖不动）
+        parent_map = {child: parent for parent in main_xml_root.iter() for child in parent}
+        scroll_logs_el = next(
+            (el for el in main_xml_root.iter() if el.attrib.get("{http://schemas.android.com/apk/res/android}id") == "@+id/scroll_logs"),
+            None,
+        )
+        self.assertIsNotNone(scroll_logs_el, "activity_main.xml 缺少 @+id/scroll_logs")
+        cur_p = parent_map.get(scroll_logs_el)
+        while cur_p is not None:
+            self.assertNotIn("ScrollView", cur_p.tag, f"scroll_logs 外层严禁嵌套 {cur_p.tag}")
+            cur_p = parent_map.get(cur_p)
+
         for token in (
-            "btn_open_or_download_shizuku",
-            "@string/label_offset_ms",
-            "@string/label_note_speed",
-            "txt_capture_warning",
-            "btn_copy_logs",
-            "btn_clear_logs",
+            "page_queue",
+            "page_tools",
+            "page_records_logs",
+            "page_settings",
+            "btn_nav_queue",
+            "btn_nav_tools",
+            "btn_nav_records",
+            "btn_nav_settings",
+            "layout_main_queue_list",
+            "card_queue_perm_banner",
+            "btn_start_queue_main",
+            "switch_continue_on_error",
+            "card_tool_standalone",
+            "spinner_standalone_play_method",
             "switch_auto_detect",
             "btn_test_ocr",
-            "card_hot_update",
-            "txt_core_status",
-            "btn_check_hot_update",
-            "btn_rollback_core",
-            "card_task_queue",
-            "txt_queue_summary",
-            "switch_continue_on_error",
-            "spinner_task_mode",
-            "card_mode_daily",
-            "switch_daily_park",
-            "switch_daily_capsule",
-            "switch_daily_missions",
-            "switch_daily_pass",
-            "switch_daily_event",
-            "switch_daily_shop",
-            "switch_daily_gifts",
-            "card_mode_clear_solo",
-            "card_mode_multi_grade",
-            "card_mode_multi_party",
-            "card_mode_target_score",
-            "card_mode_aps",
-            "chk_aps_easy",
-            "chk_aps_normal",
-            "chk_aps_hard",
-            "chk_aps_expert",
-            "edit_aps_runs",
-            "switch_aps_lb_refill",
-            "card_mode_board",
+            "switch_standalone_no_life_guard",
+            "btn_start_standalone_tool",
+            "card_tool_board",
             "switch_board_fast_path",
             "btn_open_board_webview",
             "btn_import_board_clipboard",
-            "card_mode_standalone",
-            "spinner_standalone_play_method",
-            "switch_standalone_no_life_guard",
+            "btn_start_board_tool",
+            "card_debug_screenshots",
+            "txt_debug_dir_path",
+            "txt_debug_count",
+            "btn_export_debug_album",
+            "btn_clear_debug_screenshots",
+            "btn_subtab_logs",
+            "btn_subtab_records",
+            "chk_log_auto_scroll",
+            "btn_logs_bottom",
+            "btn_copy_logs",
+            "btn_clear_logs",
+            'android:textIsSelectable="true"',
+            "txt_stat_total_plays",
+            "txt_stat_ap_summary",
+            "txt_stat_best_score",
+            "txt_stat_avg_score",
+            "layout_records_list",
+            "btn_open_or_download_shizuku",
+            "txt_capture_warning",
+            "spinner_profiles",
+            "btn_profile_create",
+            "btn_profile_rename",
+            "btn_profile_delete",
             "card_global_settings",
+            "@string/label_offset_ms",
+            "@string/label_note_speed",
             "edit_vision_offset_ms",
             "spinner_notify_channel",
             "edit_notify_target",
@@ -800,14 +877,42 @@ class TestAndroidM1EntryAndProject(unittest.TestCase):
             "chk_notify_done",
             "chk_notify_error",
             "chk_notify_maintenance",
-            "card_debug_screenshots",
-            "txt_debug_dir_path",
-            "txt_debug_count",
-            "btn_export_debug_album",
-            "btn_clear_debug_screenshots",
+            "card_hot_update",
+            "txt_core_status",
+            "btn_check_hot_update",
+            "btn_rollback_core",
         ):
             self.assertIn(token, layout_txt, f"activity_main.xml 缺少界面元素: {token}")
-        self.assertNotIn("edit_aps_difficulties", layout_txt)
+        for token in (
+            "switch_daily_park",
+            "switch_daily_capsule",
+            "switch_daily_missions",
+            "switch_daily_pass",
+            "switch_daily_event",
+            "switch_daily_shop",
+            "switch_daily_gifts",
+        ):
+            self.assertIn(token, daily_dlg_txt, f"dialog_config_daily.xml 缺少元素: {token}")
+        for token in (
+            "chk_aps_easy",
+            "chk_aps_normal",
+            "chk_aps_hard",
+            "chk_aps_expert",
+            "edit_aps_runs",
+            "switch_aps_lb_refill",
+            "@layout/view_humanize_section",
+        ):
+            self.assertIn(token, aps_dlg_txt, f"dialog_config_aps.xml 缺少元素: {token}")
+        for token in (
+            "section_start_game",
+            "section_high_low",
+            "section_fishing",
+            "section_puka_fight",
+            "spinner_hl_strategy",
+            "edit_fish_lead",
+            "spinner_puka_board_size",
+        ):
+            self.assertIn(token, mini_dlg_txt, f"dialog_config_minigame.xml 缺少元素: {token}")
         for token in (
             "switch_multi_pickup",
             "switch_multi_reselect_leader",
@@ -821,15 +926,18 @@ class TestAndroidM1EntryAndProject(unittest.TestCase):
         for token in (
             "txt_float_title",
             "layout_float_queue_list",
-            "chk_float_continue_on_error",
+            "btn_float_quick_standalone",
+            "btn_float_quick_board",
             "btn_float_settings",
             "btn_float_offset_toggle",
             "layout_float_offset_row",
             'android:visibility="gone"',
         ):
             self.assertIn(token, float_bar_txt, f"view_floating_bar.xml 缺少元素: {token}")
+        self.assertNotIn("SwitchMaterial", float_bar_txt)
+        self.assertNotIn("MaterialButton", float_bar_txt)
 
-        # 严格静态交叉核验：所有 XML @string/@drawable 引用、R.string.*、R.id.* 与 ViewBinding camelCase 属性 0 拼写错误
+        # 严格静态交叉核验：所有 XML @string/@drawable/@layout 引用、R.string.*、R.id.* 与 ViewBinding 属性 0 拼写错误
         import re as _re
 
         strings_root = ET.fromstring(strings_txt)
@@ -850,6 +958,9 @@ class TestAndroidM1EntryAndProject(unittest.TestCase):
             ("activity_main.xml", layout_txt),
             ("view_live_task_section.xml", live_sec_txt),
             ("view_humanize_section.xml", hum_sec_txt),
+            ("dialog_config_daily.xml", daily_dlg_txt),
+            ("dialog_config_aps.xml", aps_dlg_txt),
+            ("dialog_config_minigame.xml", mini_dlg_txt),
             ("view_floating_bar.xml", float_bar_txt),
             ("activity_board_webview.xml", board_layout_txt),
         ):
@@ -863,24 +974,35 @@ class TestAndroidM1EntryAndProject(unittest.TestCase):
         main_binding_props = {_snake_to_camel(i) for i in _extract_xml_ids(layout_txt)} | {"root"}
         live_binding_props = {_snake_to_camel(i) for i in _extract_xml_ids(live_sec_txt)} | {"root"}
         hum_binding_props = {_snake_to_camel(i) for i in _extract_xml_ids(hum_sec_txt)} | {"root"}
+        daily_binding_props = {_snake_to_camel(i) for i in _extract_xml_ids(daily_dlg_txt)} | {"root"}
+        aps_binding_props = {_snake_to_camel(i) for i in _extract_xml_ids(aps_dlg_txt)} | {"root"}
+        mini_binding_props = {_snake_to_camel(i) for i in _extract_xml_ids(mini_dlg_txt)} | {"root"}
         float_ids = _extract_xml_ids(float_bar_txt)
 
         for prop in _re.findall(r"\bbinding\.([a-zA-Z0-9_]+)", main_act_txt):
             self.assertIn(prop, main_binding_props, f"MainActivity.kt 引用了不存在的 binding.{prop}")
-        for prop in _re.findall(r"\bsection\.([a-zA-Z0-9_]+)", main_act_txt):
-            self.assertIn(prop, live_binding_props, f"MainActivity.kt 引用了不存在的 section.{prop}")
         for prop in _re.findall(r"\bh\.([a-zA-Z0-9_]+)", main_act_txt):
             self.assertIn(prop, hum_binding_props, f"MainActivity.kt 引用了不存在的 h.{prop}")
+        for prop in _re.findall(r"\bs\.([a-zA-Z0-9_]+)", dialog_helper_txt):
+            self.assertIn(prop, live_binding_props, f"TaskConfigDialogHelper.kt 引用了不存在的 s.{prop}")
+        for prop in _re.findall(r"\bh\.([a-zA-Z0-9_]+)", dialog_helper_txt):
+            self.assertIn(prop, hum_binding_props, f"TaskConfigDialogHelper.kt 引用了不存在的 h.{prop}")
+        all_dlg_props = daily_binding_props | aps_binding_props | mini_binding_props
+        for prop in _re.findall(r"\bb\.([a-zA-Z0-9_]+)", dialog_helper_txt):
+            self.assertIn(prop, all_dlg_props, f"TaskConfigDialogHelper.kt 引用了不存在的 b.{prop}")
         for rid in _re.findall(r"\bR\.id\.([a-zA-Z0-9_]+)", floating_txt):
             self.assertIn(rid, float_ids, f"FloatingControlService.kt 引用了不存在的 R.id.{rid}")
         for kt_name, kt_src in (
             ("MainActivity.kt", main_act_txt),
+            ("TaskConfigDialogHelper.kt", dialog_helper_txt),
             ("FloatingControlService.kt", floating_txt),
             ("AndroidUiStateStore.kt", state_store_txt),
             ("DebugScreenshotExporter.kt", exporter_txt),
         ):
             for sref in _re.findall(r"\bR\.string\.([a-zA-Z0-9_]+)", kt_src):
                 self.assertIn(sref, defined_strings, f"{kt_name} 引用了未定义的 R.string.{sref}")
+            for dref in _re.findall(r"\bR\.drawable\.([a-zA-Z0-9_]+)", kt_src):
+                self.assertIn(dref, drawable_names, f"{kt_name} 引用了未定义的 R.drawable.{dref}")
 
         for token in (
             "偏移(ms):",
@@ -2559,6 +2681,204 @@ class TestAndroidM1EntryAndProject(unittest.TestCase):
             self.assertEqual(cleared["deleted"], 5)
             after_clear = json.loads(android_entry.list_debug_screenshots())
             self.assertEqual(after_clear["total"], 0)
+
+    def test_batch_c_records_profiles_security_and_minigame_task_queue(self) -> None:
+        """批次 C：演出记录统计/清空、多配置方案 CRUD + 路径防穿越、小游戏与 start_game 连续队列编排。"""
+        from holodreams_auto.records import PlayResult, RecordStore
+        from holodreams_auto.result_reader import ResultCounts
+
+        class _LaunchOcrHost(_MockAndroidHost):
+            def __init__(self) -> None:
+                super().__init__(width=1600, height=720)
+                self.launched_pkgs: list[str] = []
+
+            def ocr_read(self, _bgr, _w, _h, _roi):
+                return []
+
+            def launch_game_app(self, pkg: str) -> bool:
+                self.launched_pkgs.append(pkg)
+                return True
+
+        host = _LaunchOcrHost()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            init_r = json.loads(android_entry.init_runtime(str(root), host))
+            self.assertTrue(init_r["ok"])
+            self.assertEqual(init_r["active_profile_id"], "default")
+
+            # 1) 演出记录：写入 3 条记录（含 2 条 AP），验证统计与时间倒序查询及清空
+            store = RecordStore(str(root / "data"))
+            store.append(
+                PlayResult(
+                    timestamp="2026-12-30T10:00:00",
+                    song_title="Song A",
+                    difficulty="hard",
+                    method="chart",
+                    counts=ResultCounts(counts={"perfect": 500, "great": 2, "good": 0, "bad": 0, "miss": 0}, score=1_800_000),
+                    offset_ms=-20.0,
+                    max_late_ms=5.2,
+                    live_mode="solo",
+                )
+            )
+            store.append(
+                PlayResult(
+                    timestamp="2026-12-30T10:05:00",
+                    song_title="BIBBIDIBA",
+                    difficulty="expert",
+                    method="chart",
+                    counts=ResultCounts(counts={"perfect": 700, "great": 0, "good": 0, "bad": 0, "miss": 0}, score=2_400_000),
+                    offset_ms=-19.5,
+                    max_late_ms=3.1,
+                    live_mode="multi_grade",
+                )
+            )
+            store.append(
+                PlayResult(
+                    timestamp="2026-12-30T10:10:00",
+                    song_title="六兆年",
+                    difficulty="expert",
+                    method="chart",
+                    counts=ResultCounts(counts={"perfect": 900, "great": 0, "good": 0, "bad": 0, "miss": 0}, score=3_000_000),
+                    offset_ms=-20.0,
+                    max_late_ms=4.0,
+                    live_mode="solo",
+                )
+            )
+            recs = json.loads(android_entry.get_play_records(limit=2))
+            self.assertTrue(recs["ok"])
+            self.assertEqual(recs["total_plays"], 3)
+            self.assertEqual(recs["ap_count"], 2)
+            self.assertAlmostEqual(recs["ap_rate"], 66.67, places=2)
+            self.assertEqual(recs["avg_score"], 2_400_000)
+            self.assertEqual(recs["best_score"], 3_000_000)
+            self.assertEqual(len(recs["items"]), 2)
+            self.assertEqual(recs["items"][0]["title"], "六兆年")
+            self.assertTrue(recs["items"][0]["is_ap"])
+            self.assertEqual(recs["items"][1]["title"], "BIBBIDIBA")
+
+            clr = json.loads(android_entry.clear_play_records())
+            self.assertTrue(clr["ok"])
+            self.assertEqual(clr["cleared"], 3)
+            self.assertEqual(json.loads(android_entry.get_play_records())["total_plays"], 0)
+
+            # 2) 多配置方案 CRUD、隔离持久化与路径穿越安全拦截
+            lp0 = json.loads(android_entry.list_profiles())
+            self.assertTrue(lp0["ok"])
+            self.assertEqual(lp0["active_id"], "default")
+            self.assertEqual(len(lp0["profiles"]), 1)
+
+            android_entry.save_ui_state(json.dumps({"tag": "default_ui"}))
+            created = json.loads(android_entry.create_profile("小号冲榜"))
+            self.assertTrue(created["ok"], created)
+            pid = created["profile"]["id"]
+            self.assertTrue(pid.startswith("p_"))
+
+            sw = json.loads(android_entry.switch_profile(pid))
+            self.assertTrue(sw["ok"], sw)
+            self.assertEqual(sw["active_id"], pid)
+            android_entry.save_ui_state(json.dumps({"tag": "alt_ui"}))
+            android_entry.update_offset(-12.0)
+
+            # 切回 default 验证 UI 状态、offset 与文件目录严格隔离
+            sw_back = json.loads(android_entry.switch_profile("default"))
+            self.assertTrue(sw_back["ok"])
+            self.assertEqual(json.loads(android_entry.load_ui_state())["state"]["tag"], "default_ui")
+            self.assertAlmostEqual(sw_back["offset_ms"], -20.0, places=3)
+            self.assertTrue((root / "profiles" / pid / "android_ui_state.json").is_file())
+            self.assertTrue((root / "profiles" / pid / "config.yaml").is_file())
+
+            # 重命名与非法路径穿越/删除默认配置拦截
+            rn = json.loads(android_entry.rename_profile(pid, "活动专用"))
+            self.assertTrue(rn["ok"])
+            self.assertEqual(rn["profile"]["name"], "活动专用")
+            self.assertFalse(json.loads(android_entry.switch_profile("../evil"))["ok"])
+            self.assertFalse(json.loads(android_entry.delete_profile("../evil"))["ok"])
+            self.assertFalse(json.loads(android_entry.delete_profile("p_bad/path"))["ok"])
+            self.assertFalse(json.loads(android_entry.delete_profile("default"))["ok"])
+
+            # 删除当前激活方案自动切回 default
+            android_entry.switch_profile(pid)
+            dl = json.loads(android_entry.delete_profile(pid))
+            self.assertTrue(dl["ok"])
+            self.assertEqual(dl["active_id"], "default")
+            self.assertFalse((root / "profiles" / pid).exists())
+
+            # 3) start_task_queue 串联 start_game -> daily -> fishing -> high_low -> puka_fight
+            order_log: list[tuple[str, dict[str, object]]] = []
+            done_q = threading.Event()
+
+            class _QueueNav:
+                humanizer = None
+
+                def _sleep(self, _s: float) -> None:
+                    pass
+
+                def ensure_in_game(self, timeout_s: float = 90.0) -> None:
+                    order_log.append(("ensure_in_game", {"timeout_s": timeout_s}))
+
+                def go_home(self, timeout_s: float = 60.0) -> None:
+                    order_log.append(("go_home", {"timeout_s": timeout_s}))
+
+                def run_daily(self, jobs) -> list[str]:
+                    order_log.append(("daily", {"jobs": list(jobs)}))
+                    return []
+
+            def _fake_fish(nav, **kw):
+                order_log.append(("fishing", kw))
+                return {"catches": 3, "best_streak": 3}
+
+            def _fake_hl(nav, **kw):
+                order_log.append(("high_low", kw))
+                return {"games": 2, "wins": 2, "coins_collected": 4000}
+
+            def _fake_puka(nav, **kw):
+                order_log.append(("puka_fight", kw))
+                done_q.set()
+                return {"games": 2, "wins": 2}
+
+            with (
+                mock.patch("holodreams_auto.android_entry.make_navigator", return_value=_QueueNav()),
+                mock.patch("holodreams_auto.mobile_minigames.run_mobile_fishing", side_effect=_fake_fish),
+                mock.patch("holodreams_auto.mobile_minigames.run_mobile_high_low", side_effect=_fake_hl),
+                mock.patch("holodreams_auto.mobile_minigames.run_mobile_puka_fight", side_effect=_fake_puka),
+            ):
+                qres = json.loads(
+                    android_entry.start_task_queue(
+                        json.dumps(
+                            {
+                                "continue_on_error": False,
+                                "tasks": [
+                                    {"mode": "start_game", "package": "com.example.holo", "timeout_s": 45},
+                                    {"mode": "daily", "daily_jobs": ["park", "gifts"]},
+                                    {"mode": "fishing", "target_catches": 5, "lead": 0.22, "fps": 30, "auto_nav": False},
+                                    {"mode": "high_low", "strategy": "conservative", "max_coins": 15000, "auto_nav": False},
+                                    {"mode": "puka_fight", "difficulty": "hard", "board_size": "4x4", "target_wins": 2, "auto_nav": False},
+                                ],
+                            },
+                            ensure_ascii=False,
+                        )
+                    )
+                )
+                self.assertTrue(qres["ok"], qres)
+                self.assertEqual(qres["queue_total"], 5)
+                self.assertTrue(done_q.wait(timeout=3.0))
+                android_entry.stop_play(timeout_s=3.0)
+
+            self.assertEqual(host.launched_pkgs, ["com.example.holo"])
+            self.assertEqual(
+                [name for name, _ in order_log],
+                ["ensure_in_game", "go_home", "daily", "fishing", "high_low", "puka_fight"],
+            )
+            fish_kw = dict(order_log[3][1])
+            self.assertEqual(fish_kw["target_catches"], 5)
+            self.assertAlmostEqual(float(fish_kw["lead"]), 0.22, places=3)
+            hl_kw = dict(order_log[4][1])
+            self.assertEqual(hl_kw["strategy"], "conservative")
+            self.assertEqual(hl_kw["max_coins"], 15000)
+            puka_kw = dict(order_log[5][1])
+            self.assertEqual(puka_kw["difficulty"], "hard")
+            self.assertEqual(puka_kw["board_size"], "4x4")
+            self.assertEqual(puka_kw["target_wins"], 2)
 
 
 if __name__ == "__main__":

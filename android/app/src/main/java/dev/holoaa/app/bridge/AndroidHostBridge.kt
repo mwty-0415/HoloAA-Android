@@ -9,7 +9,9 @@ import dev.holoaa.app.capture.ScreenCaptureService
 import dev.holoaa.app.ocr.AndroidOnnxOcrRunner
 import dev.holoaa.app.shizuku.ShizukuTouchClient
 import dev.holoaa.app.update.CoreHotUpdater
+import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -31,6 +33,10 @@ class AndroidHostBridge(
 ) {
     interface LogListener {
         fun onLog(level: String, message: String)
+    }
+
+    interface StateListener {
+        fun onUiStateChanged()
     }
 
     companion object {
@@ -71,6 +77,7 @@ class AndroidHostBridge(
     private val logRing = ArrayDeque<String>(MAX_LOG_LINES)
     private val timeFmt = SimpleDateFormat("HH:mm:ss", Locale.US)
     private val logListeners = CopyOnWriteArraySet<LogListener>()
+    private val stateListeners = CopyOnWriteArraySet<StateListener>()
 
     private val pythonLogSink = object : LogListener {
         override fun onLog(level: String, message: String) {
@@ -97,6 +104,28 @@ class AndroidHostBridge(
 
     fun removeLogListener(listener: LogListener) {
         logListeners.remove(listener)
+    }
+
+    fun addStateListener(listener: StateListener) {
+        stateListeners.add(listener)
+    }
+
+    fun removeStateListener(listener: StateListener) {
+        stateListeners.remove(listener)
+    }
+
+    fun notifyUiStateChanged() {
+        for (l in stateListeners) {
+            try {
+                l.onUiStateChanged()
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    fun getDebugDirPath(): String {
+        val base = appContext.getExternalFilesDir(null) ?: appContext.filesDir
+        return File(base, "debug/nav").absolutePath
     }
 
     fun clearLogs() {
@@ -160,7 +189,22 @@ class AndroidHostBridge(
         }
         return try {
             val entry = py.getModule(ENTRY_MODULE)
-            val res = entry.callAttr("init_runtime", appContext.filesDir.absolutePath, this).toString()
+            val debugDir = File(appContext.getExternalFilesDir(null) ?: appContext.filesDir, "debug/nav")
+            try {
+                debugDir.mkdirs()
+            } catch (_: Throwable) {
+            }
+            val res = try {
+                entry.callAttr("init_runtime", appContext.filesDir.absolutePath, this, debugDir.absolutePath).toString()
+            } catch (argErr: Throwable) {
+                val msg = argErr.message.orEmpty()
+                if (msg.contains("TypeError") || msg.contains("positional argument") || msg.contains("takes 2")) {
+                    recordLog("WARNING", "当前热更核心 init_runtime 为旧版 2 参接口，已自动兼容回退；请更新核心热更包以启用外部调试截图目录")
+                    entry.callAttr("init_runtime", appContext.filesDir.absolutePath, this).toString()
+                } else {
+                    throw argErr
+                }
+            }
             val ok = try {
                 JSONObject(res).optBoolean("ok", false)
             } catch (_: Throwable) {
@@ -211,6 +255,13 @@ class AndroidHostBridge(
         loopMode: Boolean,
         listener: LogListener?,
         autoDetect: Boolean = false,
+        playMethod: String = "chart",
+        noLifeGuard: Boolean = true,
+        chartHumanizeEnabled: Boolean = false,
+        chartHumanizeCount: Int = 8,
+        chartHumanizeMinMs: Double = 28.0,
+        chartHumanizeMaxMs: Double = 42.0,
+        visionOffsetMs: Double? = null,
     ): String {
         if (!runtimeInitialized) ensureRuntimeInitialized()
         lastRegionSeq = -1L
@@ -218,17 +269,43 @@ class AndroidHostBridge(
         touchClient.ensureBound(2500L)
         val py = ensurePythonStarted()
         val entry = py.getModule(ENTRY_MODULE)
-        return entry.callAttr(
-            "start_standalone_play",
-            songQuery,
-            difficulty,
-            offsetMs,
-            noteSpeed,
-            loopMode,
-            pythonLogSink,
-            true,
-            autoDetect,
-        ).toString()
+        return try {
+            entry.callAttr(
+                "start_standalone_play",
+                songQuery,
+                difficulty,
+                offsetMs,
+                noteSpeed,
+                loopMode,
+                pythonLogSink,
+                true,
+                autoDetect,
+                playMethod,
+                noLifeGuard,
+                chartHumanizeEnabled,
+                chartHumanizeCount,
+                chartHumanizeMinMs,
+                chartHumanizeMaxMs,
+                visionOffsetMs,
+            ).toString()
+        } catch (argErr: Throwable) {
+            val msg = argErr.message.orEmpty()
+            if (msg.contains("TypeError") || msg.contains("positional argument")) {
+                entry.callAttr(
+                    "start_standalone_play",
+                    songQuery,
+                    difficulty,
+                    offsetMs,
+                    noteSpeed,
+                    loopMode,
+                    pythonLogSink,
+                    true,
+                    autoDetect,
+                ).toString()
+            } else {
+                throw argErr
+            }
+        }
     }
 
     fun startAutoTask(taskJson: String, listener: LogListener?): String {
@@ -238,6 +315,141 @@ class AndroidHostBridge(
         touchClient.ensureBound(2500L)
         val entry = ensurePythonStarted().getModule(ENTRY_MODULE)
         return entry.callAttr("start_auto_task", taskJson, pythonLogSink).toString()
+    }
+
+    fun startTaskQueue(queueJson: String, listener: LogListener?): String {
+        if (!runtimeInitialized) ensureRuntimeInitialized()
+        lastRegionSeq = -1L
+        activePlayListener = listener
+        touchClient.ensureBound(2500L)
+        val entry = ensurePythonStarted().getModule(ENTRY_MODULE)
+        return try {
+            entry.callAttr("start_task_queue", queueJson, pythonLogSink).toString()
+        } catch (t: Throwable) {
+            val msg = t.message.orEmpty()
+            if (
+                msg.contains("AttributeError") ||
+                msg.contains("start_task_queue") ||
+                msg.contains("has no attribute")
+            ) {
+                recordLog("WARNING", "当前热更核心版本过旧，不支持多任务队列，请恢复内置核心或检查热更新后重启应用")
+                """{"ok":false,"error":"当前热更核心版本过旧，不支持多任务队列，请点「恢复内置核心」或「检查热更新」后重启应用"}"""
+            } else {
+                Log.w(TAG, "startTaskQueue 异常: $msg")
+                JSONObject().apply {
+                    put("ok", false)
+                    put("error", msg.ifBlank { "任务队列启动失败" })
+                }.toString()
+            }
+        }
+    }
+
+    fun loadUiState(): String {
+        if (!runtimeInitialized) ensureRuntimeInitialized()
+        val entry = ensurePythonStarted().getModule(ENTRY_MODULE)
+        return try {
+            entry.callAttr("load_ui_state").toString()
+        } catch (_: Throwable) {
+            val fallback = File(appContext.filesDir, "android_ui_state.json")
+            if (fallback.isFile) {
+                try {
+                    val obj = JSONObject(fallback.readText(Charsets.UTF_8))
+                    JSONObject().apply {
+                        put("ok", true)
+                        put("exists", true)
+                        put("path", fallback.absolutePath)
+                        put("state", obj)
+                    }.toString()
+                } catch (t: Throwable) {
+                    JSONObject().apply {
+                        put("ok", false)
+                        put("exists", true)
+                        put("error", t.message ?: "读取失败")
+                    }.toString()
+                }
+            } else {
+                """{"ok":true,"exists":false,"state":{}}"""
+            }
+        }
+    }
+
+    fun saveUiState(stateJson: String): String {
+        if (!runtimeInitialized) ensureRuntimeInitialized()
+        val entry = ensurePythonStarted().getModule(ENTRY_MODULE)
+        return try {
+            entry.callAttr("save_ui_state", stateJson).toString()
+        } catch (_: Throwable) {
+            try {
+                val target = File(appContext.filesDir, "android_ui_state.json")
+                val tmp = File(appContext.filesDir, ".android_ui_state.json.tmp")
+                tmp.writeText(stateJson, Charsets.UTF_8)
+                if (!tmp.renameTo(target)) {
+                    target.writeText(stateJson, Charsets.UTF_8)
+                    tmp.delete()
+                }
+                JSONObject().apply {
+                    put("ok", true)
+                    put("path", target.absolutePath)
+                }.toString()
+            } catch (t: Throwable) {
+                JSONObject().apply {
+                    put("ok", false)
+                    put("error", t.message ?: "保存失败")
+                }.toString()
+            }
+        }
+    }
+
+    fun listDebugScreenshots(limit: Int = 50): String {
+        if (!runtimeInitialized) ensureRuntimeInitialized()
+        val entry = ensurePythonStarted().getModule(ENTRY_MODULE)
+        return try {
+            entry.callAttr("list_debug_screenshots", limit).toString()
+        } catch (_: Throwable) {
+            val dir = File(getDebugDirPath())
+            val files = dir.listFiles()
+                ?.filter { it.isFile && it.name.lowercase(Locale.US).endsWith(".png") }
+                ?.sortedByDescending { it.lastModified() }
+                .orEmpty()
+            val arr = JSONArray()
+            for (f in files.take(limit.coerceAtLeast(1))) {
+                arr.put(
+                    JSONObject().apply {
+                        put("name", f.name)
+                        put("path", f.absolutePath)
+                        put("size_bytes", f.length())
+                        put("mtime_ms", f.lastModified())
+                    },
+                )
+            }
+            JSONObject().apply {
+                put("ok", true)
+                put("debug_dir", dir.absolutePath)
+                put("total", files.size)
+                put("items", arr)
+            }.toString()
+        }
+    }
+
+    fun clearDebugScreenshots(): String {
+        if (!runtimeInitialized) ensureRuntimeInitialized()
+        val entry = ensurePythonStarted().getModule(ENTRY_MODULE)
+        return try {
+            entry.callAttr("clear_debug_screenshots").toString()
+        } catch (_: Throwable) {
+            val dir = File(getDebugDirPath())
+            var deleted = 0
+            dir.listFiles()?.forEach { f ->
+                if (f.isFile && f.name.lowercase(Locale.US).endsWith(".png") && f.delete()) {
+                    deleted++
+                }
+            }
+            JSONObject().apply {
+                put("ok", true)
+                put("debug_dir", dir.absolutePath)
+                put("deleted", deleted)
+            }.toString()
+        }
     }
 
     fun getBoardExtractorJs(): String {

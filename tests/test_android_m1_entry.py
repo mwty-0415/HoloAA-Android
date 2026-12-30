@@ -5,6 +5,7 @@ from __future__ import annotations
 import array
 import hashlib
 import json
+import os
 import sys
 import tempfile
 import threading
@@ -64,6 +65,7 @@ class _MockAndroidHost:
 class TestAndroidM1EntryAndProject(unittest.TestCase):
     def setUp(self) -> None:
         self._orig_sys_path = list(sys.path)
+        self._orig_debug_env = os.environ.get("HOLODREAMS_DEBUG_DIR")
         android_entry.stop_play(timeout_s=2.0)
         unregister_android_local_host()
 
@@ -71,6 +73,11 @@ class TestAndroidM1EntryAndProject(unittest.TestCase):
         android_entry.stop_play(timeout_s=2.0)
         unregister_android_local_host()
         sys.path[:] = self._orig_sys_path
+        android_entry._debug_dir = None
+        if self._orig_debug_env is None:
+            os.environ.pop("HOLODREAMS_DEBUG_DIR", None)
+        else:
+            os.environ["HOLODREAMS_DEBUG_DIR"] = self._orig_debug_env
 
     def test_init_runtime_config_persistence_and_core_override_validation(self) -> None:
         host = _MockAndroidHost()
@@ -312,7 +319,10 @@ class TestAndroidM1EntryAndProject(unittest.TestCase):
             "device/pc_win32.py",
             "device/mumu_ipc.py",
             "gui.py",
+            "gui_web.py",
             "corner_popup.py",
+            "ui_assets/**",
+            "portal_minigames/**",
             "play_pause.png",
             'into("assets")',
             'it.name != "syncCorePython"',
@@ -488,6 +498,18 @@ class TestAndroidM1EntryAndProject(unittest.TestCase):
             "fun ort_run_det(",
             "fun ort_run_rec_ctc(",
             "fun startAutoTask(",
+            "fun startTaskQueue(",
+            "当前热更核心版本过旧，不支持多任务队列",
+            "fun loadUiState(",
+            "fun saveUiState(",
+            "fun listDebugScreenshots(",
+            "fun clearDebugScreenshots(",
+            "fun getDebugDirPath(",
+            "interface StateListener",
+            "fun addStateListener(",
+            "fun removeStateListener(",
+            "fun notifyUiStateChanged(",
+            "getExternalFilesDir(null)",
             "fun getBoardExtractorJs()",
             "fun saveBoardPlanJson(",
             "fun getSavedBoardPlanSummary()",
@@ -527,6 +549,10 @@ class TestAndroidM1EntryAndProject(unittest.TestCase):
             "fun rollbackToBuiltin(",
             "fun prepareOverrideForPythonBoot(",
             "fun markPythonBootSucceeded(",
+            "fun getCurrentApkVersionCode(",
+            "apk_version_code",
+            "currentApkVersionCode > 0L && currentApkVersionCode > savedApkVersionCode",
+            "已自动清除旧版热更覆盖层并启用新版内置核心",
             "canonicalFile",
         ):
             self.assertIn(token, hot_updater_txt, f"CoreHotUpdater.kt 缺少关键安全逻辑: {token}")
@@ -557,19 +583,51 @@ class TestAndroidM1EntryAndProject(unittest.TestCase):
         ):
             self.assertIn(token, ocr_runner_txt, f"AndroidOnnxOcrRunner.kt 缺少关键逻辑: {token}")
 
-        # MainActivity / FloatingControlService 与布局/文案：Shizuku 引导、日志复制、自动识曲开关与测一次识屏
-        main_act_txt = (
-            android_root
-            / "app"
-            / "src"
-            / "main"
-            / "java"
-            / "dev"
-            / "holoaa"
-            / "app"
-            / "ui"
-            / "MainActivity.kt"
-        ).read_text(encoding="utf-8")
+        # Batch B：AndroidUiStateStore 与 DebugScreenshotExporter 静态审计
+        ui_dir = android_root / "app" / "src" / "main" / "java" / "dev" / "holoaa" / "app" / "ui"
+        state_store_txt = (ui_dir / "AndroidUiStateStore.kt").read_text(encoding="utf-8")
+        for token in (
+            "object AndroidUiStateStore",
+            'TASK_DAILY = "daily"',
+            'TASK_CLEAR_SOLO = "clear_solo"',
+            'TASK_MULTI_GRADE = "multi_grade"',
+            'TASK_MULTI_PARTY = "multi_party"',
+            'TASK_TARGET_SCORE = "target_score"',
+            'TASK_AP_S = "ap_s"',
+            'TASK_BOARD = "board"',
+            'TASK_STANDALONE = "standalone"',
+            "fun preloadFromDiskSync(",
+            "fun loadFromBridge(",
+            "fun updateState(",
+            "fun toggleQueueItem(",
+            "fun moveQueueItem(",
+            "fun buildTaskQueuePayloadJson(",
+            "fun taskSummary(",
+            "multi_pickup",
+            "multi_reselect_leader",
+            "lb_refill",
+            "lb_refill_limit",
+            "chart_humanize_enabled",
+            "notify_channel",
+            "notify_target",
+            "notify_events",
+            "no_life_guard",
+            "fast_path",
+        ):
+            self.assertIn(token, state_store_txt, f"AndroidUiStateStore.kt 缺少关键逻辑: {token}")
+
+        exporter_txt = (ui_dir / "DebugScreenshotExporter.kt").read_text(encoding="utf-8")
+        for token in (
+            "object DebugScreenshotExporter",
+            "MediaStore.Images.Media",
+            "HoloAA_Debug",
+            "IS_PENDING",
+            "fun exportDirectoryToGallery(",
+        ):
+            self.assertIn(token, exporter_txt, f"DebugScreenshotExporter.kt 缺少关键逻辑: {token}")
+
+        # MainActivity / FloatingControlService 与布局/文案：Shizuku 引导、日志复制、全量 PC 配置与常驻多任务队列悬浮窗
+        main_act_txt = (ui_dir / "MainActivity.kt").read_text(encoding="utf-8")
         for token in (
             "moe.shizuku.privileged.api",
             "https://shizuku.rikka.app/zh-hans/download/",
@@ -582,48 +640,51 @@ class TestAndroidM1EntryAndProject(unittest.TestCase):
             "getRecentLogsText",
             "addLogListener",
             "removeLogListener",
+            "addStateListener",
+            "removeStateListener",
             "txtCaptureWarning",
             "btnTestOcr",
             "switchAutoDetect",
-            "EXTRA_AUTO_DETECT",
             "bridge.isOcrReady()",
             "bridge.testOcrOnce()",
             "OCR: ",
             "BoardWebViewActivity",
             "spinnerTaskMode",
-            "EXTRA_TASK_MODE",
-            "EXTRA_TASK_PAYLOAD_JSON",
             "btnOpenBoardWebview",
             "btnImportBoardClipboard",
             "bridge.saveBoardPlanJson",
             "bridge.getSavedBoardPlanSummary",
-            'lbOptions.indexOf("自动")',
-            'taskMode == "clear_boost" && lbSel == "0"',
-            "spinnerApsDifficulties",
-            "全难度 (EASY~EXPERT)",
+            'AndroidUiStateStore.LB_COST_OPTIONS.indexOf("自动")',
+            "清体力模式不能使用 0 能耗",
             "CoreHotUpdater",
             "btnCheckHotUpdate",
             "btnRollbackCore",
             "cardModeDaily",
-            "cardModeMulti",
-            "multi_grade",
-            "multi_party",
+            "cardModeClearSolo",
+            "cardModeMultiGrade",
+            "cardModeMultiParty",
+            "cardModeTargetScore",
+            "cardModeAps",
+            "cardModeBoard",
+            "cardModeStandalone",
+            "AndroidUiStateStore.preloadFromDiskSync",
+            "AndroidUiStateStore.loadFromBridge",
+            "AndroidUiStateStore.updateState",
+            "bindingDepth",
+            "runWhileBinding(deferUnlock = true)",
+            "setSpinnerSelection(",
+            "DebugScreenshotExporter.exportDirectoryToGallery",
+            "bridge.listDebugScreenshots",
+            "bridge.clearDebugScreenshots",
         ):
             self.assertIn(token, main_act_txt, f"MainActivity.kt 缺少关键逻辑: {token}")
+        # 凭据安全红线：绝不将 notifyTarget 输出到日志或 Toast
+        self.assertNotIn("appendLog(\"INFO\", state.notifyTarget", main_act_txt)
+        self.assertNotIn("Log.d(", main_act_txt)
+        self.assertNotIn("Log.i(", main_act_txt)
 
         # BoardWebViewActivity 与布局：域名白名单、受控 JS 桥、轮询 __HOLO_BOARD_JSON、文件选择与下载导出
-        board_web_txt = (
-            android_root
-            / "app"
-            / "src"
-            / "main"
-            / "java"
-            / "dev"
-            / "holoaa"
-            / "app"
-            / "ui"
-            / "BoardWebViewActivity.kt"
-        ).read_text(encoding="utf-8")
+        board_web_txt = (ui_dir / "BoardWebViewActivity.kt").read_text(encoding="utf-8")
         for token in (
             "https://holodori.best/tools/optimizer",
             "holodori.best",
@@ -649,38 +710,45 @@ class TestAndroidM1EntryAndProject(unittest.TestCase):
         for token in ("web_board", "btn_board_back", "btn_board_refresh", "btn_board_extract", "txt_board_web_status"):
             self.assertIn(token, board_layout_txt, f"activity_board_webview.xml 缺少元素: {token}")
 
-        floating_txt = (
-            android_root
-            / "app"
-            / "src"
-            / "main"
-            / "java"
-            / "dev"
-            / "holoaa"
-            / "app"
-            / "ui"
-            / "FloatingControlService.kt"
-        ).read_text(encoding="utf-8")
+        floating_txt = (ui_dir / "FloatingControlService.kt").read_text(encoding="utf-8")
         for token in (
-            "EXTRA_AUTO_DETECT",
-            "EXTRA_TASK_MODE",
-            "EXTRA_TASK_PAYLOAD_JSON",
-            "autoDetect = autoDetect",
-            "自动识曲中",
-            "bridge.startAutoTask(",
-            "bridge.startBoardOptimize(",
-            "autoCollapse = true",
+            "FLAG_NOT_FOCUSABLE",
+            "AndroidUiStateStore.preloadFromDiskSync",
+            "AndroidUiStateStore.loadFromBridge",
+            "AndroidUiStateStore.buildTaskQueuePayloadJson",
+            "AndroidUiStateStore.toggleQueueItem",
+            "AndroidUiStateStore.moveQueueItem",
+            "GradientDrawable",
+            "makeOrderTextButton(",
+            "includeFontPadding = false",
+            "bridge.startTaskQueue(",
+            "bridge.addStateListener(",
+            "bridge.removeStateListener(",
+            "bridge.stopPlay()",
+            "bridge.touchClient.releaseAll()",
             "setCollapsed(true)",
-            '"daily"',
-            '"multi_grade"',
-            '"multi_party"',
+            "任务队列已停止",
+            "单机打歌已停止",
+            "自动任务已停止",
+            "自动点面板已停止",
+            "btn_float_offset_toggle",
+            "layout_float_offset_row",
+            "chk_float_continue_on_error",
+            "btn_float_settings",
+            "MainActivity::class.java",
         ):
-            self.assertIn(token, floating_txt, f"FloatingControlService.kt 缺少多模式逻辑: {token}")
+            self.assertIn(token, floating_txt, f"FloatingControlService.kt 缺少常驻队列逻辑: {token}")
 
-        layout_txt = (android_root / "app" / "src" / "main" / "res" / "layout" / "activity_main.xml").read_text(
-            encoding="utf-8"
-        )
+        layout_dir = android_root / "app" / "src" / "main" / "res" / "layout"
+        layout_txt = (layout_dir / "activity_main.xml").read_text(encoding="utf-8")
+        live_sec_txt = (layout_dir / "view_live_task_section.xml").read_text(encoding="utf-8")
+        hum_sec_txt = (layout_dir / "view_humanize_section.xml").read_text(encoding="utf-8")
+        float_bar_txt = (layout_dir / "view_floating_bar.xml").read_text(encoding="utf-8")
         ET.fromstring(layout_txt)
+        ET.fromstring(live_sec_txt)
+        ET.fromstring(hum_sec_txt)
+        ET.fromstring(float_bar_txt)
+
         for token in (
             "btn_open_or_download_shizuku",
             "@string/label_offset_ms",
@@ -694,12 +762,10 @@ class TestAndroidM1EntryAndProject(unittest.TestCase):
             "txt_core_status",
             "btn_check_hot_update",
             "btn_rollback_core",
+            "card_task_queue",
+            "txt_queue_summary",
+            "switch_continue_on_error",
             "spinner_task_mode",
-            "card_mode_standalone",
-            "card_mode_farm",
-            "card_mode_aps",
-            "spinner_aps_difficulties",
-            "card_mode_board",
             "card_mode_daily",
             "switch_daily_park",
             "switch_daily_capsule",
@@ -708,15 +774,114 @@ class TestAndroidM1EntryAndProject(unittest.TestCase):
             "switch_daily_event",
             "switch_daily_shop",
             "switch_daily_gifts",
-            "card_mode_multi",
-            "spinner_multi_room_type",
-            "spinner_multi_difficulty",
-            "spinner_multi_lb_cost",
+            "card_mode_clear_solo",
+            "card_mode_multi_grade",
+            "card_mode_multi_party",
+            "card_mode_target_score",
+            "card_mode_aps",
+            "chk_aps_easy",
+            "chk_aps_normal",
+            "chk_aps_hard",
+            "chk_aps_expert",
+            "edit_aps_runs",
+            "switch_aps_lb_refill",
+            "card_mode_board",
+            "switch_board_fast_path",
             "btn_open_board_webview",
             "btn_import_board_clipboard",
+            "card_mode_standalone",
+            "spinner_standalone_play_method",
+            "switch_standalone_no_life_guard",
+            "card_global_settings",
+            "edit_vision_offset_ms",
+            "spinner_notify_channel",
+            "edit_notify_target",
+            'android:inputType="textPassword"',
+            "chk_notify_done",
+            "chk_notify_error",
+            "chk_notify_maintenance",
+            "card_debug_screenshots",
+            "txt_debug_dir_path",
+            "txt_debug_count",
+            "btn_export_debug_album",
+            "btn_clear_debug_screenshots",
         ):
             self.assertIn(token, layout_txt, f"activity_main.xml 缺少界面元素: {token}")
         self.assertNotIn("edit_aps_difficulties", layout_txt)
+        for token in (
+            "switch_multi_pickup",
+            "switch_multi_reselect_leader",
+            "switch_live_lb_refill",
+            "edit_live_lb_refill_limit",
+            "edit_target_event_pt",
+            "edit_target_event_badges",
+            "@layout/view_humanize_section",
+        ):
+            self.assertIn(token, live_sec_txt, f"view_live_task_section.xml 缺少元素: {token}")
+        for token in (
+            "txt_float_title",
+            "layout_float_queue_list",
+            "chk_float_continue_on_error",
+            "btn_float_settings",
+            "btn_float_offset_toggle",
+            "layout_float_offset_row",
+            'android:visibility="gone"',
+        ):
+            self.assertIn(token, float_bar_txt, f"view_floating_bar.xml 缺少元素: {token}")
+
+        # 严格静态交叉核验：所有 XML @string/@drawable 引用、R.string.*、R.id.* 与 ViewBinding camelCase 属性 0 拼写错误
+        import re as _re
+
+        strings_root = ET.fromstring(strings_txt)
+        defined_strings = {el.attrib["name"] for el in strings_root.findall("string") if "name" in el.attrib}
+        drawable_names = {
+            p.stem for p in (android_root / "app" / "src" / "main" / "res" / "drawable").glob("*.xml")
+        }
+        layout_names = {p.stem for p in layout_dir.glob("*.xml")}
+
+        def _extract_xml_ids(xml_str: str) -> set[str]:
+            return set(_re.findall(r'android:id="@\+id/([a-zA-Z0-9_]+)"', xml_str))
+
+        def _snake_to_camel(s: str) -> str:
+            parts = s.split("_")
+            return parts[0] + "".join(p[:1].upper() + p[1:] for p in parts[1:] if p)
+
+        for xml_name, xml_str in (
+            ("activity_main.xml", layout_txt),
+            ("view_live_task_section.xml", live_sec_txt),
+            ("view_humanize_section.xml", hum_sec_txt),
+            ("view_floating_bar.xml", float_bar_txt),
+            ("activity_board_webview.xml", board_layout_txt),
+        ):
+            for ref in _re.findall(r"@string/([a-zA-Z0-9_]+)", xml_str):
+                self.assertIn(ref, defined_strings, f"{xml_name} 引用了未定义的 @string/{ref}")
+            for ref in _re.findall(r"@drawable/([a-zA-Z0-9_]+)", xml_str):
+                self.assertIn(ref, drawable_names, f"{xml_name} 引用了未定义的 @drawable/{ref}")
+            for ref in _re.findall(r"@layout/([a-zA-Z0-9_]+)", xml_str):
+                self.assertIn(ref, layout_names, f"{xml_name} 引用了未定义的 @layout/{ref}")
+
+        main_binding_props = {_snake_to_camel(i) for i in _extract_xml_ids(layout_txt)} | {"root"}
+        live_binding_props = {_snake_to_camel(i) for i in _extract_xml_ids(live_sec_txt)} | {"root"}
+        hum_binding_props = {_snake_to_camel(i) for i in _extract_xml_ids(hum_sec_txt)} | {"root"}
+        float_ids = _extract_xml_ids(float_bar_txt)
+
+        for prop in _re.findall(r"\bbinding\.([a-zA-Z0-9_]+)", main_act_txt):
+            self.assertIn(prop, main_binding_props, f"MainActivity.kt 引用了不存在的 binding.{prop}")
+        for prop in _re.findall(r"\bsection\.([a-zA-Z0-9_]+)", main_act_txt):
+            self.assertIn(prop, live_binding_props, f"MainActivity.kt 引用了不存在的 section.{prop}")
+        for prop in _re.findall(r"\bh\.([a-zA-Z0-9_]+)", main_act_txt):
+            self.assertIn(prop, hum_binding_props, f"MainActivity.kt 引用了不存在的 h.{prop}")
+        for rid in _re.findall(r"\bR\.id\.([a-zA-Z0-9_]+)", floating_txt):
+            self.assertIn(rid, float_ids, f"FloatingControlService.kt 引用了不存在的 R.id.{rid}")
+        for kt_name, kt_src in (
+            ("MainActivity.kt", main_act_txt),
+            ("FloatingControlService.kt", floating_txt),
+            ("AndroidUiStateStore.kt", state_store_txt),
+            ("DebugScreenshotExporter.kt", exporter_txt),
+        ):
+            for sref in _re.findall(r"\bR\.string\.([a-zA-Z0-9_]+)", kt_src):
+                self.assertIn(sref, defined_strings, f"{kt_name} 引用了未定义的 R.string.{sref}")
+
         for token in (
             "偏移(ms):",
             "流速:",
@@ -726,6 +891,7 @@ class TestAndroidM1EntryAndProject(unittest.TestCase):
             "清空日志",
             "自动识曲（免手选曲）",
             "测一次识屏",
+            "仅用恢复饮料，绝不消耗红/蓝钻石",
         ):
             self.assertIn(token, strings_txt, f"strings.xml 缺少引导文案: {token}")
 
@@ -1828,6 +1994,571 @@ class TestAndroidM1EntryAndProject(unittest.TestCase):
                 self.assertTrue(rcfg.game.lb_auto)
                 self.assertEqual(rcfg.loop.runs, 3)
                 self.assertIn(f"共同演出 {m_mode} 完成 1 局", "\n".join(m for _, m in m_logs))
+
+    def test_batch_a_full_pc_config_passthrough_humanize_isolation_notify_and_standalone_vision(self) -> None:
+        """批次 A：全量 PC 参数透传、拟人化关闭防 config.yaml 串味、notify 同步与 standalone 视觉/无血条守卫。"""
+
+        class _OcrHost(_MockAndroidHost):
+            def ocr_read(self, _bgr, _w, _h, _roi):
+                return []
+
+        host = _OcrHost(width=1600, height=720)
+        with tempfile.TemporaryDirectory() as tmp:
+            android_entry.init_runtime(tmp, host)
+
+            # 预先在 config.yaml 写入残留的 chart_humanize_enabled=True，验证任务入参关闭时显式清零不串味
+            with android_entry._STATE_LOCK:
+                android_entry._cfg.play.chart_humanize_enabled = True
+                android_entry._cfg.play.chart_humanize_count = 15
+                android_entry._persist_config_locked()
+
+            # 1) 多人模式全量参数透传：auto_ticket + song_mode=list + multi_pickup=False + multi_reselect_leader=True
+            #    + target_event_pt/badges + lb_refill/limit + notify + 显式关闭拟人化
+            captured: list[object] = []
+            done_ev = threading.Event()
+
+            class _CapRunner:
+                last_ap_s_summary = ""
+
+                def __init__(self, cfg, nav, session, store, stop=None) -> None:
+                    captured.append(cfg)
+
+                def run(self) -> int:
+                    done_ev.set()
+                    return 2
+
+            with (
+                mock.patch("holodreams_auto.android_entry.make_navigator", return_value=mock.MagicMock(humanizer=None)),
+                mock.patch("holodreams_auto.android_entry.PlaySession", return_value=mock.MagicMock()),
+                mock.patch("holodreams_auto.android_entry.Runner", new=_CapRunner),
+            ):
+                res = json.loads(
+                    android_entry.start_auto_task(
+                        json.dumps(
+                            {
+                                "mode": "multi_grade",
+                                "play_method": "auto_ticket",
+                                "difficulty": "hard",
+                                "song_mode": "list",
+                                "song_list": "BIBBIDIBA, HOT DUCK!",
+                                "multi_pickup": False,
+                                "multi_reselect_leader": True,
+                                "target_event_pt": "120,000",
+                                "target_event_badges": 5000,
+                                "lb_cost": 5,
+                                "lb_refill": True,
+                                "lb_refill_limit": 3,
+                                "runs": 8,
+                                "chart_humanize_enabled": False,
+                                "notify_channel": "ntfy",
+                                "notify_target": "holoaa_test_topic",
+                                "notify_events": "done,error",
+                            },
+                            ensure_ascii=False,
+                        )
+                    )
+                )
+                self.assertTrue(res["ok"], res)
+                self.assertTrue(done_ev.wait(timeout=3.0))
+                android_entry.stop_play(timeout_s=3.0)
+
+            self.assertEqual(len(captured), 1)
+            rcfg = captured[0]
+            self.assertEqual(rcfg.game.play_method, "auto_ticket")
+            self.assertTrue(rcfg.loop.auto_live)
+            self.assertEqual(rcfg.loop.song_mode, "list")
+            self.assertEqual(rcfg.loop.song_list, "BIBBIDIBA, HOT DUCK!")
+            self.assertEqual(rcfg.loop.song, "BIBBIDIBA")
+            self.assertFalse(rcfg.loop.multi_pickup)
+            self.assertTrue(rcfg.loop.multi_reselect_leader)
+            self.assertEqual(rcfg.loop.target_event_pt, 120000)
+            self.assertEqual(rcfg.loop.target_event_badges, 5000)
+            self.assertEqual(rcfg.game.lb_cost, 5)
+            self.assertTrue(rcfg.game.lb_refill)
+            self.assertEqual(rcfg.game.lb_refill_limit, 3)
+            self.assertEqual(rcfg.loop.runs, 8)
+            self.assertFalse(rcfg.play.chart_humanize_enabled)
+            self.assertEqual(rcfg.play.chart_humanize_count, 0)
+            self.assertEqual(rcfg.notify.channel, "ntfy")
+            self.assertEqual(rcfg.notify.target, "holoaa_test_topic")
+            self.assertEqual(rcfg.notify.events, "done,error")
+
+            # 2) ap_s 支持 runs 上限、逗号组合难度与独立开启拟人化
+            captured.clear()
+            done_ev.clear()
+            with (
+                mock.patch("holodreams_auto.android_entry.make_navigator", return_value=mock.MagicMock(humanizer=None)),
+                mock.patch("holodreams_auto.android_entry.PlaySession", return_value=mock.MagicMock()),
+                mock.patch("holodreams_auto.android_entry.Runner", new=_CapRunner),
+            ):
+                res_ap = json.loads(
+                    android_entry.start_auto_task(
+                        json.dumps(
+                            {
+                                "mode": "ap_s",
+                                "play_method": "chart",
+                                "ap_s_target": "both",
+                                "ap_s_difficulties": "hard,expert",
+                                "runs": 12,
+                                "chart_humanize_enabled": True,
+                                "chart_humanize_count": 6,
+                                "chart_humanize_min_ms": 25.0,
+                                "chart_humanize_max_ms": 38.0,
+                            }
+                        )
+                    )
+                )
+                self.assertTrue(res_ap["ok"], res_ap)
+                self.assertTrue(done_ev.wait(timeout=3.0))
+                android_entry.stop_play(timeout_s=3.0)
+
+            ap_cfg = captured[0]
+            self.assertEqual(ap_cfg.loop.runs, 12)
+            self.assertEqual(ap_cfg.loop.ap_s_difficulties, "hard,expert")
+            self.assertFalse(ap_cfg.loop.multi_pickup, "非多人模式 multi_pickup 必须显式为 False")
+            self.assertTrue(ap_cfg.play.chart_humanize_enabled)
+            self.assertEqual(ap_cfg.play.chart_humanize_count, 6)
+            self.assertAlmostEqual(ap_cfg.play.chart_humanize_min_ms, 25.0)
+            self.assertAlmostEqual(ap_cfg.play.chart_humanize_max_ms, 38.0)
+
+            # 2b) 非多人模式即使显式传入 multi_pickup=True 也必须压成 False
+            captured.clear()
+            done_ev.clear()
+            with (
+                mock.patch("holodreams_auto.android_entry.make_navigator", return_value=mock.MagicMock(humanizer=None)),
+                mock.patch("holodreams_auto.android_entry.PlaySession", return_value=mock.MagicMock()),
+                mock.patch("holodreams_auto.android_entry.Runner", new=_CapRunner),
+            ):
+                res_solo = json.loads(
+                    android_entry.start_auto_task(
+                        json.dumps({"mode": "clear_solo", "difficulty": "expert", "multi_pickup": True})
+                    )
+                )
+                self.assertTrue(res_solo["ok"], res_solo)
+                self.assertFalse(res_solo["multi_pickup"])
+                self.assertTrue(done_ev.wait(timeout=3.0))
+                android_entry.stop_play(timeout_s=3.0)
+            self.assertFalse(captured[0].loop.multi_pickup)
+
+            # 3) standalone 支持 play_method="vision" 与 no_life_guard=False，且单步优先使用 spec["note_speed"]（实时 offset 仍读 _current_offset_ms）
+            vision_calls: list[dict[str, object]] = []
+            done_v = threading.Event()
+
+            class _FakeVisionPlayer:
+                def __init__(self, geo, vision_p, touch_p, backend=None, offset_ms=0.0, note_speed=10.0) -> None:
+                    vision_calls.append({"offset_ms": offset_ms, "note_speed": note_speed})
+
+                def run(self, source, **kwargs):
+                    done_v.set()
+                    return mock.MagicMock(fps=60.0, taps=10, flicks=2, hold_ticks=5)
+
+            with android_entry._STATE_LOCK:
+                android_entry._current_note_speed = 9.0
+            with mock.patch("holodreams_auto.android_entry.VisionPlayer", new=_FakeVisionPlayer):
+                res_v = json.loads(
+                    android_entry.start_task_queue(
+                        json.dumps(
+                            {
+                                "tasks": [
+                                    {
+                                        "mode": "standalone",
+                                        "song_query": "",
+                                        "difficulty": "expert",
+                                        "play_method": "vision",
+                                        "note_speed": 11.4,
+                                        "no_life_guard": False,
+                                        "loop_mode": False,
+                                        "wait_for_hud": False,
+                                    }
+                                ]
+                            }
+                        )
+                    )
+                )
+                self.assertTrue(res_v["ok"], res_v)
+                self.assertTrue(done_v.wait(timeout=3.0))
+                android_entry.stop_play(timeout_s=3.0)
+            self.assertEqual(len(vision_calls), 1)
+            self.assertAlmostEqual(float(vision_calls[0]["note_speed"]), 11.4, places=3)
+
+            # standalone 直接入口仍向后兼容并返回 play_method / no_life_guard
+            vision_calls.clear()
+            done_v.clear()
+            with mock.patch("holodreams_auto.android_entry.VisionPlayer", new=_FakeVisionPlayer):
+                res_v2 = json.loads(
+                    android_entry.start_standalone_play(
+                        song_query="",
+                        difficulty="expert",
+                        play_method="vision",
+                        no_life_guard=False,
+                        loop_mode=False,
+                        wait_for_hud=False,
+                    )
+                )
+                self.assertTrue(res_v2["ok"], res_v2)
+                self.assertEqual(res_v2["play_method"], "vision")
+                self.assertFalse(res_v2["no_life_guard"])
+                self.assertTrue(done_v.wait(timeout=3.0))
+                android_entry.stop_play(timeout_s=3.0)
+            self.assertEqual(len(vision_calls), 1)
+
+            # standalone 不支持 auto_ticket
+            bad_st = json.loads(
+                android_entry.start_standalone_play(song_query="m0001", play_method="auto_ticket")
+            )
+            self.assertFalse(bad_st["ok"])
+
+    def test_batch_a_task_queue_serial_progress_stop_and_error_policies(self) -> None:
+        """批次 A：start_task_queue 多步串行、get_status 队列进度、stop 中断、异常继续/即停与权限丢失中止。"""
+
+        class _OcrHost(_MockAndroidHost):
+            def ocr_read(self, _bgr, _w, _h, _roi):
+                return []
+
+        host = _OcrHost(width=1600, height=720)
+        with tempfile.TemporaryDirectory() as tmp:
+            android_entry.init_runtime(tmp, host)
+
+            # 保存一份合法面板方案供队列中的 board 步骤使用
+            board_json = json.dumps(
+                {
+                    "schema_version": 1,
+                    "members": [
+                        {
+                            "member": "Tokino Sora",
+                            "reset_nodes": [],
+                            "unlock_nodes": [[1, 0]],
+                            "connect_cards": [],
+                        }
+                    ],
+                },
+                ensure_ascii=False,
+            )
+            self.assertTrue(json.loads(android_entry.save_board_plan_json_str(board_json))["ok"])
+
+            # 1) 串行执行 daily -> clear_solo -> board，校验顺序、进度字段与 board 参数透传
+            events: list[str] = []
+            statuses: list[dict[str, object]] = []
+            board_kwargs: list[dict[str, object]] = []
+            runner_cfgs: list[object] = []
+            logs: list[tuple[str, str]] = []
+            done_q = threading.Event()
+
+            class _FakeNav:
+                humanizer = None
+
+                def go_home(self, timeout_s: float = 60.0) -> None:
+                    events.append(f"go_home:{int(timeout_s)}")
+
+                def run_daily(self, jobs) -> list[str]:
+                    statuses.append(json.loads(android_entry.get_status()))
+                    events.append(f"daily:{','.join(jobs)}")
+                    return []
+
+            class _FakeRunner:
+                last_ap_s_summary = ""
+
+                def __init__(self, cfg, nav, session, store, stop=None) -> None:
+                    runner_cfgs.append(cfg)
+
+                def run(self) -> int:
+                    statuses.append(json.loads(android_entry.get_status()))
+                    events.append(f"runner:{runner_cfgs[-1].game.live_mode}")
+                    return 1
+
+            def _fake_board(cfg, plan, **kwargs):
+                statuses.append(json.loads(android_entry.get_status()))
+                board_kwargs.append(kwargs)
+                events.append("board")
+                done_q.set()
+                return {"summary": {"resets_clicked": 0, "unlocks_clicked": 1}}
+
+            queue_payload = {
+                "continue_on_error": True,
+                "offset_ms": -21.0,
+                "notify_channel": "bark",
+                "notify_target": "https://api.day.app/demo_key",
+                "tasks": [
+                    {"mode": "daily", "daily_jobs": ["park", "gifts"]},
+                    {"mode": "clear_solo", "difficulty": "hard", "lb_auto": True, "runs": 2},
+                    {
+                        "mode": "board",
+                        "fast_path": False,
+                        "equip_connect_cards": False,
+                        "skip_if_matched": False,
+                        "reconcile": True,
+                        "dry_run": True,
+                    },
+                ],
+            }
+            with (
+                mock.patch("holodreams_auto.android_entry.make_navigator", return_value=_FakeNav()),
+                mock.patch("holodreams_auto.android_entry.PlaySession", return_value=mock.MagicMock()),
+                mock.patch("holodreams_auto.android_entry.Runner", new=_FakeRunner),
+                mock.patch("holodreams_auto.board_optimizer.run_board_plan", side_effect=_fake_board),
+            ):
+                res = json.loads(
+                    android_entry.start_task_queue(
+                        json.dumps(queue_payload, ensure_ascii=False),
+                        log_callback=lambda lvl, msg: logs.append((lvl, msg)),
+                    )
+                )
+                self.assertTrue(res["ok"], res)
+                self.assertEqual(res["queue_total"], 3)
+                self.assertTrue(done_q.wait(timeout=3.0))
+                android_entry.stop_play(timeout_s=3.0)
+
+            self.assertEqual(events, ["go_home:90", "daily:park,gifts", "runner:solo", "board"])
+            self.assertEqual([s["queue_index"] for s in statuses], [1, 2, 3])
+            self.assertEqual([s["queue_total"] for s in statuses], [3, 3, 3])
+            self.assertTrue(all(bool(s["current_step_label"]) for s in statuses))
+            self.assertEqual(json.loads(android_entry.get_status())["queue_total"], 0)
+            self.assertEqual(board_kwargs[0]["fast_path"], False)
+            self.assertEqual(board_kwargs[0]["equip_connect_cards"], False)
+            self.assertEqual(board_kwargs[0]["skip_if_matched"], False)
+            self.assertEqual(board_kwargs[0]["reconcile"], True)
+            self.assertEqual(board_kwargs[0]["dry_run"], True)
+            self.assertEqual(runner_cfgs[0].notify.channel, "bark")
+            joined = "\n".join(m for _, m in logs)
+            self.assertIn("[队列 1/3] 开始执行", joined)
+            self.assertIn("[队列 3/3] 已完成", joined)
+
+            # 2) 单步普通异常：continue_on_error=True 时安全回主页并继续执行第 2 步
+            events_err: list[str] = []
+            done_err = threading.Event()
+
+            class _ErrThenOkNav:
+                humanizer = None
+
+                def go_home(self, timeout_s: float = 60.0) -> None:
+                    events_err.append(f"go_home:{int(timeout_s)}")
+
+                def run_daily(self, jobs) -> list[str]:
+                    raise RuntimeError("模拟单步网络波动")
+
+            class _OkStep2Runner:
+                last_ap_s_summary = ""
+
+                def __init__(self, cfg, nav, session, store, stop=None) -> None:
+                    pass
+
+                def run(self) -> int:
+                    events_err.append("step2_ok")
+                    done_err.set()
+                    return 1
+
+            with (
+                mock.patch("holodreams_auto.android_entry.make_navigator", return_value=_ErrThenOkNav()),
+                mock.patch("holodreams_auto.android_entry.PlaySession", return_value=mock.MagicMock()),
+                mock.patch("holodreams_auto.android_entry.Runner", new=_OkStep2Runner),
+            ):
+                res_e = json.loads(
+                    android_entry.start_task_queue(
+                        json.dumps(
+                            {
+                                "continue_on_error": True,
+                                "tasks": [
+                                    {"mode": "daily", "daily_jobs": ["gifts"]},
+                                    {"mode": "clear_boost", "difficulty": "expert"},
+                                ],
+                            }
+                        )
+                    )
+                )
+                self.assertTrue(res_e["ok"])
+                self.assertTrue(done_err.wait(timeout=3.0))
+                android_entry.stop_play(timeout_s=3.0)
+            self.assertIn("go_home:25", events_err)
+            self.assertIn("step2_ok", events_err)
+
+            # 2b) continue_on_error=False 时单步普通异常应立即停止后续任务
+            step2_stop_on_err = threading.Event()
+
+            class _StopOnErrRunner:
+                last_ap_s_summary = ""
+
+                def __init__(self, cfg, nav, session, store, stop=None) -> None:
+                    pass
+
+                def run(self) -> int:
+                    step2_stop_on_err.set()
+                    return 1
+
+            with (
+                mock.patch("holodreams_auto.android_entry.make_navigator", return_value=_ErrThenOkNav()),
+                mock.patch("holodreams_auto.android_entry.PlaySession", return_value=mock.MagicMock()),
+                mock.patch("holodreams_auto.android_entry.Runner", new=_StopOnErrRunner),
+            ):
+                res_e2 = json.loads(
+                    android_entry.start_task_queue(
+                        json.dumps(
+                            {
+                                "continue_on_error": False,
+                                "tasks": [
+                                    {"mode": "daily", "daily_jobs": ["gifts"]},
+                                    {"mode": "clear_boost", "difficulty": "expert"},
+                                ],
+                            }
+                        )
+                    )
+                )
+                self.assertTrue(res_e2["ok"])
+                for _ in range(40):
+                    if not json.loads(android_entry.get_status())["running"]:
+                        break
+                    time.sleep(0.05)
+                android_entry.stop_play(timeout_s=3.0)
+            self.assertFalse(step2_stop_on_err.is_set())
+
+            # 3) Shizuku/截屏权限丢失即使 continue_on_error=True 也立即终止整个队列
+            step2_ran = threading.Event()
+            queue_logs_fatal: list[str] = []
+
+            class _FatalNav:
+                humanizer = None
+
+                def go_home(self, timeout_s: float = 60.0) -> None:
+                    raise RuntimeError("Shizuku service disconnected: permission denied")
+
+            class _NeverRunRunner:
+                last_ap_s_summary = ""
+
+                def __init__(self, cfg, nav, session, store, stop=None) -> None:
+                    pass
+
+                def run(self) -> int:
+                    step2_ran.set()
+                    return 1
+
+            with (
+                mock.patch("holodreams_auto.android_entry.make_navigator", return_value=_FatalNav()),
+                mock.patch("holodreams_auto.android_entry.PlaySession", return_value=mock.MagicMock()),
+                mock.patch("holodreams_auto.android_entry.Runner", new=_NeverRunRunner),
+            ):
+                res_f = json.loads(
+                    android_entry.start_task_queue(
+                        json.dumps(
+                            {
+                                "continue_on_error": True,
+                                "tasks": [
+                                    {"mode": "daily", "daily_jobs": ["gifts"]},
+                                    {"mode": "clear_boost", "difficulty": "expert"},
+                                ],
+                            }
+                        ),
+                        log_callback=lambda _lvl, msg: queue_logs_fatal.append(msg),
+                    )
+                )
+                self.assertTrue(res_f["ok"])
+                for _ in range(40):
+                    if not json.loads(android_entry.get_status())["running"]:
+                        break
+                    time.sleep(0.05)
+                android_entry.stop_play(timeout_s=3.0)
+            self.assertFalse(step2_ran.is_set())
+            self.assertTrue(any("立即终止整个队列" in m for m in queue_logs_fatal))
+
+            # 4) 中途 stop_play 立刻中断并跳过后续队列
+            started_s1 = threading.Event()
+            step2_after_stop = threading.Event()
+
+            class _BlockingRunner:
+                last_ap_s_summary = ""
+
+                def __init__(self, cfg, nav, session, store, stop=None) -> None:
+                    self._stop = stop
+
+                def run(self) -> int:
+                    if not started_s1.is_set():
+                        started_s1.set()
+                        self._stop.wait(5.0)
+                        return 0
+                    step2_after_stop.set()
+                    return 1
+
+            with (
+                mock.patch("holodreams_auto.android_entry.make_navigator", return_value=mock.MagicMock(humanizer=None)),
+                mock.patch("holodreams_auto.android_entry.PlaySession", return_value=mock.MagicMock()),
+                mock.patch("holodreams_auto.android_entry.Runner", new=_BlockingRunner),
+            ):
+                res_s = json.loads(
+                    android_entry.start_task_queue(
+                        json.dumps(
+                            {
+                                "tasks": [
+                                    {"mode": "clear_boost", "difficulty": "expert"},
+                                    {"mode": "multi_grade", "difficulty": "expert"},
+                                ]
+                            }
+                        )
+                    )
+                )
+                self.assertTrue(res_s["ok"])
+                self.assertTrue(started_s1.wait(timeout=3.0))
+                stop_r = json.loads(android_entry.stop_play(timeout_s=3.0))
+                self.assertTrue(stop_r["ok"])
+                self.assertTrue(stop_r["stopped"])
+            self.assertFalse(step2_after_stop.is_set())
+
+    def test_batch_a_ui_state_atomic_persistence_and_debug_screenshot_management(self) -> None:
+        """批次 A：load_ui_state/save_ui_state 原子持久化 + init_runtime debug_dir 与截图列举/清理。"""
+        host = _MockAndroidHost()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "files"
+            custom_dbg = Path(tmp) / "ext_debug"
+            init_res = json.loads(android_entry.init_runtime(str(root), host, debug_dir=str(custom_dbg)))
+            self.assertTrue(init_res["ok"])
+            self.assertEqual(Path(init_res["debug_dir"]).resolve(), custom_dbg.resolve())
+            self.assertEqual(os.environ.get("HOLODREAMS_DEBUG_DIR"), str(custom_dbg.resolve()))
+            self.assertTrue(custom_dbg.is_dir())
+
+            # 1) UI 状态首次读取不存在 -> 保存后原子写入并同步 notify 配置 -> 重启 init_runtime 后仍可读取
+            empty_st = json.loads(android_entry.load_ui_state())
+            self.assertTrue(empty_st["ok"])
+            self.assertFalse(empty_st["exists"])
+            self.assertEqual(empty_st["state"], {})
+
+            ui_payload = {
+                "task_order": ["daily", "clear_solo", "multi_grade"],
+                "queue_daily": True,
+                "grade_multi_pickup": False,
+                "notify_channel": "ntfy",
+                "notify_target": "my_phone_topic",
+                "notify_events": "done,error",
+            }
+            save_res = json.loads(android_entry.save_ui_state(json.dumps(ui_payload, ensure_ascii=False)))
+            self.assertTrue(save_res["ok"])
+            self.assertTrue((root / "android_ui_state.json").is_file())
+            self.assertEqual(list(root.glob("*.tmp")), [])
+
+            loaded = json.loads(android_entry.load_ui_state())
+            self.assertTrue(loaded["ok"])
+            self.assertTrue(loaded["exists"])
+            self.assertEqual(loaded["state"], ui_payload)
+
+            # 重新 init_runtime 后，配置中的 notify 字段也同步保持
+            android_entry.init_runtime(str(root), host)
+            self.assertEqual(android_entry._cfg.notify.channel, "ntfy")
+            self.assertEqual(android_entry._cfg.notify.target, "my_phone_topic")
+            self.assertEqual(os.environ.get("HOLODREAMS_DEBUG_DIR"), str((root / "debug" / "nav").resolve()))
+
+            # 2) list_debug_screenshots / clear_debug_screenshots
+            dbg_now = root / "debug" / "nav"
+            for idx in range(5):
+                p = dbg_now / f"20261230_00000{idx}_diag.png"
+                p.write_bytes(b"\x89PNG\r\n\x1a\n" + bytes([idx]) * 16)
+                os.utime(p, (1_700_000_000 + idx * 5, 1_700_000_000 + idx * 5))
+            listed = json.loads(android_entry.list_debug_screenshots(limit=3))
+            self.assertTrue(listed["ok"])
+            self.assertEqual(listed["total"], 5)
+            self.assertEqual(len(listed["items"]), 3)
+            self.assertEqual(listed["items"][0]["name"], "20261230_000004_diag.png")
+
+            cleared = json.loads(android_entry.clear_debug_screenshots())
+            self.assertTrue(cleared["ok"])
+            self.assertEqual(cleared["deleted"], 5)
+            after_clear = json.loads(android_entry.list_debug_screenshots())
+            self.assertEqual(after_clear["total"], 0)
 
 
 if __name__ == "__main__":

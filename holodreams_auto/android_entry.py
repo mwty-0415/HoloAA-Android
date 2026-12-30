@@ -67,13 +67,33 @@ logger = logging.getLogger(__name__)
 
 APK_API_VERSION = 1
 _VALID_DIFFICULTIES = frozenset(("easy", "normal", "hard", "expert"))
-_VALID_AUTO_MODES = frozenset(("target_score", "clear_boost", "ap_s", "daily", "multi_grade", "multi_party"))
+_VALID_PLAY_METHODS = frozenset(("chart", "vision", "auto_ticket"))
+_VALID_STANDALONE_PLAY_METHODS = frozenset(("chart", "vision"))
+_VALID_SONG_MODES = frozenset(("current", "random", "list"))
+_VALID_AUTO_MODES = frozenset(
+    ("solo", "clear_boost", "clear_solo", "target_score", "ap_s", "daily", "multi_grade", "multi_party")
+)
+_VALID_QUEUE_MODES = frozenset((*_VALID_AUTO_MODES, "board", "standalone"))
 _VALID_AP_S_TARGETS = frozenset(("both", "ap", "s"))
+_VALID_NOTIFY_CHANNELS = frozenset(("", "ntfy", "serverchan", "bark", "webhook"))
+_FATAL_ANDROID_ERROR_TOKENS = (
+    "shizuku",
+    "mediaprojection",
+    "截屏权限",
+    "录屏权限",
+    "悬浮窗权限",
+    "permission denied",
+    "projection stopped",
+    "service disconnected",
+    "binder dead",
+    "宿主未注册",
+)
 
 _STATE_LOCK = threading.RLock()
 _files_dir: Path | None = None
 _config_path: Path | None = None
 _charts_dir: Path | None = None
+_debug_dir: Path | None = None
 _cfg: Config = Config()
 
 _stop_event = threading.Event()
@@ -87,6 +107,9 @@ _current_difficulty: str = "expert"
 _current_offset_ms: float = -20.0
 _current_note_speed: float = 10.0
 _last_message: str = "未初始化"
+_queue_index: int = 0
+_queue_total: int = 0
+_current_step_label: str = ""
 _override_info: dict[str, Any] = {"active": False, "reason": "not_checked"}
 
 
@@ -272,6 +295,215 @@ def _board_report_path() -> Path:
     return _data_dir() / "board_audit_report.json"
 
 
+def _ui_state_path() -> Path:
+    with _STATE_LOCK:
+        if _files_dir is not None:
+            return (_files_dir / "android_ui_state.json").resolve()
+    return (_data_dir().parent / "android_ui_state.json").resolve()
+
+
+def _resolve_debug_dir() -> Path:
+    with _STATE_LOCK:
+        if _debug_dir is not None:
+            return _debug_dir
+        files_root = _files_dir
+    env_dir = os.environ.get("HOLODREAMS_DEBUG_DIR", "").strip()
+    if env_dir:
+        return Path(env_dir).resolve()
+    if files_root is not None:
+        return (files_root / "debug" / "nav").resolve()
+    return Path("debug/nav").resolve()
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.parent / f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+    try:
+        tmp.write_text(text, encoding="utf-8")
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            if tmp.exists():
+                tmp.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def _parse_bool(val: Any, default: bool = False) -> bool:
+    if val is None:
+        return default
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, (int, float)):
+        return bool(val)
+    s = str(val).strip().lower()
+    if s in ("1", "true", "yes", "on", "y"):
+        return True
+    if s in ("0", "false", "no", "off", "n", ""):
+        return False
+    return bool(val)
+
+
+def _normalize_notify_channel(raw: Any) -> str:
+    ch = str(raw or "").strip().lower()
+    if ch in ("", "关闭", "关", "off", "none", "disabled"):
+        return ""
+    if ch not in _VALID_NOTIFY_CHANNELS:
+        raise ValueError(f"不支持的推送渠道：{raw!r}")
+    return ch
+
+
+def _apply_notify_dict(cfg: Config, data: dict[str, Any]) -> bool:
+    """将扁平或嵌套的 notify 配置同步到 ``cfg.notify``（保持白名单与安全脱敏链路）。"""
+    nested = data.get("notify") if isinstance(data.get("notify"), dict) else {}
+    has_ch = "notify_channel" in data or "channel" in nested
+    has_tgt = "notify_target" in data or "target" in nested
+    has_ev = "notify_events" in data or "events" in nested
+    if not (has_ch or has_tgt or has_ev):
+        return False
+    if has_ch:
+        raw_ch = data.get("notify_channel") if "notify_channel" in data else nested.get("channel")
+        cfg.notify.channel = _normalize_notify_channel(raw_ch)
+    if has_tgt:
+        raw_tgt = data.get("notify_target") if "notify_target" in data else nested.get("target")
+        cfg.notify.target = str(raw_tgt or "").strip()
+    if has_ev:
+        raw_ev = data.get("notify_events") if "notify_events" in data else nested.get("events")
+        if isinstance(raw_ev, (list, tuple)):
+            ev_str = ",".join(str(x or "").strip().lower() for x in raw_ev if str(x or "").strip())
+        else:
+            ev_str = str(raw_ev or "").strip()
+        cfg.notify.events = ev_str or "done,error,maintenance"
+    return True
+
+
+def _parse_humanize_params(data: dict[str, Any], *, is_chart: bool) -> tuple[bool, int, float, float]:
+    """按单任务入参独立解析看谱拟人化参数；非看谱或未启用时显式归零，避免串味到 config.yaml 残留。"""
+    if not is_chart:
+        return False, 0, 28.0, 42.0
+    enabled = _parse_bool(data.get("chart_humanize_enabled"), False)
+    if not enabled:
+        return False, 0, 28.0, 42.0
+    raw_cnt = data.get("chart_humanize_count", 8)
+    raw_min = data.get("chart_humanize_min_ms", 28.0)
+    raw_max = data.get("chart_humanize_max_ms", 42.0)
+    cnt = max(0, min(500, int(8 if raw_cnt is None or str(raw_cnt).strip() == "" else raw_cnt)))
+    h_min = max(0.0, min(120.0, float(28.0 if raw_min is None or str(raw_min).strip() == "" else raw_min)))
+    h_max = max(0.0, min(120.0, float(42.0 if raw_max is None or str(raw_max).strip() == "" else raw_max)))
+    if h_min > h_max:
+        h_min, h_max = h_max, h_min
+    return True, cnt, h_min, h_max
+
+
+def _is_fatal_android_host_error(exc: BaseException) -> bool:
+    if isinstance(exc, PermissionError):
+        return True
+    msg = str(exc or "").lower()
+    return any(tok in msg for tok in _FATAL_ANDROID_ERROR_TOKENS)
+
+
+def load_ui_state() -> str:
+    """读取 ``<files_dir>/android_ui_state.json``，供 Kotlin 主界面与悬浮窗共享全量配置与队列顺序。"""
+    path = _ui_state_path()
+    if not path.is_file():
+        return json.dumps({"ok": True, "exists": False, "path": str(path), "state": {}}, ensure_ascii=False)
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            return json.dumps(
+                {"ok": False, "exists": True, "path": str(path), "state": {}, "error": "UI 状态文件不是 JSON 对象"},
+                ensure_ascii=False,
+            )
+        return json.dumps({"ok": True, "exists": True, "path": str(path), "state": raw}, ensure_ascii=False)
+    except Exception as exc:
+        return json.dumps(
+            {"ok": False, "exists": True, "path": str(path), "state": {}, "error": str(exc)},
+            ensure_ascii=False,
+        )
+
+
+def save_ui_state(state_json: str) -> str:
+    """原子持久化移动端 UI 状态至 ``<files_dir>/android_ui_state.json``，并同步推送配置到运行时配置。"""
+    if isinstance(state_json, dict):
+        data = dict(state_json)
+    else:
+        try:
+            data = json.loads(str(state_json or "{}"))
+        except (TypeError, json.JSONDecodeError) as exc:
+            return json.dumps({"ok": False, "error": f"UI 状态 JSON 解析失败：{exc}"}, ensure_ascii=False)
+    if not isinstance(data, dict):
+        return json.dumps({"ok": False, "error": "UI 状态必须为 JSON 对象"}, ensure_ascii=False)
+
+    path = _ui_state_path()
+    try:
+        with _STATE_LOCK:
+            cfg_probe = copy.deepcopy(_cfg)
+            notify_changed = _apply_notify_dict(cfg_probe, data)
+            _atomic_write_text(path, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+            if notify_changed:
+                _cfg.notify = cfg_probe.notify
+                _persist_config_locked()
+        return json.dumps({"ok": True, "path": str(path)}, ensure_ascii=False)
+    except Exception as exc:
+        return json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False)
+
+
+def list_debug_screenshots(limit: int = 50) -> str:
+    """列出调试截图目录中的最新 ``.png`` 文件信息，供 Kotlin 层展示数量与导出相册。"""
+    debug_dir = _resolve_debug_dir()
+    max_items = max(1, int(limit or 50))
+    if not debug_dir.is_dir():
+        return json.dumps({"ok": True, "debug_dir": str(debug_dir), "total": 0, "items": []}, ensure_ascii=False)
+    try:
+        entries: list[tuple[int, str, Path, os.stat_result]] = []
+        for p in debug_dir.iterdir():
+            if not p.is_file() or p.suffix.lower() != ".png":
+                continue
+            try:
+                st = p.stat()
+            except OSError:
+                continue
+            entries.append((st.st_mtime_ns, p.name, p, st))
+        entries.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        items = [
+            {
+                "name": name,
+                "path": str(p),
+                "size_bytes": int(st.st_size),
+                "mtime_ms": int(st.st_mtime_ns // 1_000_000),
+            }
+            for _, name, p, st in entries[:max_items]
+        ]
+        return json.dumps(
+            {"ok": True, "debug_dir": str(debug_dir), "total": len(entries), "items": items},
+            ensure_ascii=False,
+        )
+    except Exception as exc:
+        return json.dumps({"ok": False, "debug_dir": str(debug_dir), "error": str(exc)}, ensure_ascii=False)
+
+
+def clear_debug_screenshots() -> str:
+    """一键清理调试截图目录中的全部 ``.png`` 截图，返回删除数量 JSON。"""
+    debug_dir = _resolve_debug_dir()
+    deleted = 0
+    if debug_dir.is_dir():
+        try:
+            for p in list(debug_dir.iterdir()):
+                if p.is_file() and p.suffix.lower() == ".png":
+                    try:
+                        p.unlink()
+                        deleted += 1
+                    except OSError:
+                        pass
+        except Exception as exc:
+            return json.dumps(
+                {"ok": False, "debug_dir": str(debug_dir), "deleted": deleted, "error": str(exc)},
+                ensure_ascii=False,
+            )
+    return json.dumps({"ok": True, "debug_dir": str(debug_dir), "deleted": deleted}, ensure_ascii=False)
+
+
 def _try_activate_core_override(files_dir: Path) -> dict[str, Any]:
     """校验并在安全通过时将 ``<files_dir>/core_override`` 置入 ``sys.path[0]``。"""
     override_root = (files_dir / "core_override").resolve()
@@ -350,9 +582,9 @@ def _query_host_ocr_ready(host: Any) -> bool:
     return False
 
 
-def init_runtime(files_dir: str, host: Any) -> str:
+def init_runtime(files_dir: str, host: Any, debug_dir: str | None = None) -> str:
     """初始化独立 Android APK 的 Python 运行时，返回 JSON 状态字符串。"""
-    global _files_dir, _config_path, _charts_dir, _cfg
+    global _files_dir, _config_path, _charts_dir, _debug_dir, _cfg
     global _current_offset_ms, _current_note_speed, _override_info
 
     raw_dir = str(files_dir or "").strip()
@@ -364,8 +596,12 @@ def init_runtime(files_dir: str, host: Any) -> str:
     root = Path(raw_dir).resolve()
     charts_dir = root / "data" / "charts"
     config_path = root / "config.yaml"
+    raw_debug = str(debug_dir or "").strip()
+    resolved_debug_dir = Path(raw_debug).resolve() if raw_debug else (root / "debug" / "nav").resolve()
     charts_dir.mkdir(parents=True, exist_ok=True)
     (root / "data" / "board_plans").mkdir(parents=True, exist_ok=True)
+    resolved_debug_dir.mkdir(parents=True, exist_ok=True)
+    os.environ["HOLODREAMS_DEBUG_DIR"] = str(resolved_debug_dir)
 
     # Android 真机默认 cwd 为只读 "/"，自动切换至应用可写根目录；可写环境（如桌面测试）不改变 cwd
     try:
@@ -385,6 +621,7 @@ def init_runtime(files_dir: str, host: Any) -> str:
         _files_dir = root
         _charts_dir = charts_dir
         _config_path = config_path
+        _debug_dir = resolved_debug_dir
         _override_info = override
 
         if config_path.is_file():
@@ -398,9 +635,16 @@ def init_runtime(files_dir: str, host: Any) -> str:
             cfg.game.note_speed = 10.0
 
         cfg.device.backend = "android_local"
-        cfg.play.mode = "chart"
-        cfg.game.play_method = "chart"
         cfg.play.chart_cache_dir = str(charts_dir)
+        ui_state_file = root / "android_ui_state.json"
+        if ui_state_file.is_file():
+            try:
+                saved_ui = json.loads(ui_state_file.read_text(encoding="utf-8"))
+                if isinstance(saved_ui, dict):
+                    _apply_notify_dict(cfg, saved_ui)
+            except Exception as exc:
+                logger.debug("初始化读取 android_ui_state.json 通知配置失败（已忽略）：%s", exc)
+        sync_config_aliases(cfg)
         _cfg = cfg
         _current_offset_ms = float(cfg.play.chart_offset_ms)
         _current_note_speed = float(cfg.game.note_speed)
@@ -413,6 +657,7 @@ def init_runtime(files_dir: str, host: Any) -> str:
                 "ok": True,
                 "files_dir": str(root),
                 "charts_dir": str(charts_dir),
+                "debug_dir": str(resolved_debug_dir),
                 "config_path": str(config_path),
                 "offset_ms": _current_offset_ms,
                 "note_speed": _current_note_speed,
@@ -549,6 +794,9 @@ def get_status() -> str:
                 "note_speed": _current_note_speed,
                 "last_message": _last_message,
                 "override_active": bool(_override_info.get("active", False)),
+                "queue_index": _queue_index if running_now else 0,
+                "queue_total": _queue_total if running_now else 0,
+                "current_step_label": _current_step_label if running_now else "",
             },
             ensure_ascii=False,
         )
@@ -564,8 +812,732 @@ def _load_pause_template() -> np.ndarray | None:
     return load_template()
 
 
+def _merge_step_payload(data: dict[str, Any], defaults: dict[str, Any] | None = None) -> dict[str, Any]:
+    merged: dict[str, Any] = {}
+    if defaults:
+        for k, v in defaults.items():
+            if k not in ("tasks", "steps", "queue", "continue_on_error"):
+                merged[k] = v
+    nested_params = data.get("params")
+    if isinstance(nested_params, dict):
+        merged.update(nested_params)
+    for k, v in data.items():
+        if k != "params":
+            merged[k] = v
+    return merged
+
+
+def _prepare_standalone_spec(
+    data: dict[str, Any],
+    defaults: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    merged = _merge_step_payload(data, defaults)
+    with _STATE_LOCK:
+        base_offset = _current_offset_ms
+        base_speed = _current_note_speed
+        base_diff = _current_difficulty
+        base_cfg = copy.deepcopy(_cfg)
+        charts_dir = _charts_dir or Path(_cfg.play.chart_cache_dir)
+
+    play_method = str(merged.get("play_method", "chart") or "chart").strip().lower()
+    if play_method not in _VALID_STANDALONE_PLAY_METHODS:
+        raise ValueError(f"单机打歌仅支持 chart / vision，不支持：{play_method!r}")
+
+    query = str(merged.get("song_query", merged.get("song", "")) or "").strip()
+    diff = str(merged.get("difficulty", base_diff) or base_diff).strip().lower()
+    use_auto_detect = _parse_bool(merged.get("auto_detect"), False)
+    if play_method == "chart" and not use_auto_detect and not query:
+        raise ValueError("曲目名称或 ID 不能为空")
+    if diff not in _VALID_DIFFICULTIES:
+        raise ValueError(f"不支持的难度：{diff!r}")
+
+    off_val = float(merged["offset_ms"]) if merged.get("offset_ms") is not None else float(base_offset)
+    spd_val = max(
+        1.0,
+        min(15.0, float(merged["note_speed"]) if merged.get("note_speed") is not None else float(base_speed)),
+    )
+    loop_mode = _parse_bool(merged.get("loop_mode"), True)
+    wait_for_hud = _parse_bool(merged.get("wait_for_hud"), True)
+    no_life_guard = _parse_bool(merged.get("no_life_guard"), True)
+    h_en, h_cnt, h_min, h_max = _parse_humanize_params(merged, is_chart=(play_method == "chart"))
+
+    run_cfg = copy.deepcopy(base_cfg)
+    run_cfg.device.backend = "android_local"
+    run_cfg.play.mode = play_method
+    run_cfg.game.play_method = play_method
+    run_cfg.play.chart_offset_ms = off_val
+    if merged.get("vision_offset_ms") is not None:
+        run_cfg.play.offset_ms = float(merged["vision_offset_ms"])
+    run_cfg.play.chart_cache_dir = str(charts_dir)
+    run_cfg.play.chart_humanize_enabled = h_en
+    run_cfg.play.chart_humanize_count = h_cnt
+    run_cfg.play.chart_humanize_min_ms = h_min
+    run_cfg.play.chart_humanize_max_ms = h_max
+    run_cfg.game.note_speed = spd_val
+    run_cfg.game.difficulty = diff
+    run_cfg.loop.auto_live = False
+    _apply_notify_dict(run_cfg, merged)
+    sync_config_aliases(run_cfg)
+
+    pm_tag = "视觉" if play_method == "vision" else "看谱"
+    song_desc = query or ("自动识曲" if use_auto_detect else "视觉实时打歌")
+    return {
+        "kind": "standalone",
+        "mode": "standalone",
+        "label": f"单机打歌·{pm_tag}（{song_desc} [{diff.upper()}]）",
+        "song_query": query,
+        "difficulty": diff,
+        "offset_ms": off_val,
+        "note_speed": spd_val,
+        "loop_mode": loop_mode,
+        "wait_for_hud": wait_for_hud,
+        "auto_detect": use_auto_detect,
+        "play_method": play_method,
+        "no_life_guard": no_life_guard,
+        "charts_dir": charts_dir,
+        "run_cfg": run_cfg,
+    }
+
+
+def _prepare_auto_step_spec(
+    data: dict[str, Any],
+    defaults: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    merged = _merge_step_payload(data, defaults)
+    mode = str(merged.get("mode", merged.get("type", merged.get("task", ""))) or "").strip().lower()
+    if mode not in _VALID_AUTO_MODES:
+        raise ValueError(f"不支持的自动任务模式：{mode!r}")
+
+    with _STATE_LOCK:
+        base_offset = _current_offset_ms
+        base_speed = _current_note_speed
+        base_diff = _current_difficulty
+        base_cfg = copy.deepcopy(_cfg)
+        charts_dir = _charts_dir or Path(_cfg.play.chart_cache_dir)
+        data_dir = _data_dir()
+
+    off_val = float(merged["offset_ms"]) if merged.get("offset_ms") is not None else float(base_offset)
+    spd_val = max(
+        1.0,
+        min(15.0, float(merged["note_speed"]) if merged.get("note_speed") is not None else float(base_speed)),
+    )
+    runs_val = max(0, int(merged.get("runs", 0) or 0))
+
+    play_method = str(merged.get("play_method", "chart") or "chart").strip().lower()
+    if play_method not in _VALID_PLAY_METHODS:
+        raise ValueError(f"不支持的打歌方式：{play_method!r}")
+
+    song_mode = str(merged.get("song_mode", "current") or "current").strip().lower()
+    if song_mode not in _VALID_SONG_MODES:
+        raise ValueError(f"不支持的选曲模式：{song_mode!r}")
+
+    song_val = str(merged.get("song", "") or "").strip() or None
+    raw_song_list = merged.get("song_list", "")
+    if isinstance(raw_song_list, (list, tuple)):
+        song_list_val = ",".join(str(x or "").strip() for x in raw_song_list if str(x or "").strip())
+    else:
+        song_list_val = str(raw_song_list or "").strip()
+
+    diff_val = str(merged.get("difficulty", base_diff) or base_diff).strip().lower()
+    if mode in ("solo", "target_score", "clear_boost", "clear_solo", "multi_grade", "multi_party") and diff_val not in _VALID_DIFFICULTIES:
+        raise ValueError(f"不支持的难度：{diff_val!r}")
+
+    daily_jobs: list[str] = []
+    if mode == "daily":
+        raw_jobs = merged.get("daily_jobs", None)
+        if raw_jobs is None:
+            daily_jobs = list(DAILY_JOBS.keys())
+        elif isinstance(raw_jobs, str):
+            daily_jobs = [part.strip().lower() for part in raw_jobs.split(",") if part.strip()]
+        elif isinstance(raw_jobs, (list, tuple)):
+            daily_jobs = [str(item or "").strip().lower() for item in raw_jobs if str(item or "").strip()]
+        else:
+            raise ValueError("daily_jobs 参数必须为列表或逗号分隔字符串")
+        if not daily_jobs:
+            raise ValueError("请至少选择 1 项日常任务")
+        unknown_jobs = [j for j in daily_jobs if j not in DAILY_JOBS]
+        if unknown_jobs:
+            raise ValueError(f"包含未知日常项目：{', '.join(unknown_jobs)}")
+
+    target_score_val = 0
+    if mode == "target_score":
+        target_score_val = parse_int_number(merged.get("target_score", 0))
+        if target_score_val <= 0:
+            raise ValueError("目标刷分模式必须设置大于 0 的 target_score")
+
+    target_event_pt = max(0, parse_int_number(merged.get("target_event_pt", 0), default=0))
+    target_event_badges = max(0, parse_int_number(merged.get("target_event_badges", 0), default=0))
+
+    ap_s_target = ""
+    ap_s_diffs = "expert"
+    ap_s_max_retries = 2
+    ap_s_use_filter = True
+    if mode == "ap_s":
+        ap_s_target = str(merged.get("ap_s_target", "both") or "both").strip().lower()
+        if ap_s_target not in _VALID_AP_S_TARGETS:
+            raise ValueError(f"不支持的补 AP/S 目标：{ap_s_target!r}")
+        ap_s_diffs = str(merged.get("ap_s_difficulties", "expert") or "expert").strip().lower()
+        parsed_diffs = parse_ap_s_difficulties(ap_s_diffs)
+        if not parsed_diffs:
+            raise ValueError("补 AP/S 难度列表为空")
+        diff_val = parsed_diffs[0]
+        ap_s_max_retries = max(1, int(merged.get("ap_s_max_retries", 2) or 2))
+        ap_s_use_filter = _parse_bool(merged.get("ap_s_use_filter"), True)
+
+    raw_lb_cost = merged.get("lb_cost", None)
+    lb_auto = _parse_bool(merged.get("lb_auto"), False)
+    lb_cost: int | None = None
+    if lb_auto or (isinstance(raw_lb_cost, str) and raw_lb_cost.strip().lower() == "auto"):
+        lb_auto = True
+        lb_cost = None
+    elif raw_lb_cost is not None and str(raw_lb_cost).strip() != "":
+        lb_cost = max(0, min(10, int(raw_lb_cost)))
+    elif mode in ("ap_s", "target_score"):
+        lb_cost = 0
+
+    # 0 钻石红线：lb_refill 仅在「用道具」页使用恢复饮料，绝不触碰红/蓝钻石
+    lb_refill = _parse_bool(merged.get("lb_refill"), False)
+    lb_refill_limit = max(0, int(merged.get("lb_refill_limit", 0) or 0))
+
+    if mode == "clear_boost":
+        clear_boost_flag = _parse_bool(merged.get("clear_boost"), True)
+    elif mode == "clear_solo":
+        clear_boost_flag = _parse_bool(merged.get("clear_boost"), True)
+    else:
+        clear_boost_flag = _parse_bool(merged.get("clear_boost"), False)
+
+    is_multi_mode = mode in ("multi_grade", "multi_party")
+    live_mode_val = mode if is_multi_mode else "solo"
+    multi_pickup = _parse_bool(merged.get("multi_pickup"), True) if is_multi_mode else False
+    multi_reselect_leader = _parse_bool(merged.get("multi_reselect_leader"), False) if is_multi_mode else False
+
+    h_en, h_cnt, h_min, h_max = _parse_humanize_params(merged, is_chart=(play_method == "chart" and mode != "daily"))
+
+    run_cfg = copy.deepcopy(base_cfg)
+    run_cfg.device.backend = "android_local"
+    if play_method == "auto_ticket":
+        run_cfg.game.play_method = "auto_ticket"
+        run_cfg.play.mode = "vision"
+        run_cfg.loop.auto_live = True
+    elif play_method == "vision":
+        run_cfg.game.play_method = "vision"
+        run_cfg.play.mode = "vision"
+        run_cfg.loop.auto_live = False
+    else:
+        run_cfg.game.play_method = "chart"
+        run_cfg.play.mode = "chart"
+        run_cfg.loop.auto_live = False
+
+    run_cfg.play.chart_offset_ms = off_val
+    if merged.get("vision_offset_ms") is not None:
+        run_cfg.play.offset_ms = float(merged["vision_offset_ms"])
+    run_cfg.play.chart_cache_dir = str(charts_dir)
+    run_cfg.play.chart_humanize_enabled = h_en
+    run_cfg.play.chart_humanize_count = h_cnt
+    run_cfg.play.chart_humanize_min_ms = h_min
+    run_cfg.play.chart_humanize_max_ms = h_max
+    run_cfg.game.note_speed = spd_val
+    run_cfg.game.difficulty = diff_val
+    run_cfg.game.live_mode = live_mode_val
+    run_cfg.game.lb_auto = lb_auto
+    run_cfg.game.lb_cost = lb_cost
+    run_cfg.game.lb_refill = lb_refill
+    run_cfg.game.lb_refill_limit = lb_refill_limit
+    run_cfg.loop.multi_pickup = multi_pickup
+    run_cfg.loop.multi_reselect_leader = multi_reselect_leader
+    run_cfg.loop.difficulty = diff_val
+    run_cfg.loop.runs = runs_val
+    run_cfg.loop.song = song_val
+    run_cfg.loop.song_mode = song_mode
+    run_cfg.loop.song_list = song_list_val
+    run_cfg.loop.clear_boost = clear_boost_flag
+    run_cfg.loop.target_score = target_score_val if mode == "target_score" else 0
+    run_cfg.loop.target_event_pt = target_event_pt
+    run_cfg.loop.target_event_badges = target_event_badges
+    run_cfg.loop.ap_s_target = ap_s_target if mode == "ap_s" else ""
+    run_cfg.loop.ap_s_difficulties = ap_s_diffs
+    run_cfg.loop.ap_s_max_retries = ap_s_max_retries
+    run_cfg.loop.ap_s_use_filter = ap_s_use_filter
+    _apply_notify_dict(run_cfg, merged)
+    sync_config_aliases(run_cfg)
+
+    mode_labels = {
+        "solo": f"单人演出（难度={diff_val.upper()}）",
+        "target_score": f"目标刷分（目标={target_score_val:,}）",
+        "clear_boost": "自动清体力",
+        "clear_solo": "单人清体力",
+        "ap_s": f"自动补 AP/S（目标={ap_s_target}, 难度={ap_s_diffs}）",
+        "daily": f"一键日常（{len(daily_jobs)} 项，0 钻石保护）",
+        "multi_grade": f"共同演出·公开匹配（难度={diff_val.upper()}）",
+        "multi_party": f"共同演出·派对房（难度={diff_val.upper()}，含退房保护）",
+    }
+    return {
+        "kind": "auto",
+        "mode": mode,
+        "label": mode_labels.get(mode, mode),
+        "live_mode": live_mode_val,
+        "difficulty": diff_val,
+        "song": song_val or "",
+        "offset_ms": off_val,
+        "note_speed": spd_val,
+        "play_method": run_cfg.game.play_method,
+        "song_mode": run_cfg.loop.song_mode,
+        "multi_pickup": run_cfg.loop.multi_pickup,
+        "multi_reselect_leader": run_cfg.loop.multi_reselect_leader,
+        "lb_refill": run_cfg.game.lb_refill,
+        "lb_refill_limit": run_cfg.game.lb_refill_limit,
+        "runs": run_cfg.loop.runs,
+        "target_score": target_score_val,
+        "clear_boost": clear_boost_flag,
+        "daily_jobs": daily_jobs,
+        "data_dir": data_dir,
+        "run_cfg": run_cfg,
+    }
+
+
+def _prepare_board_step_spec(
+    data: dict[str, Any],
+    defaults: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    from .board_optimizer import load_board_plan_json
+
+    merged = _merge_step_payload(data, defaults)
+    plan_path = _board_plan_path()
+    if not plan_path.is_file():
+        raise ValueError("尚未保存面板方案，请先通过内置浏览器抓取或从剪贴板导入 JSON")
+    plan = load_board_plan_json(plan_path)
+    if not plan.members:
+        raise ValueError("已保存的面板方案为空")
+
+    fast_path = _parse_bool(merged.get("fast_path"), True)
+    dry_run = _parse_bool(merged.get("dry_run"), False)
+    reconcile = _parse_bool(merged.get("reconcile"), False)
+    equip_connect_cards = _parse_bool(merged.get("equip_connect_cards"), True)
+    skip_if_matched = _parse_bool(merged.get("skip_if_matched"), True)
+
+    with _STATE_LOCK:
+        run_cfg = copy.deepcopy(_cfg)
+    run_cfg.device.backend = "android_local"
+    _apply_notify_dict(run_cfg, merged)
+    report_path = _board_report_path()
+    report_path.parent.mkdir(parents=True, exist_ok=True)
+    summary_in = _summarize_board_plan(plan)
+    return {
+        "kind": "board",
+        "mode": "board",
+        "label": f"自动点面板（{summary_in['member_count']} 名成员，0 钻石保护）",
+        "plan": plan,
+        "summary_in": summary_in,
+        "fast_path": fast_path,
+        "dry_run": dry_run,
+        "reconcile": reconcile,
+        "equip_connect_cards": equip_connect_cards,
+        "skip_if_matched": skip_if_matched,
+        "report_path": report_path,
+        "run_cfg": run_cfg,
+    }
+
+
+def _prepare_step_spec(
+    data: dict[str, Any],
+    defaults: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    mode = str(data.get("mode", data.get("type", data.get("task", ""))) or "").strip().lower()
+    if mode not in _VALID_QUEUE_MODES:
+        raise ValueError(f"不支持的任务模式：{mode!r}")
+    if mode == "board":
+        return _prepare_board_step_spec(data, defaults)
+    if mode == "standalone":
+        return _prepare_standalone_spec(data, defaults)
+    return _prepare_auto_step_spec(data, defaults)
+
+
+def _execute_standalone_spec(spec: dict[str, Any], stop_ev: threading.Event, log_callback: Any) -> None:
+    global _active_touch, _current_song, _current_difficulty
+    query = str(spec["song_query"])
+    diff = str(spec["difficulty"])
+    loop_mode = bool(spec["loop_mode"])
+    wait_for_hud = bool(spec["wait_for_hud"])
+    use_auto_detect = bool(spec["auto_detect"])
+    play_method = str(spec["play_method"])
+    no_life_guard = bool(spec["no_life_guard"])
+    charts_dir: Path = spec["charts_dir"]
+    cfg_snapshot: Config = spec["run_cfg"]
+
+    touch_ref: Any | None = None
+    try:
+        current_chart: Chart | None = None
+        current_diff: str = diff
+        detected_key: tuple[str, str] | None = None
+        ocr_engine: AndroidLocalOcr | None = None
+
+        if play_method == "chart" and query:
+            _emit_log(log_callback, "INFO", f"正在解析并加载谱面：{query} [{diff.upper()}]")
+            try:
+                current_chart = load_chart(
+                    query,
+                    diff,
+                    cache_dir=charts_dir,
+                    auto_fetch=bool(cfg_snapshot.play.chart_auto_download),
+                )
+                detected_key = (current_chart.music_id, current_chart.difficulty)
+                current_diff = current_chart.difficulty
+                with _STATE_LOCK:
+                    _current_song = current_chart.music_id
+                    _current_difficulty = current_diff
+                _emit_log(
+                    log_callback,
+                    "INFO",
+                    f"谱面就绪：{current_chart.music_id} [{current_chart.difficulty.upper()}] Lv.{current_chart.score_level} "
+                    f"(Taps={len(current_chart.taps)}, Slides={len(current_chart.slides)})",
+                )
+            except ChartError:
+                if not use_auto_detect:
+                    raise
+                _emit_log(log_callback, "WARNING", f"初始曲目 {query!r} 加载失败，切换为自动识曲")
+
+        if play_method == "chart" and use_auto_detect:
+            try:
+                ocr_engine = open_android_local_ocr(cfg_snapshot)
+                idx_now = load_song_index(cache_dir=charts_dir, auto_fetch=False)
+                if not idx_now.get("songs"):
+                    try:
+                        load_song_index(cache_dir=charts_dir, auto_fetch=True)
+                    except Exception:
+                        pass
+            except Exception as exc:
+                ocr_engine = None
+                _emit_log(log_callback, "WARNING", f"离线 OCR 初始化失败（自动识曲不可用）：{exc}")
+
+        def _try_auto_detect_and_preload(frm: np.ndarray) -> None:
+            nonlocal current_chart, current_diff, detected_key
+            if ocr_engine is None:
+                return
+            try:
+                items = ocr_engine.read(frm)
+                hit = detect_song_and_difficulty_from_ocr(
+                    items,
+                    cache_dir=charts_dir,
+                    frame=frm,
+                    explicit_difficulty=None,
+                    default_difficulty=current_diff,
+                    auto_fetch=False,
+                )
+            except Exception as exc:
+                logger.debug("自动识曲 OCR 异常：%s", exc)
+                return
+            if hit is None:
+                return
+            mid, _info, title, det_diff = hit
+            key = (mid, det_diff)
+            if key == detected_key and current_chart is not None:
+                return
+            try:
+                new_chart = load_chart(
+                    mid,
+                    det_diff,
+                    cache_dir=charts_dir,
+                    auto_fetch=bool(cfg_snapshot.play.chart_auto_download),
+                )
+            except ChartError as exc:
+                _emit_log(log_callback, "WARNING", f"自动识曲命中《{title}》[{det_diff.upper()}] 但谱面加载失败：{exc}")
+                return
+            current_chart = new_chart
+            current_diff = det_diff
+            detected_key = key
+            with _STATE_LOCK:
+                _current_song = mid
+                _current_difficulty = det_diff
+            _emit_log(
+                log_callback,
+                "INFO",
+                f"🎵 自动识曲锁定：《{title}》[{det_diff.upper()}] ({mid})",
+            )
+
+        try:
+            pause_tpl = _load_pause_template()
+        except Exception:
+            pause_tpl = None
+
+        with open_android_local_device(cfg_snapshot.device) as (source, touch):
+            touch_ref = touch
+            with _STATE_LOCK:
+                _active_touch = touch
+            geo = Geometry(*source.size)
+            round_idx = 0
+            while not stop_ev.is_set():
+                if wait_for_hud and pause_tpl is not None:
+                    last_wait_log = 0.0
+                    last_ocr_t = 0.0
+                    hud_ready = False
+                    while not stop_ev.is_set():
+                        try:
+                            frm, _ = source.grab()
+                            if isinstance(frm, np.ndarray) and frm.size > 0:
+                                score, shift_d = pause_match(frm, pause_tpl)
+                                life_ok = (life_fill(frm, x_shift_design=shift_d) > 0.05) if no_life_guard else True
+                                if score >= MATCH_THRESHOLD and life_ok:
+                                    hud_ready = True
+                                    break
+                                now_ocr = time.monotonic()
+                                if (
+                                    play_method == "chart"
+                                    and use_auto_detect
+                                    and ocr_engine is not None
+                                    and (now_ocr - last_ocr_t) >= 0.75
+                                ):
+                                    last_ocr_t = now_ocr
+                                    _try_auto_detect_and_preload(frm)
+                        except Exception as exc:
+                            logger.debug("等待打歌 HUD 抓帧异常：%s", exc)
+                        now_w = time.monotonic()
+                        if now_w - last_wait_log >= 2.0:
+                            wait_msg = (
+                                "自动识曲中，等待进入打歌界面…"
+                                if (play_method == "chart" and use_auto_detect and current_chart is None)
+                                else "等待进入打歌界面…"
+                            )
+                            _emit_log(log_callback, "INFO", wait_msg)
+                            last_wait_log = now_w
+                        stop_ev.wait(0.15)
+                    if not hud_ready or stop_ev.is_set():
+                        break
+                elif play_method == "chart" and use_auto_detect and ocr_engine is not None and current_chart is None:
+                    try:
+                        frm0, _ = source.grab()
+                        if isinstance(frm0, np.ndarray) and frm0.size > 0:
+                            _try_auto_detect_and_preload(frm0)
+                    except Exception as exc:
+                        logger.debug("自动识曲即时抓帧异常：%s", exc)
+
+                round_idx += 1
+                with _STATE_LOCK:
+                    cur_offset = _current_offset_ms
+                    cur_speed = float(spec["note_speed"]) if spec.get("note_speed") is not None else _current_note_speed
+
+                if play_method == "chart" and current_chart is not None:
+                    _emit_log(
+                        log_callback,
+                        "INFO",
+                        f"第 {round_idx} 局启动：{current_chart.music_id} [{current_diff.upper()}] "
+                        f"({geo.width}x{geo.height}, offset={cur_offset:+.1f}ms, speed={cur_speed:.1f})",
+                    )
+                    player = ChartPlayer(
+                        current_chart,
+                        geo,
+                        cfg_snapshot.play.vision,
+                        cfg_snapshot.play.touch,
+                        touch,
+                        offset_ms=cur_offset,
+                        note_speed=cur_speed,
+                        humanize_enabled=bool(cfg_snapshot.play.chart_humanize_enabled),
+                        humanize_count=int(cfg_snapshot.play.chart_humanize_count),
+                        humanize_min_ms=float(cfg_snapshot.play.chart_humanize_min_ms),
+                        humanize_max_ms=float(cfg_snapshot.play.chart_humanize_max_ms),
+                    )
+                    stats = player.run(
+                        source,
+                        stop=stop_ev,
+                        pause_template=pause_tpl,
+                        guard_lost_s=3.5,
+                        check_life_zero=no_life_guard,
+                        raise_visual_priority=False,
+                        post_lock_yield_s=0.016,
+                        disable_gc=True,
+                    )
+                    sync_locked = bool(stats.sync_summary.get("locked", False))
+                    p50_ms = float(stats.sync_summary.get("abs_err_p50_ms", 0.0))
+                    med_ms = float(stats.sync_summary.get("signed_median_ms", 0.0))
+                    lead_ms = float(stats.sync_summary.get("first_lock_lead_ms", 0.0))
+                    reason_tag = stats.exit_reason or "unknown"
+                    total_act = int(getattr(stats, "actions_total", 0) or 0)
+                    act_str = f"{stats.actions_sent}/{total_act}" if total_act > 0 else f"{stats.actions_sent}"
+                    cap_fps_part = ""
+                    host_now = get_android_local_host()
+                    get_cap_fps = getattr(host_now, "get_capture_fps", None) if host_now is not None else None
+                    if callable(get_cap_fps):
+                        try:
+                            cap_fps = float(get_cap_fps())
+                            if cap_fps > 0.0:
+                                cap_fps_part = f"（硬件截帧={cap_fps:.1f}FPS）"
+                        except Exception:
+                            pass
+                    _emit_log(
+                        log_callback,
+                        "INFO",
+                        f"第 {round_idx} 局结束（{reason_tag}）：锁拍={'是' if sync_locked else '否'}（预锁={lead_ms:.1f}ms），"
+                        f"FPS={stats.fps:.1f}{cap_fps_part}，动作={act_str}（跳过={stats.actions_skipped_late}），"
+                        f"对拍p50={p50_ms:.2f}ms / 中位={med_ms:+.2f}ms，"
+                        f"均值延迟={stats.mean_late_ms:+.2f}ms / 最大={stats.max_late_ms:.1f}ms",
+                    )
+                else:
+                    if play_method == "vision":
+                        _emit_log(
+                            log_callback,
+                            "INFO",
+                            f"第 {round_idx} 局启动（实时视觉打歌）：{geo.width}x{geo.height}, "
+                            f"offset={float(cfg_snapshot.play.offset_ms):+.1f}ms, speed={cur_speed:.1f}",
+                        )
+                    else:
+                        _emit_log(
+                            log_callback,
+                            "WARNING",
+                            f"第 {round_idx} 局未在进歌前识别到谱面，自动回退实时视觉打歌",
+                        )
+                    v_player = VisionPlayer(
+                        geo,
+                        cfg_snapshot.play.vision,
+                        cfg_snapshot.play.touch,
+                        backend=touch,
+                        offset_ms=float(cfg_snapshot.play.offset_ms),
+                        note_speed=cur_speed,
+                    )
+                    v_stats = v_player.run(
+                        source,
+                        stop=stop_ev,
+                        pause_template=pause_tpl,
+                        guard_lost_s=3.5,
+                    )
+                    tag = "vision" if play_method == "vision" else "vision_fallback"
+                    _emit_log(
+                        log_callback,
+                        "INFO",
+                        f"第 {round_idx} 局结束（{tag}）：FPS={v_stats.fps:.1f}，"
+                        f"单点={v_stats.taps}，滑键={v_stats.flicks}，长条={v_stats.hold_ticks}",
+                    )
+
+                if not loop_mode or stop_ev.is_set():
+                    break
+                if wait_for_hud and pause_tpl is not None:
+                    while not stop_ev.is_set():
+                        try:
+                            frm_after, _ = source.grab()
+                            if isinstance(frm_after, np.ndarray) and frm_after.size > 0:
+                                sc_after, _ = pause_match(frm_after, pause_tpl)
+                                if sc_after < MATCH_THRESHOLD:
+                                    break
+                        except Exception:
+                            break
+                        stop_ev.wait(0.25)
+                    if stop_ev.is_set():
+                        break
+                if stop_ev.wait(0.8):
+                    break
+    finally:
+        if touch_ref is not None:
+            try:
+                touch_ref.release_all()
+            except Exception:
+                pass
+        with _STATE_LOCK:
+            _active_touch = None
+
+
+def _execute_auto_spec(spec: dict[str, Any], stop_ev: threading.Event, log_callback: Any) -> None:
+    global _active_touch
+    mode = str(spec["mode"])
+    run_cfg: Config = spec["run_cfg"]
+    data_dir: Path = spec["data_dir"]
+    daily_jobs: list[str] = list(spec.get("daily_jobs") or [])
+    touch_ref: Any | None = None
+    try:
+        ocr = open_android_local_ocr(run_cfg)
+        with open_android_local_device(run_cfg.device) as (src, touch):
+            touch_ref = touch
+            with _STATE_LOCK:
+                _active_touch = touch
+            store = RecordStore(str(data_dir))
+            nav = make_navigator(run_cfg, src, touch, ocr=ocr, stop=stop_ev, store=store)
+            if mode == "daily":
+                nav.go_home(timeout_s=90.0)
+                failed = nav.run_daily(daily_jobs)
+                if failed:
+                    _emit_log(
+                        log_callback,
+                        "WARNING",
+                        f"一键日常已完成（部分失败：{', '.join(failed)}）",
+                    )
+                else:
+                    _emit_log(
+                        log_callback,
+                        "INFO",
+                        f"一键日常已全部完成（共 {len(daily_jobs)} 项）",
+                    )
+            else:
+                session = PlaySession(
+                    run_cfg,
+                    src,
+                    touch,
+                    learned_offset_ms=store.learned_offset_ms,
+                    humanizer=nav.humanizer,
+                )
+                runner = Runner(run_cfg, nav, session, store, stop=stop_ev)
+                completed = runner.run()
+                extra = f" | {runner.last_ap_s_summary}" if getattr(runner, "last_ap_s_summary", "") else ""
+                _emit_log(
+                    log_callback,
+                    "INFO",
+                    f"全自动任务已完成（{mode}）：共完成 {completed} 局{extra}",
+                )
+    finally:
+        if touch_ref is not None:
+            try:
+                touch_ref.release_all()
+            except Exception:
+                pass
+        with _STATE_LOCK:
+            _active_touch = None
+
+
+def _execute_board_spec(spec: dict[str, Any], stop_ev: threading.Event, log_callback: Any) -> None:
+    from .board_optimizer import run_board_plan
+
+    summary_in = spec["summary_in"]
+    report_path: Path = spec["report_path"]
+    _emit_log(
+        log_callback,
+        "INFO",
+        f"启动自动点面板（0 钻石保护）：共 {summary_in['member_count']} 名成员 "
+        f"(重置={summary_in['total_resets']}, 解锁={summary_in['total_unlocks']}, "
+        f"连结卡={summary_in['total_connect_cards']}, dry_run={spec['dry_run']}, reconcile={spec['reconcile']})",
+    )
+    result = run_board_plan(
+        spec["run_cfg"],
+        spec["plan"],
+        fast_path=bool(spec["fast_path"]),
+        dry_run=bool(spec["dry_run"]),
+        reconcile=bool(spec["reconcile"]),
+        equip_connect_cards=bool(spec["equip_connect_cards"]),
+        skip_if_matched=bool(spec["skip_if_matched"]),
+        report_path=report_path,
+        stop=stop_ev,
+    )
+    res_summary = result.get("summary", result) if isinstance(result, dict) else {}
+    resets_done = res_summary.get("resets_clicked", res_summary.get("resets", 0))
+    unlocks_done = res_summary.get("unlocks_clicked", res_summary.get("unlocks", 0))
+    _emit_log(
+        log_callback,
+        "INFO",
+        f"自动点面板已完成：执行重置={resets_done}，解锁={unlocks_done}（报告={report_path.name}）",
+    )
+
+
+def _try_safe_go_home(run_cfg: Config, stop_ev: threading.Event, log_callback: Any) -> None:
+    """队列单步失败且继续执行下一步前，尽力安全回到主页，失败不影响后续步骤尝试。"""
+    if stop_ev.is_set():
+        return
+    try:
+        ocr = open_android_local_ocr(run_cfg)
+        with open_android_local_device(run_cfg.device) as (src, touch):
+            store = RecordStore(str(_data_dir()))
+            nav = make_navigator(run_cfg, src, touch, ocr=ocr, stop=stop_ev, store=store)
+            nav.go_home(timeout_s=25.0)
+    except Exception as exc:
+        _emit_log(log_callback, "WARNING", f"队列异常后回主页兜底失败（已忽略，继续下一步）：{exc}")
+
+
 def start_standalone_play(
-    song_query: str,
+    song_query: str = "",
     difficulty: str = "expert",
     offset_ms: float = -20.0,
     note_speed: float = 10.0,
@@ -573,23 +1545,44 @@ def start_standalone_play(
     log_callback: Any = None,
     wait_for_hud: bool = True,
     auto_detect: bool = False,
+    play_method: str = "chart",
+    no_life_guard: bool = True,
+    chart_humanize_enabled: bool = False,
+    chart_humanize_count: int = 8,
+    chart_humanize_min_ms: float = 28.0,
+    chart_humanize_max_ms: float = 42.0,
+    vision_offset_ms: float | None = None,
 ) -> str:
-    """在后台守护线程启动单机 10 指看谱打歌（支持连打循环与离线 OCR 自动识曲），返回 JSON。"""
+    """在后台守护线程启动单机 10 指看谱/实时视觉打歌（支持连打循环与离线 OCR 自动识曲），返回 JSON。"""
     global _worker_thread, _running, _current_mode, _current_song, _current_difficulty
     global _current_offset_ms, _current_note_speed, _active_touch
+    global _queue_index, _queue_total, _current_step_label
 
-    query = str(song_query or "").strip()
-    diff = str(difficulty or "expert").strip().lower()
-    use_auto_detect = bool(auto_detect)
-    if not use_auto_detect and not query:
-        return json.dumps({"ok": False, "error": "曲目名称或 ID 不能为空"}, ensure_ascii=False)
-    if diff not in _VALID_DIFFICULTIES:
-        return json.dumps({"ok": False, "error": f"不支持的难度：{difficulty!r}"}, ensure_ascii=False)
     if get_android_local_host() is None:
         return json.dumps({"ok": False, "error": "Android 本机宿主未注册，请先调用 init_runtime()"}, ensure_ascii=False)
 
-    off_val = float(offset_ms)
-    spd_val = max(1.0, min(15.0, float(note_speed)))
+    payload: dict[str, Any] = {
+        "song_query": song_query,
+        "difficulty": difficulty,
+        "offset_ms": offset_ms,
+        "note_speed": note_speed,
+        "loop_mode": loop_mode,
+        "wait_for_hud": wait_for_hud,
+        "auto_detect": auto_detect,
+        "play_method": play_method,
+        "no_life_guard": no_life_guard,
+        "chart_humanize_enabled": chart_humanize_enabled,
+        "chart_humanize_count": chart_humanize_count,
+        "chart_humanize_min_ms": chart_humanize_min_ms,
+        "chart_humanize_max_ms": chart_humanize_max_ms,
+    }
+    if vision_offset_ms is not None:
+        payload["vision_offset_ms"] = vision_offset_ms
+
+    try:
+        spec = _prepare_standalone_spec(payload)
+    except (TypeError, ValueError) as exc:
+        return json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False)
 
     with _STATE_LOCK:
         if _running and _worker_thread is not None and _worker_thread.is_alive():
@@ -598,280 +1591,37 @@ def start_standalone_play(
         _stop_event.clear()
         _running = True
         _current_mode = "standalone"
-        _current_song = query
-        _current_difficulty = diff
-        _current_offset_ms = off_val
-        _current_note_speed = spd_val
-        _cfg.play.chart_offset_ms = off_val
-        _cfg.game.note_speed = spd_val
-        _cfg.game.difficulty = diff
+        _current_song = spec["song_query"]
+        _current_difficulty = spec["difficulty"]
+        _current_offset_ms = spec["offset_ms"]
+        _current_note_speed = spec["note_speed"]
+        _queue_index = 1
+        _queue_total = 1
+        _current_step_label = spec["label"]
+        _cfg.play.chart_offset_ms = spec["offset_ms"]
+        _cfg.game.note_speed = spec["note_speed"]
+        _cfg.game.difficulty = spec["difficulty"]
         _persist_config_locked()
 
-        charts_dir = _charts_dir or Path(_cfg.play.chart_cache_dir)
-        cfg_snapshot = _cfg
         stop_ev = _stop_event
 
         def _worker() -> None:
-            global _running, _current_mode, _active_touch, _current_song, _current_difficulty
-            touch_ref: Any | None = None
+            global _running, _current_mode, _active_touch
+            global _queue_index, _queue_total, _current_step_label
             try:
-                current_chart: Chart | None = None
-                current_diff: str = diff
-                detected_key: tuple[str, str] | None = None
-                ocr_engine: AndroidLocalOcr | None = None
-
-                if query:
-                    _emit_log(log_callback, "INFO", f"正在解析并加载谱面：{query} [{diff.upper()}]")
-                    try:
-                        current_chart = load_chart(
-                            query,
-                            diff,
-                            cache_dir=charts_dir,
-                            auto_fetch=bool(cfg_snapshot.play.chart_auto_download),
-                        )
-                        detected_key = (current_chart.music_id, current_chart.difficulty)
-                        current_diff = current_chart.difficulty
-                        with _STATE_LOCK:
-                            _current_song = current_chart.music_id
-                            _current_difficulty = current_diff
-                        _emit_log(
-                            log_callback,
-                            "INFO",
-                            f"谱面就绪：{current_chart.music_id} [{current_chart.difficulty.upper()}] Lv.{current_chart.score_level} "
-                            f"(Taps={len(current_chart.taps)}, Slides={len(current_chart.slides)})",
-                        )
-                    except ChartError:
-                        if not use_auto_detect:
-                            raise
-                        _emit_log(log_callback, "WARNING", f"初始曲目 {query!r} 加载失败，切换为自动识曲")
-
-                if use_auto_detect:
-                    try:
-                        ocr_engine = open_android_local_ocr(cfg_snapshot)
-                        idx_now = load_song_index(cache_dir=charts_dir, auto_fetch=False)
-                        if not idx_now.get("songs"):
-                            try:
-                                load_song_index(cache_dir=charts_dir, auto_fetch=True)
-                            except Exception:
-                                pass
-                    except Exception as exc:
-                        ocr_engine = None
-                        _emit_log(log_callback, "WARNING", f"离线 OCR 初始化失败（自动识曲不可用）：{exc}")
-
-                def _try_auto_detect_and_preload(frm: np.ndarray) -> None:
-                    nonlocal current_chart, current_diff, detected_key
-                    if ocr_engine is None:
-                        return
-                    try:
-                        items = ocr_engine.read(frm)
-                        hit = detect_song_and_difficulty_from_ocr(
-                            items,
-                            cache_dir=charts_dir,
-                            frame=frm,
-                            explicit_difficulty=None,
-                            default_difficulty=current_diff,
-                            auto_fetch=False,
-                        )
-                    except Exception as exc:
-                        logger.debug("自动识曲 OCR 异常：%s", exc)
-                        return
-                    if hit is None:
-                        return
-                    mid, _info, title, det_diff = hit
-                    key = (mid, det_diff)
-                    if key == detected_key and current_chart is not None:
-                        return
-                    try:
-                        new_chart = load_chart(
-                            mid,
-                            det_diff,
-                            cache_dir=charts_dir,
-                            auto_fetch=bool(cfg_snapshot.play.chart_auto_download),
-                        )
-                    except ChartError as exc:
-                        _emit_log(log_callback, "WARNING", f"自动识曲命中《{title}》[{det_diff.upper()}] 但谱面加载失败：{exc}")
-                        return
-                    current_chart = new_chart
-                    current_diff = det_diff
-                    detected_key = key
-                    with _STATE_LOCK:
-                        _current_song = mid
-                        _current_difficulty = det_diff
-                    _emit_log(
-                        log_callback,
-                        "INFO",
-                        f"🎵 自动识曲锁定：《{title}》[{det_diff.upper()}] ({mid})",
-                    )
-
-                try:
-                    pause_tpl = _load_pause_template()
-                except Exception:
-                    pause_tpl = None
-
-                with open_android_local_device(cfg_snapshot.device) as (source, touch):
-                    touch_ref = touch
-                    with _STATE_LOCK:
-                        _active_touch = touch
-                    geo = Geometry(*source.size)
-                    round_idx = 0
-                    while not stop_ev.is_set():
-                        if wait_for_hud and pause_tpl is not None:
-                            last_wait_log = 0.0
-                            last_ocr_t = 0.0
-                            hud_ready = False
-                            while not stop_ev.is_set():
-                                try:
-                                    frm, _ = source.grab()
-                                    if isinstance(frm, np.ndarray) and frm.size > 0:
-                                        score, shift_d = pause_match(frm, pause_tpl)
-                                        if score >= MATCH_THRESHOLD and life_fill(frm, x_shift_design=shift_d) > 0.05:
-                                            hud_ready = True
-                                            break
-                                        now_ocr = time.monotonic()
-                                        if use_auto_detect and ocr_engine is not None and (now_ocr - last_ocr_t) >= 0.75:
-                                            last_ocr_t = now_ocr
-                                            _try_auto_detect_and_preload(frm)
-                                except Exception as exc:
-                                    logger.debug("等待打歌 HUD 抓帧异常：%s", exc)
-                                now_w = time.monotonic()
-                                if now_w - last_wait_log >= 2.0:
-                                    wait_msg = (
-                                        "自动识曲中，等待进入打歌界面…"
-                                        if (use_auto_detect and current_chart is None)
-                                        else "等待进入打歌界面…"
-                                    )
-                                    _emit_log(log_callback, "INFO", wait_msg)
-                                    last_wait_log = now_w
-                                stop_ev.wait(0.15)
-                            if not hud_ready or stop_ev.is_set():
-                                break
-                        elif use_auto_detect and ocr_engine is not None and current_chart is None:
-                            try:
-                                frm0, _ = source.grab()
-                                if isinstance(frm0, np.ndarray) and frm0.size > 0:
-                                    _try_auto_detect_and_preload(frm0)
-                            except Exception as exc:
-                                logger.debug("自动识曲即时抓帧异常：%s", exc)
-
-                        round_idx += 1
-                        with _STATE_LOCK:
-                            cur_offset = _current_offset_ms
-                            cur_speed = _current_note_speed
-
-                        if current_chart is not None:
-                            _emit_log(
-                                log_callback,
-                                "INFO",
-                                f"第 {round_idx} 局启动：{current_chart.music_id} [{current_diff.upper()}] "
-                                f"({geo.width}x{geo.height}, offset={cur_offset:+.1f}ms, speed={cur_speed:.1f})",
-                            )
-                            player = ChartPlayer(
-                                current_chart,
-                                geo,
-                                cfg_snapshot.play.vision,
-                                cfg_snapshot.play.touch,
-                                touch,
-                                offset_ms=cur_offset,
-                                note_speed=cur_speed,
-                                humanize_enabled=bool(cfg_snapshot.play.chart_humanize_enabled),
-                                humanize_count=int(cfg_snapshot.play.chart_humanize_count),
-                                humanize_min_ms=float(cfg_snapshot.play.chart_humanize_min_ms),
-                                humanize_max_ms=float(cfg_snapshot.play.chart_humanize_max_ms),
-                            )
-                            stats = player.run(
-                                source,
-                                stop=stop_ev,
-                                pause_template=pause_tpl,
-                                guard_lost_s=3.5,
-                                check_life_zero=True,
-                                raise_visual_priority=False,
-                                post_lock_yield_s=0.016,
-                                disable_gc=True,
-                            )
-                            sync_locked = bool(stats.sync_summary.get("locked", False))
-                            p50_ms = float(stats.sync_summary.get("abs_err_p50_ms", 0.0))
-                            med_ms = float(stats.sync_summary.get("signed_median_ms", 0.0))
-                            lead_ms = float(stats.sync_summary.get("first_lock_lead_ms", 0.0))
-                            reason_tag = stats.exit_reason or "unknown"
-                            total_act = int(getattr(stats, "actions_total", 0) or 0)
-                            act_str = f"{stats.actions_sent}/{total_act}" if total_act > 0 else f"{stats.actions_sent}"
-                            cap_fps_part = ""
-                            host_now = get_android_local_host()
-                            get_cap_fps = getattr(host_now, "get_capture_fps", None) if host_now is not None else None
-                            if callable(get_cap_fps):
-                                try:
-                                    cap_fps = float(get_cap_fps())
-                                    if cap_fps > 0.0:
-                                        cap_fps_part = f"（硬件截帧={cap_fps:.1f}FPS）"
-                                except Exception:
-                                    pass
-                            _emit_log(
-                                log_callback,
-                                "INFO",
-                                f"第 {round_idx} 局结束（{reason_tag}）：锁拍={'是' if sync_locked else '否'}（预锁={lead_ms:.1f}ms），"
-                                f"FPS={stats.fps:.1f}{cap_fps_part}，动作={act_str}（跳过={stats.actions_skipped_late}），"
-                                f"对拍p50={p50_ms:.2f}ms / 中位={med_ms:+.2f}ms，"
-                                f"均值延迟={stats.mean_late_ms:+.2f}ms / 最大={stats.max_late_ms:.1f}ms",
-                            )
-                        else:
-                            _emit_log(
-                                log_callback,
-                                "WARNING",
-                                f"第 {round_idx} 局未在进歌前识别到谱面，自动回退实时视觉打歌",
-                            )
-                            v_player = VisionPlayer(
-                                geo,
-                                cfg_snapshot.play.vision,
-                                cfg_snapshot.play.touch,
-                                backend=touch,
-                                offset_ms=float(cfg_snapshot.play.offset_ms),
-                                note_speed=cur_speed,
-                            )
-                            v_stats = v_player.run(
-                                source,
-                                stop=stop_ev,
-                                pause_template=pause_tpl,
-                                guard_lost_s=3.5,
-                            )
-                            _emit_log(
-                                log_callback,
-                                "INFO",
-                                f"第 {round_idx} 局结束（vision_fallback）：FPS={v_stats.fps:.1f}，"
-                                f"单点={v_stats.taps}，滑键={v_stats.flicks}，长条={v_stats.hold_ticks}",
-                            )
-
-                        if not loop_mode or stop_ev.is_set():
-                            break
-                        if wait_for_hud and pause_tpl is not None:
-                            # 先等待本局暂停键消失（已离开演奏画面），再进入下一局 HUD 等待（若玩家点「重来」则自动保留上一局谱面）
-                            while not stop_ev.is_set():
-                                try:
-                                    frm_after, _ = source.grab()
-                                    if isinstance(frm_after, np.ndarray) and frm_after.size > 0:
-                                        sc_after, _ = pause_match(frm_after, pause_tpl)
-                                        if sc_after < MATCH_THRESHOLD:
-                                            break
-                                except Exception:
-                                    break
-                                stop_ev.wait(0.25)
-                            if stop_ev.is_set():
-                                break
-                        if stop_ev.wait(0.8):
-                            break
+                _execute_standalone_spec(spec, stop_ev, log_callback)
             except ChartError as exc:
                 _emit_log(log_callback, "ERROR", f"谱面加载失败：{exc}")
             except Exception as exc:
                 _emit_log(log_callback, "ERROR", f"打歌运行异常：{exc}")
             finally:
-                if touch_ref is not None:
-                    try:
-                        touch_ref.release_all()
-                    except Exception:
-                        pass
                 with _STATE_LOCK:
                     _active_touch = None
                     _running = False
                     _current_mode = ""
+                    _queue_index = 0
+                    _queue_total = 0
+                    _current_step_label = ""
                 _emit_log(log_callback, "INFO", "单机打歌已停止")
 
         t = threading.Thread(target=_worker, name="AndroidStandalonePlay", daemon=True)
@@ -882,21 +1632,24 @@ def start_standalone_play(
         {
             "ok": True,
             "mode": "standalone",
-            "song": query,
-            "difficulty": diff,
-            "offset_ms": off_val,
-            "note_speed": spd_val,
-            "loop_mode": bool(loop_mode),
-            "auto_detect": use_auto_detect,
+            "play_method": spec["play_method"],
+            "song": spec["song_query"],
+            "difficulty": spec["difficulty"],
+            "offset_ms": spec["offset_ms"],
+            "note_speed": spec["note_speed"],
+            "loop_mode": spec["loop_mode"],
+            "auto_detect": spec["auto_detect"],
+            "no_life_guard": spec["no_life_guard"],
         },
         ensure_ascii=False,
     )
 
 
 def start_auto_task(task_json: str, log_callback: Any = None) -> str:
-    """在后台守护线程启动全自动挂机任务（target_score / clear_boost / ap_s / daily / multi_grade / multi_party），返回 JSON。"""
+    """在后台守护线程启动全自动挂机任务（solo / clear_boost / clear_solo / target_score / ap_s / daily / multi_grade / multi_party），返回 JSON。"""
     global _worker_thread, _running, _current_mode, _current_song, _current_difficulty
     global _current_offset_ms, _current_note_speed, _active_touch
+    global _queue_index, _queue_total, _current_step_label
 
     if get_android_local_host() is None:
         return json.dumps({"ok": False, "error": "Android 本机宿主未注册，请先调用 init_runtime()"}, ensure_ascii=False)
@@ -911,95 +1664,12 @@ def start_auto_task(task_json: str, log_callback: Any = None) -> str:
     if not isinstance(data, dict):
         return json.dumps({"ok": False, "error": "任务参数必须为 JSON 对象"}, ensure_ascii=False)
 
-    mode = str(data.get("mode", "") or "").strip().lower()
-    if mode not in _VALID_AUTO_MODES:
-        return json.dumps({"ok": False, "error": f"不支持的自动任务模式：{mode!r}"}, ensure_ascii=False)
-
-    with _STATE_LOCK:
-        base_offset = _current_offset_ms
-        base_speed = _current_note_speed
-        base_diff = _current_difficulty
-
     try:
-        off_val = float(data["offset_ms"]) if data.get("offset_ms") is not None else float(base_offset)
-        spd_val = max(
-            1.0,
-            min(15.0, float(data["note_speed"]) if data.get("note_speed") is not None else float(base_speed)),
-        )
-        runs_val = max(0, int(data.get("runs", 0) or 0))
+        spec = _prepare_auto_step_spec(data)
     except (TypeError, ValueError) as exc:
-        return json.dumps({"ok": False, "error": f"数值参数格式错误：{exc}"}, ensure_ascii=False)
+        return json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False)
 
-    song_val = str(data.get("song", "") or "").strip() or None
-    diff_val = str(data.get("difficulty", base_diff) or base_diff).strip().lower()
-    if mode in ("target_score", "clear_boost", "multi_grade", "multi_party") and diff_val not in _VALID_DIFFICULTIES:
-        return json.dumps({"ok": False, "error": f"不支持的难度：{diff_val!r}"}, ensure_ascii=False)
-
-    daily_jobs: list[str] = []
-    if mode == "daily":
-        raw_jobs = data.get("daily_jobs", None)
-        if raw_jobs is None:
-            daily_jobs = list(DAILY_JOBS.keys())
-        elif isinstance(raw_jobs, str):
-            daily_jobs = [part.strip().lower() for part in raw_jobs.split(",") if part.strip()]
-        elif isinstance(raw_jobs, (list, tuple)):
-            daily_jobs = [str(item or "").strip().lower() for item in raw_jobs if str(item or "").strip()]
-        else:
-            return json.dumps({"ok": False, "error": "daily_jobs 参数必须为列表或逗号分隔字符串"}, ensure_ascii=False)
-        if not daily_jobs:
-            return json.dumps({"ok": False, "error": "请至少选择 1 项日常任务"}, ensure_ascii=False)
-        unknown_jobs = [j for j in daily_jobs if j not in DAILY_JOBS]
-        if unknown_jobs:
-            return json.dumps(
-                {"ok": False, "error": f"包含未知日常项目：{', '.join(unknown_jobs)}"},
-                ensure_ascii=False,
-            )
-
-    target_score_val = 0
-    if mode == "target_score":
-        try:
-            target_score_val = parse_int_number(data.get("target_score", 0))
-        except (TypeError, ValueError) as exc:
-            return json.dumps({"ok": False, "error": f"目标分数格式错误：{exc}"}, ensure_ascii=False)
-        if target_score_val <= 0:
-            return json.dumps({"ok": False, "error": "目标刷分模式必须设置大于 0 的 target_score"}, ensure_ascii=False)
-
-    ap_s_target = ""
-    ap_s_diffs = "expert"
-    ap_s_max_retries = 2
-    ap_s_use_filter = True
-    if mode == "ap_s":
-        ap_s_target = str(data.get("ap_s_target", "both") or "both").strip().lower()
-        if ap_s_target not in _VALID_AP_S_TARGETS:
-            return json.dumps({"ok": False, "error": f"不支持的补 AP/S 目标：{ap_s_target!r}"}, ensure_ascii=False)
-        ap_s_diffs = str(data.get("ap_s_difficulties", "expert") or "expert").strip().lower()
-        try:
-            parsed_diffs = parse_ap_s_difficulties(ap_s_diffs)
-            if not parsed_diffs:
-                raise ValueError("难度列表为空")
-            diff_val = parsed_diffs[0]
-            ap_s_max_retries = max(1, int(data.get("ap_s_max_retries", 2) or 2))
-        except (TypeError, ValueError) as exc:
-            return json.dumps({"ok": False, "error": f"补 AP/S 参数无效：{exc}"}, ensure_ascii=False)
-        ap_s_use_filter = bool(data.get("ap_s_use_filter", True))
-
-    raw_lb_cost = data.get("lb_cost", None)
-    lb_auto = bool(data.get("lb_auto", False))
-    lb_cost: int | None = None
-    if lb_auto or (isinstance(raw_lb_cost, str) and raw_lb_cost.strip().lower() == "auto"):
-        lb_auto = True
-        lb_cost = None
-    elif raw_lb_cost is not None and str(raw_lb_cost).strip() != "":
-        try:
-            lb_cost = max(0, min(10, int(raw_lb_cost)))
-        except (TypeError, ValueError) as exc:
-            return json.dumps({"ok": False, "error": f"演出能量消耗参数无效：{exc}"}, ensure_ascii=False)
-    elif mode in ("ap_s", "target_score"):
-        lb_cost = 0
-
-    clear_boost_flag = True if mode == "clear_boost" else bool(data.get("clear_boost", False))
-    live_mode_val = mode if mode in ("multi_grade", "multi_party") else "solo"
-
+    mode = spec["mode"]
     with _STATE_LOCK:
         if _running and _worker_thread is not None and _worker_thread.is_alive():
             return json.dumps({"ok": False, "error": "已有任务正在运行，请先停止"}, ensure_ascii=False)
@@ -1007,55 +1677,23 @@ def start_auto_task(task_json: str, log_callback: Any = None) -> str:
         _stop_event.clear()
         _running = True
         _current_mode = mode
-        _current_song = song_val or ""
-        _current_difficulty = diff_val
-        _current_offset_ms = off_val
-        _current_note_speed = spd_val
-        _cfg.play.chart_offset_ms = off_val
-        _cfg.game.note_speed = spd_val
-        _cfg.game.difficulty = diff_val
+        _current_song = spec["song"]
+        _current_difficulty = spec["difficulty"]
+        _current_offset_ms = spec["offset_ms"]
+        _current_note_speed = spec["note_speed"]
+        _queue_index = 1
+        _queue_total = 1
+        _current_step_label = spec["label"]
+        _cfg.play.chart_offset_ms = spec["offset_ms"]
+        _cfg.game.note_speed = spec["note_speed"]
+        _cfg.game.difficulty = spec["difficulty"]
         _persist_config_locked()
 
-        charts_dir = _charts_dir or Path(_cfg.play.chart_cache_dir)
-        data_dir = _data_dir()
-        run_cfg = copy.deepcopy(_cfg)
-        run_cfg.device.backend = "android_local"
-        run_cfg.play.mode = "chart"
-        run_cfg.play.chart_offset_ms = off_val
-        run_cfg.play.chart_cache_dir = str(charts_dir)
-        run_cfg.game.play_method = "chart"
-        run_cfg.game.note_speed = spd_val
-        run_cfg.game.difficulty = diff_val
-        run_cfg.game.live_mode = live_mode_val
-        run_cfg.game.lb_auto = lb_auto
-        run_cfg.game.lb_cost = lb_cost
-        run_cfg.loop.auto_live = False
-        run_cfg.loop.multi_reselect_leader = False
-        run_cfg.loop.difficulty = diff_val
-        run_cfg.loop.runs = runs_val
-        run_cfg.loop.song = song_val
-        run_cfg.loop.song_mode = "current"
-        run_cfg.loop.clear_boost = clear_boost_flag
-        run_cfg.loop.target_score = target_score_val if mode == "target_score" else 0
-        run_cfg.loop.ap_s_target = ap_s_target if mode == "ap_s" else ""
-        run_cfg.loop.ap_s_difficulties = ap_s_diffs
-        run_cfg.loop.ap_s_max_retries = ap_s_max_retries
-        run_cfg.loop.ap_s_use_filter = ap_s_use_filter
-        sync_config_aliases(run_cfg)
-
         stop_ev = _stop_event
-        mode_labels = {
-            "target_score": f"目标刷分（目标={target_score_val:,}）",
-            "clear_boost": "自动清体力",
-            "ap_s": f"自动补 AP/S（目标={ap_s_target}, 难度={ap_s_diffs}）",
-            "daily": f"一键日常（{len(daily_jobs)} 项，0 钻石保护）",
-            "multi_grade": f"共同演出·公开匹配（难度={diff_val.upper()}）",
-            "multi_party": f"共同演出·派对房（难度={diff_val.upper()}，含退房保护）",
-        }
 
         def _worker() -> None:
             global _running, _current_mode, _active_touch
-            touch_ref: Any | None = None
+            global _queue_index, _queue_total, _current_step_label
             pkg_logger = logging.getLogger("holodreams_auto")
             log_handler = _CallbackLogHandler(log_callback)
             prev_level = pkg_logger.level
@@ -1063,59 +1701,20 @@ def start_auto_task(task_json: str, log_callback: Any = None) -> str:
                 if pkg_logger.getEffectiveLevel() > logging.INFO:
                     pkg_logger.setLevel(logging.INFO)
                 pkg_logger.addHandler(log_handler)
-                _emit_log(log_callback, "INFO", f"启动全自动任务：{mode_labels.get(mode, mode)}")
-                ocr = open_android_local_ocr(run_cfg)
-                with open_android_local_device(run_cfg.device) as (src, touch):
-                    touch_ref = touch
-                    with _STATE_LOCK:
-                        _active_touch = touch
-                    store = RecordStore(str(data_dir))
-                    nav = make_navigator(run_cfg, src, touch, ocr=ocr, stop=stop_ev, store=store)
-                    if mode == "daily":
-                        nav.go_home(timeout_s=90.0)
-                        failed = nav.run_daily(daily_jobs)
-                        if failed:
-                            _emit_log(
-                                log_callback,
-                                "WARNING",
-                                f"一键日常已完成（部分失败：{', '.join(failed)}）",
-                            )
-                        else:
-                            _emit_log(
-                                log_callback,
-                                "INFO",
-                                f"一键日常已全部完成（共 {len(daily_jobs)} 项）",
-                            )
-                    else:
-                        session = PlaySession(
-                            run_cfg,
-                            src,
-                            touch,
-                            learned_offset_ms=store.learned_offset_ms,
-                            humanizer=nav.humanizer,
-                        )
-                        runner = Runner(run_cfg, nav, session, store, stop=stop_ev)
-                        completed = runner.run()
-                        extra = f" | {runner.last_ap_s_summary}" if getattr(runner, "last_ap_s_summary", "") else ""
-                        _emit_log(
-                            log_callback,
-                            "INFO",
-                            f"全自动任务已完成（{mode}）：共完成 {completed} 局{extra}",
-                        )
+                _emit_log(log_callback, "INFO", f"启动全自动任务：{spec['label']}")
+                _execute_auto_spec(spec, stop_ev, log_callback)
             except Exception as exc:
                 _emit_log(log_callback, "ERROR", f"全自动任务异常中断（{mode}）：{exc}")
             finally:
                 pkg_logger.removeHandler(log_handler)
                 pkg_logger.setLevel(prev_level)
-                if touch_ref is not None:
-                    try:
-                        touch_ref.release_all()
-                    except Exception:
-                        pass
                 with _STATE_LOCK:
                     _active_touch = None
                     _running = False
                     _current_mode = ""
+                    _queue_index = 0
+                    _queue_total = 0
+                    _current_step_label = ""
                 _emit_log(log_callback, "INFO", "自动任务已停止")
 
         t = threading.Thread(target=_worker, name=f"AndroidAutoTask-{mode}", daemon=True)
@@ -1126,13 +1725,20 @@ def start_auto_task(task_json: str, log_callback: Any = None) -> str:
         {
             "ok": True,
             "mode": mode,
-            "live_mode": live_mode_val,
-            "difficulty": diff_val,
-            "offset_ms": off_val,
-            "note_speed": spd_val,
-            "target_score": target_score_val,
-            "clear_boost": clear_boost_flag,
-            **({"daily_jobs": daily_jobs} if mode == "daily" else {}),
+            "live_mode": spec["live_mode"],
+            "play_method": spec["play_method"],
+            "difficulty": spec["difficulty"],
+            "song_mode": spec["song_mode"],
+            "multi_pickup": spec["multi_pickup"],
+            "multi_reselect_leader": spec["multi_reselect_leader"],
+            "lb_refill": spec["lb_refill"],
+            "lb_refill_limit": spec["lb_refill_limit"],
+            "runs": spec["runs"],
+            "offset_ms": spec["offset_ms"],
+            "note_speed": spec["note_speed"],
+            "target_score": spec["target_score"],
+            "clear_boost": spec["clear_boost"],
+            **({"daily_jobs": spec["daily_jobs"]} if mode == "daily" else {}),
         },
         ensure_ascii=False,
     )
@@ -1199,6 +1805,7 @@ def get_saved_board_plan_summary() -> str:
 def start_board_optimize(options_json: str = "{}", log_callback: Any = None) -> str:
     """在后台守护线程执行 0 钻石安全自动点面板（复用 ``board_optimizer.run_board_plan``），返回 JSON。"""
     global _worker_thread, _running, _current_mode, _active_touch
+    global _queue_index, _queue_total, _current_step_label
 
     if get_android_local_host() is None:
         return json.dumps({"ok": False, "error": "Android 本机宿主未注册，请先调用 init_runtime()"}, ensure_ascii=False)
@@ -1213,26 +1820,10 @@ def start_board_optimize(options_json: str = "{}", log_callback: Any = None) -> 
     if not isinstance(opts, dict):
         return json.dumps({"ok": False, "error": "面板参数必须为 JSON 对象"}, ensure_ascii=False)
 
-    from .board_optimizer import load_board_plan_json, run_board_plan
-
-    plan_path = _board_plan_path()
-    if not plan_path.is_file():
-        return json.dumps(
-            {"ok": False, "error": "尚未保存面板方案，请先通过内置浏览器抓取或从剪贴板导入 JSON"},
-            ensure_ascii=False,
-        )
     try:
-        plan = load_board_plan_json(plan_path)
-        if not plan.members:
-            return json.dumps({"ok": False, "error": "已保存的面板方案为空"}, ensure_ascii=False)
+        spec = _prepare_board_step_spec(opts)
     except Exception as exc:
-        return json.dumps({"ok": False, "error": f"读取面板方案失败：{exc}"}, ensure_ascii=False)
-
-    fast_path = bool(opts.get("fast_path", True))
-    dry_run = bool(opts.get("dry_run", False))
-    reconcile = bool(opts.get("reconcile", False))
-    equip_connect_cards = bool(opts.get("equip_connect_cards", True))
-    skip_if_matched = bool(opts.get("skip_if_matched", True))
+        return json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False)
 
     with _STATE_LOCK:
         if _running and _worker_thread is not None and _worker_thread.is_alive():
@@ -1241,16 +1832,14 @@ def start_board_optimize(options_json: str = "{}", log_callback: Any = None) -> 
         _stop_event.clear()
         _running = True
         _current_mode = "board"
-
-        run_cfg = copy.deepcopy(_cfg)
-        run_cfg.device.backend = "android_local"
-        report_path = _board_report_path()
-        report_path.parent.mkdir(parents=True, exist_ok=True)
+        _queue_index = 1
+        _queue_total = 1
+        _current_step_label = spec["label"]
         stop_ev = _stop_event
-        summary_in = _summarize_board_plan(plan)
 
         def _worker() -> None:
             global _running, _current_mode, _active_touch
+            global _queue_index, _queue_total, _current_step_label
             pkg_logger = logging.getLogger("holodreams_auto")
             log_handler = _CallbackLogHandler(log_callback)
             prev_level = pkg_logger.level
@@ -1258,32 +1847,7 @@ def start_board_optimize(options_json: str = "{}", log_callback: Any = None) -> 
                 if pkg_logger.getEffectiveLevel() > logging.INFO:
                     pkg_logger.setLevel(logging.INFO)
                 pkg_logger.addHandler(log_handler)
-                _emit_log(
-                    log_callback,
-                    "INFO",
-                    f"启动自动点面板（0 钻石保护）：共 {summary_in['member_count']} 名成员 "
-                    f"(重置={summary_in['total_resets']}, 解锁={summary_in['total_unlocks']}, "
-                    f"连结卡={summary_in['total_connect_cards']}, dry_run={dry_run}, reconcile={reconcile})",
-                )
-                result = run_board_plan(
-                    run_cfg,
-                    plan,
-                    fast_path=fast_path,
-                    dry_run=dry_run,
-                    reconcile=reconcile,
-                    equip_connect_cards=equip_connect_cards,
-                    skip_if_matched=skip_if_matched,
-                    report_path=report_path,
-                    stop=stop_ev,
-                )
-                res_summary = result.get("summary", result) if isinstance(result, dict) else {}
-                resets_done = res_summary.get("resets_clicked", res_summary.get("resets", 0))
-                unlocks_done = res_summary.get("unlocks_clicked", res_summary.get("unlocks", 0))
-                _emit_log(
-                    log_callback,
-                    "INFO",
-                    f"自动点面板已完成：执行重置={resets_done}，解锁={unlocks_done}（报告={report_path.name}）",
-                )
+                _execute_board_spec(spec, stop_ev, log_callback)
             except Exception as exc:
                 _emit_log(log_callback, "ERROR", f"自动点面板异常中断：{exc}")
             finally:
@@ -1293,6 +1857,9 @@ def start_board_optimize(options_json: str = "{}", log_callback: Any = None) -> 
                     _active_touch = None
                     _running = False
                     _current_mode = ""
+                    _queue_index = 0
+                    _queue_total = 0
+                    _current_step_label = ""
                 _emit_log(log_callback, "INFO", "自动点面板已停止")
 
         t = threading.Thread(target=_worker, name="AndroidBoardOptimize", daemon=True)
@@ -1303,9 +1870,175 @@ def start_board_optimize(options_json: str = "{}", log_callback: Any = None) -> 
         {
             "ok": True,
             "mode": "board",
-            "member_count": summary_in["member_count"],
-            "dry_run": dry_run,
-            "reconcile": reconcile,
+            "member_count": spec["summary_in"]["member_count"],
+            "fast_path": spec["fast_path"],
+            "equip_connect_cards": spec["equip_connect_cards"],
+            "skip_if_matched": spec["skip_if_matched"],
+            "dry_run": spec["dry_run"],
+            "reconcile": spec["reconcile"],
+        },
+        ensure_ascii=False,
+    )
+
+
+def start_task_queue(queue_json: str, log_callback: Any = None) -> str:
+    """按给定顺序在单一后台工作线程中串行执行多任务队列（共用 ``_stop_event``），返回 JSON。"""
+    global _worker_thread, _running, _current_mode, _current_song, _current_difficulty
+    global _current_offset_ms, _current_note_speed, _active_touch
+    global _queue_index, _queue_total, _current_step_label
+
+    if get_android_local_host() is None:
+        return json.dumps({"ok": False, "error": "Android 本机宿主未注册，请先调用 init_runtime()"}, ensure_ascii=False)
+
+    if isinstance(queue_json, (dict, list)):
+        parsed = queue_json
+    else:
+        try:
+            parsed = json.loads(str(queue_json or "{}"))
+        except (TypeError, json.JSONDecodeError) as exc:
+            return json.dumps({"ok": False, "error": f"任务队列 JSON 解析失败：{exc}"}, ensure_ascii=False)
+
+    defaults: dict[str, Any] = {}
+    continue_on_error = True
+    if isinstance(parsed, list):
+        raw_tasks = parsed
+    elif isinstance(parsed, dict):
+        defaults = dict(parsed)
+        continue_on_error = _parse_bool(parsed.get("continue_on_error"), True)
+        raw_tasks = parsed.get("tasks", parsed.get("steps", parsed.get("queue")))
+    else:
+        return json.dumps({"ok": False, "error": "任务队列必须为 JSON 对象或任务数组"}, ensure_ascii=False)
+
+    if not isinstance(raw_tasks, list) or not raw_tasks:
+        return json.dumps({"ok": False, "error": "任务队列不能为空，请至少勾选 1 个任务"}, ensure_ascii=False)
+
+    specs: list[dict[str, Any]] = []
+    for idx, step in enumerate(raw_tasks, start=1):
+        if not isinstance(step, dict):
+            return json.dumps({"ok": False, "error": f"第 {idx} 步任务必须为 JSON 对象"}, ensure_ascii=False)
+        try:
+            specs.append(_prepare_step_spec(step, defaults=defaults))
+        except Exception as exc:
+            return json.dumps({"ok": False, "error": f"第 {idx} 步任务参数无效：{exc}"}, ensure_ascii=False)
+
+    total_steps = len(specs)
+    with _STATE_LOCK:
+        if _running and _worker_thread is not None and _worker_thread.is_alive():
+            return json.dumps({"ok": False, "error": "已有任务正在运行，请先停止"}, ensure_ascii=False)
+
+        _stop_event.clear()
+        _running = True
+        _current_mode = specs[0]["mode"]
+        _current_song = str(specs[0].get("song", specs[0].get("song_query", "")) or "")
+        _current_difficulty = str(specs[0].get("difficulty", _current_difficulty) or _current_difficulty)
+        _queue_index = 1
+        _queue_total = total_steps
+        _current_step_label = specs[0]["label"]
+        if defaults.get("offset_ms") is not None:
+            _current_offset_ms = float(defaults["offset_ms"])
+            _cfg.play.chart_offset_ms = _current_offset_ms
+        if defaults.get("note_speed") is not None:
+            _current_note_speed = max(1.0, min(15.0, float(defaults["note_speed"])))
+            _cfg.game.note_speed = _current_note_speed
+        _apply_notify_dict(_cfg, defaults)
+        _persist_config_locked()
+
+        stop_ev = _stop_event
+
+        def _worker() -> None:
+            global _running, _current_mode, _current_song, _current_difficulty, _active_touch
+            global _queue_index, _queue_total, _current_step_label
+            pkg_logger = logging.getLogger("holodreams_auto")
+            log_handler = _CallbackLogHandler(log_callback)
+            prev_level = pkg_logger.level
+            succeeded = 0
+            failed = 0
+            try:
+                if pkg_logger.getEffectiveLevel() > logging.INFO:
+                    pkg_logger.setLevel(logging.INFO)
+                pkg_logger.addHandler(log_handler)
+                _emit_log(
+                    log_callback,
+                    "INFO",
+                    f"启动多任务连续队列（共 {total_steps} 步，异常继续={'开启' if continue_on_error else '关闭'}）",
+                )
+                for step_idx, spec in enumerate(specs, start=1):
+                    if stop_ev.is_set():
+                        _emit_log(log_callback, "INFO", f"已触发停止，跳过剩余 {total_steps - step_idx + 1} 步任务")
+                        break
+                    step_label = str(spec["label"])
+                    with _STATE_LOCK:
+                        _current_mode = str(spec["mode"])
+                        _current_song = str(spec.get("song", spec.get("song_query", "")) or "")
+                        if spec.get("difficulty"):
+                            _current_difficulty = str(spec["difficulty"])
+                        _queue_index = step_idx
+                        _queue_total = total_steps
+                        _current_step_label = step_label
+                    _emit_log(log_callback, "INFO", f"[队列 {step_idx}/{total_steps}] 开始执行：{step_label}")
+                    try:
+                        kind = spec["kind"]
+                        if kind == "board":
+                            _execute_board_spec(spec, stop_ev, log_callback)
+                        elif kind == "standalone":
+                            _execute_standalone_spec(spec, stop_ev, log_callback)
+                        else:
+                            _execute_auto_spec(spec, stop_ev, log_callback)
+                        succeeded += 1
+                        _emit_log(log_callback, "INFO", f"[队列 {step_idx}/{total_steps}] 已完成：{step_label}")
+                    except Exception as exc:
+                        failed += 1
+                        _emit_log(log_callback, "ERROR", f"[队列 {step_idx}/{total_steps}] 执行异常（{step_label}）：{exc}")
+                        if stop_ev.is_set():
+                            break
+                        if _is_fatal_android_host_error(exc):
+                            _emit_log(
+                                log_callback,
+                                "ERROR",
+                                f"[队列 {step_idx}/{total_steps}] 检测到 Shizuku/截屏权限或宿主连接丢失，立即终止整个队列",
+                            )
+                            break
+                        if not continue_on_error:
+                            _emit_log(log_callback, "WARNING", "队列配置为遇错即停，终止后续任务")
+                            break
+                        if step_idx < total_steps:
+                            _emit_log(log_callback, "WARNING", "尝试安全回到主页后继续执行下一步任务...")
+                            _try_safe_go_home(spec["run_cfg"], stop_ev, log_callback)
+                _emit_log(
+                    log_callback,
+                    "INFO",
+                    f"多任务连续队列结束：成功 {succeeded}/{total_steps} 步，异常 {failed} 步",
+                )
+            finally:
+                pkg_logger.removeHandler(log_handler)
+                pkg_logger.setLevel(prev_level)
+                with _STATE_LOCK:
+                    touch_ref = _active_touch
+                if touch_ref is not None:
+                    try:
+                        touch_ref.release_all()
+                    except Exception:
+                        pass
+                with _STATE_LOCK:
+                    _active_touch = None
+                    _running = False
+                    _current_mode = ""
+                    _queue_index = 0
+                    _queue_total = 0
+                    _current_step_label = ""
+                _emit_log(log_callback, "INFO", "任务队列已停止")
+
+        t = threading.Thread(target=_worker, name="AndroidTaskQueue", daemon=True)
+        _worker_thread = t
+        t.start()
+
+    return json.dumps(
+        {
+            "ok": True,
+            "mode": "queue",
+            "queue_total": total_steps,
+            "continue_on_error": continue_on_error,
+            "steps": [{"mode": s["mode"], "label": s["label"]} for s in specs],
         },
         ensure_ascii=False,
     )
@@ -1314,6 +2047,7 @@ def start_board_optimize(options_json: str = "{}", log_callback: Any = None) -> 
 def stop_play(timeout_s: float = 5.0) -> str:
     """停止正在运行的任意移动端任务线程并兜底释放所有活跃手指，返回 JSON。"""
     global _running, _current_mode, _active_touch
+    global _queue_index, _queue_total, _current_step_label
     _stop_event.set()
     with _STATE_LOCK:
         worker = _worker_thread
@@ -1330,6 +2064,9 @@ def stop_play(timeout_s: float = 5.0) -> str:
             _running = False
             _current_mode = ""
             _active_touch = None
+            _queue_index = 0
+            _queue_total = 0
+            _current_step_label = ""
         _set_last_message("已停止")
         stopped = not _running
     return json.dumps({"ok": True, "stopped": stopped}, ensure_ascii=False)

@@ -134,7 +134,25 @@ _FISHING_CARD_PLACE = ("冰天雪堡", "雪堡", "雪景", "拉米", "菈米", "
 _FISHING_CARD_TYPE = ("钓场", "钓鱼", "fish")
 
 _HIGH_LOW_PARK_PILLS = ("猜高低", "玩猜高低", "强欲", "high", "greedy", "card", "游玩", "开始", "游戏", "对决", "挑战", "对话", "play", "start", "challenge", "talk")
-_ARCADE_LEVER_PILLS = ("切换操纵杆", "更改游玩区域", "switchlever", "lever", "レバー", "레버")
+_ARCADE_LEVER_PILLS = (
+    "切换操纵杆",
+    "拉动操纵杆",
+    "拉操纵杆",
+    "更改游玩区域",
+    "切换游玩区域",
+    "切换区域",
+    "游玩区域",
+    "操纵杆",
+    "拉动",
+    "switchlever",
+    "pulllever",
+    "changeplayarea",
+    "lever",
+    "切替レバー",
+    "レバー",
+    "전환레버",
+    "레버",
+)
 _LEVER_CASINO_CHOICE = ("切换为赌场", "赌场区", "赌场", "casino", "カジノ", "카지노")
 _LEVER_GAME_CHOICE = ("切换为游戏", "游戏区", "街机区", "gamearea", "arcadearea", "ゲームエリア", "게임구역")
 _LEVER_CANCEL_CHOICE = ("不进行更改", "不更改", "取消", "donotchange", "cancel", "変更しない", "변경하지")
@@ -320,7 +338,22 @@ def _map_fixed_pin_candidates(pt16: tuple[int, int], sw: int, sh: int) -> list[t
 
 
 def _map_park_interact_roi(sw: int, sh: int) -> Rect:
-    return wide_roi(PARK_INTERACT_ROI, sw, sh, anchor="right")
+    if not is_wide_aspect(sw, sh):
+        return PARK_INTERACT_ROI
+    x16, y16, w16, h16 = PARK_INTERACT_ROI
+    x0_r = wide_x(x16, sw, sh, anchor="right")
+    x0_c = wide_x(x16, sw, sh, anchor="center")
+    x1_r = wide_x(x16 + w16, sw, sh, anchor="right")
+    x0 = min(x0_r, x0_c)
+    return (x0, float(y16), max(1.0, x1_r - x0), float(h16))
+
+
+def _park_pill_tap_point(pill: Any, frame: np.ndarray | None = None) -> tuple[int, int]:
+    """计算乐园右侧交互气泡的点击坐标：直接命中识别到的气泡中心，避免 20:9 宽屏下强行推偏。"""
+    cx, cy = center(pill)
+    px = max(0, min(DESIGN_W - 1, round(cx)))
+    py = max(0, min(DESIGN_H - 1, round(cy)))
+    return (px, py)
 
 
 def _find_move_button(frame: np.ndarray | None, items: list[Any]) -> tuple[float, float] | None:
@@ -1016,7 +1049,9 @@ def _find_park_pill(
             continue
         txt = _compact(it.text).lower()
         max_len = 18 if txt.isascii() else 10
-        if not txt or len(txt) > max_len or any(bad in txt for bad in ("播报", "菜单", "活动", "演出", "任务", "成就", "持有")):
+        if not txt or len(txt) > max_len or any(
+            bad in txt for bad in ("播报", "菜单", "活动", "演出", "任务", "成就", "持有", "地图", "公告", "设置")
+        ):
             continue
         for pri, kw in enumerate(keywords):
             if kw in txt and pri < best_pri:
@@ -1067,6 +1102,9 @@ def toggle_arcade_play_area(
         _wait_park_home(nav, timeout_s=26.0)
     deadline = time.monotonic() + timeout_s
     opened_menu = False
+    menu_wait_polls = 0
+    home_idle_polls = 0
+    diag_saved = False
     confirmed_switch = False
     saw_cutscene = False
     walk_steps = 0
@@ -1113,14 +1151,12 @@ def toggle_arcade_play_area(
                     out_info["already_ok"] = True
                     out_info["switched"] = False
                 if cancel_pill is not None:
-                    nav.tap((max(950, round(center(cancel_pill)[0])), round(center(cancel_pill)[1])), "切换操纵杆·不进行更改")
+                    nav.tap(_park_pill_tap_point(cancel_pill, nav_frame), "切换操纵杆·不进行更改")
                     nav._sleep(0.8)
                 return True
 
             if want_pill is not None:
-                px = max(950, round(center(want_pill)[0]))
-                py = round(center(want_pill)[1])
-                nav.tap((px, py), f"切换操纵杆·{want_pill.text.strip()}")
+                nav.tap(_park_pill_tap_point(want_pill, nav_frame), f"切换操纵杆·{want_pill.text.strip()}")
                 confirmed_switch = True
                 calm = 0
                 nav._sleep(1.5)
@@ -1159,23 +1195,59 @@ def toggle_arcade_play_area(
                     return True
                 nav._sleep(1.0)
                 continue
-            pill = _find_park_pill(items, _ARCADE_LEVER_PILLS, getattr(nav, "_frame", None))
-            if pill is not None and not opened_menu:
-                px = max(950, round(center(pill)[0]))
-                py = round(center(pill)[1])
-                nav.tap((px, py), f"乐园·{pill.text.strip()}")
-                opened_menu = True
+            pill = _find_park_pill(items, _ARCADE_LEVER_PILLS, nav_frame)
+            if pill is not None:
+                home_idle_polls = 0
+                if not opened_menu:
+                    nav.tap(_park_pill_tap_point(pill, nav_frame), f"乐园·{pill.text.strip()}")
+                    opened_menu = True
+                    menu_wait_polls = 0
+                    calm = 0
+                    nav._sleep(1.1)
+                    continue
+                # 点击气泡后未立即弹出「切换为赌场区/游戏区」选项时，优先原地再等或重试点气泡，绝不盲目走动
+                menu_wait_polls += 1
+                if menu_wait_polls < 2:
+                    nav._sleep(0.6)
+                    continue
+                nav.tap(_park_pill_tap_point(pill, nav_frame), f"乐园·{pill.text.strip()}")
+                menu_wait_polls = 0
                 calm = 0
-                nav._sleep(1.2)
+                nav._sleep(1.1)
                 continue
             if opened_menu:
-                # 若首次点击没弹出选项气泡，重试一次
+                # 刚点完气泡且选项气泡可能仍在淡入：先静等复检再恢复找气泡，不直接走动
+                menu_wait_polls += 1
+                if menu_wait_polls < 2:
+                    nav._sleep(0.75)
+                    continue
                 opened_menu = False
-                nav._sleep(0.6)
+                menu_wait_polls = 0
+                home_idle_polls = 0
+                nav._sleep(0.75)
                 continue
-            if walk_steps < 5:
-                nav._walk_step(0, -65, 0.35)
+            # 传送落地到达 HOME 后，先原地静等至少 3 轮（约 2.5~3 秒）让 3D 场景与交互气泡完整刷出，期间不走动
+            home_idle_polls += 1
+            if home_idle_polls < 3:
+                nav._sleep(0.9)
+                continue
+            if not diag_saved:
+                diag_saved = True
+                interact_roi = _map_park_interact_roi(*_nav_screen_size(nav, nav_frame))
+                right_texts = [it.text.strip() for it in items if in_roi(it, interact_roi) and it.text.strip()]
+                save_fn = getattr(nav, "save_debug", None)
+                dbg_path = save_fn("arcade_lever_no_pill") if callable(save_fn) else None
+                logger.warning(
+                    "切换操纵杆：原地静等 %d 轮仍未见交互气泡（右侧OCR=%s，诊断图=%s）",
+                    home_idle_polls,
+                    right_texts or "无",
+                    dbg_path or "无",
+                )
+            if walk_steps < 2:
+                nav._walk_step(0, -45, 0.22)
                 walk_steps += 1
+                home_idle_polls = 0
+                nav._sleep(0.85)
                 continue
         else:
             if confirmed_switch:

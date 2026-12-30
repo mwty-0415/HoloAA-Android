@@ -71,6 +71,15 @@ object CoreHotUpdater {
         val message: String,
     )
 
+    fun getCurrentApkVersionCode(context: Context): Long {
+        return try {
+            @Suppress("DEPRECATION")
+            context.packageManager.getPackageInfo(context.packageName, 0).longVersionCode
+        } catch (_: Throwable) {
+            0L
+        }
+    }
+
     fun isAllowedInitialUrl(url: String): Boolean = url.startsWith(ALLOWED_URL_PREFIX)
 
     fun isAllowedRedirectUrl(url: String): Boolean {
@@ -208,7 +217,7 @@ object CoreHotUpdater {
             // 3. 校验 staging 内 manifest.json 与全量 files_sha256
             validateOverrideDir(stagingDir)
 
-            // 4. 写入 local_meta.json
+            // 4. 写入 local_meta.json（记录当前 APK versionCode，覆盖安装新版 APK 时自动失效旧热更）
             val localMetaObj = JSONObject().apply {
                 put("version", meta.version)
                 put("min_apk_api_version", meta.minApkApiVersion)
@@ -216,6 +225,7 @@ object CoreHotUpdater {
                 put("git_commit", meta.gitCommit)
                 put("built_at_utc", meta.builtAtUtc)
                 put("installed_at_ms", System.currentTimeMillis())
+                put("apk_version_code", getCurrentApkVersionCode(context))
             }
             File(stagingDir, LOCAL_META_NAME).writeText(localMetaObj.toString(2), Charsets.UTF_8)
 
@@ -282,6 +292,27 @@ object CoreHotUpdater {
             Log.w(TAG, "检测到遗留热更启动哨兵 .booting，自动回滚至内置核心")
             rollbackToBuiltin(context)
             onWarn?.invoke("检测到上次热更核心启动崩溃，已自动回滚至内置核心")
+            return null
+        }
+
+        val currentApkVersionCode = getCurrentApkVersionCode(context)
+        val savedApkVersionCode = try {
+            val metaFile = File(overrideDir, LOCAL_META_NAME)
+            if (metaFile.isFile) {
+                JSONObject(metaFile.readText(Charsets.UTF_8)).optLong("apk_version_code", 0L)
+            } else {
+                0L
+            }
+        } catch (_: Throwable) {
+            0L
+        }
+        if (currentApkVersionCode > 0L && currentApkVersionCode > savedApkVersionCode) {
+            Log.i(
+                TAG,
+                "检测到 APK 已升级（versionCode=$currentApkVersionCode > saved=$savedApkVersionCode），清除旧版热更覆盖层",
+            )
+            rollbackToBuiltin(context)
+            onWarn?.invoke("检测到 APK 已升级（versionCode=$currentApkVersionCode），已自动清除旧版热更覆盖层并启用新版内置核心")
             return null
         }
 

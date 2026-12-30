@@ -649,7 +649,7 @@ def is_safe_cyan_banner_ok(frame: np.ndarray | None, items: list[OcrItem]) -> bo
     return True
 
 
-def classify(items: list[OcrItem]) -> Screen:
+def classify(items: list[OcrItem], frame: np.ndarray | None = None) -> Screen:
     is_waiting_room = _is_multi_waiting_room(items)
     loading_keys = ("LOADING", "数据加载中") if is_waiting_room else ("LOADING", "数据加载中", "WAITING.")
     now_loading = any(
@@ -840,16 +840,21 @@ def classify(items: list[OcrItem]) -> Screen:
         )
     ):
         return Screen.MULTI_DIFFICULTY
+    fw_cls, fh_cls = frame_size(frame)
+    multi_pickup_roi = multi_pickup_btn_roi(fw_cls, fh_cls)
+    multi_sysgen_roi = multi_system_gen_roi(fw_cls, fh_cls)
+    multi_ok_roi = multi_song_ok_roi(fw_cls, fh_cls)
+    has_selected_banner = any("SELECTED" in _compact(it.text).upper() for it in items)
     if (
-        find(items, "SELECTEDMUSIC") is None
+        not has_selected_banner
         and find(items, "正在选择难度") is None
         and (
-            find(items, "Pickup", MULTI_PICKUP_BTN_ROI) is not None
-            or find(items, "系统生成", MULTI_SYSTEM_GEN_ROI) is not None
+            find_multi_pickup(items, multi_pickup_roi) is not None
+            or find(items, "系统生成", multi_sysgen_roi) is not None
         )
         and (
-            find(items, "决定", (1000, 570, 280, 140)) is not None
-            or find(items, "确定", (1000, 570, 280, 140)) is not None
+            find(items, "决定", multi_ok_roi) is not None
+            or find(items, "确定", multi_ok_roi) is not None
             or find(items, "还剩") is not None
         )
     ):
@@ -1195,6 +1200,71 @@ MULTI_AUTO_TOGGLE_ROI: Rect = (900, 95, 220, 60)
 MULTI_DIFF_AUTO_ROI: Rect = (130, 620, 180, 65)
 MULTI_PICKUP_BTN_ROI: Rect = (760, 540, 320, 165)
 MULTI_SYSTEM_GEN_ROI: Rect = (580, 540, 320, 165)
+MULTI_SONG_OK_ROI: Rect = (1000, 570, 280, 140)
+MULTI_PICKUP_LOWER_ROI: Rect = (0, 480, DESIGN_W, DESIGN_H - 480)
+_MULTI_PICKUP_EXACT_TOKENS: tuple[str, ...] = (
+    "pickup",
+    "p1ckup",
+    "plckup",
+    "ピックアップ",
+    "픽업",
+)
+_MULTI_PICKUP_SUBSTR_TOKENS: tuple[str, ...] = (
+    *_MULTI_PICKUP_EXACT_TOKENS,
+    "picku",
+    "ickup",
+    "ピックアッ",
+)
+
+
+def multi_pickup_btn_roi(width: int, height: int) -> Rect:
+    """共同演出选曲页底部 Pickup 按钮 ROI：16:9 恒等返回 ``MULTI_PICKUP_BTN_ROI``，宽屏右锚并兼顾居中偏移。"""
+    if not is_wide_aspect(width, height):
+        return MULTI_PICKUP_BTN_ROI
+    x16, y16, w16, h16 = MULTI_PICKUP_BTN_ROI
+    x0_r = wide_x(x16, width, height, anchor="right")
+    x0_c = wide_x(x16, width, height, anchor="center")
+    x1_r = wide_x(x16 + w16, width, height, anchor="right")
+    x0 = min(x0_r, x0_c)
+    return (x0, float(y16), max(1.0, x1_r - x0), float(h16))
+
+
+def multi_system_gen_roi(width: int, height: int) -> Rect:
+    """共同演出选曲页底部「系统生成」按钮 ROI：16:9 恒等返回 ``MULTI_SYSTEM_GEN_ROI``，宽屏覆盖居中至右锚范围。"""
+    if not is_wide_aspect(width, height):
+        return MULTI_SYSTEM_GEN_ROI
+    r_c = wide_roi(MULTI_SYSTEM_GEN_ROI, width, height, anchor="center")
+    r_r = wide_roi(MULTI_SYSTEM_GEN_ROI, width, height, anchor="right")
+    x0 = min(r_c[0], r_r[0])
+    x1 = max(r_c[0] + r_c[2], r_r[0] + r_r[2])
+    return (x0, float(MULTI_SYSTEM_GEN_ROI[1]), max(1.0, x1 - x0), float(MULTI_SYSTEM_GEN_ROI[3]))
+
+
+def multi_song_ok_roi(width: int, height: int) -> Rect:
+    """共同演出选曲页底部「决定/确定」按钮 ROI：16:9 恒等返回 ``MULTI_SONG_OK_ROI``，宽屏右锚兼容挖孔左偏。"""
+    if not is_wide_aspect(width, height):
+        return MULTI_SONG_OK_ROI
+    x0 = max(920.0, wide_x(MULTI_SONG_OK_ROI[0], width, height, anchor="right") - 60.0)
+    return (x0, float(MULTI_SONG_OK_ROI[1]), max(1.0, float(DESIGN_W) - x0), float(MULTI_SONG_OK_ROI[3]))
+
+
+def find_multi_pickup(items: list[OcrItem], roi: Rect | None = None) -> OcrItem | None:
+    """大小写无关且容错 OCR 变体与多语言（Pickup / p1ckup / ピックアップ / 픽업）匹配共同演出 Pickup 按钮。"""
+    substr_hit: OcrItem | None = None
+    for it in items:
+        if roi is not None and not in_roi(it, roi):
+            continue
+        compact = _compact(it.text).lower()
+        if not compact or len(compact) > 16:
+            continue
+        cleaned = re.sub(r"[^0-9a-z\u3040-\u30ff\uac00-\ud7af]+", "", compact)
+        if not cleaned:
+            continue
+        if cleaned in _MULTI_PICKUP_EXACT_TOKENS:
+            return it
+        if substr_hit is None and any(tok in cleaned for tok in _MULTI_PICKUP_SUBSTR_TOKENS):
+            substr_hit = it
+    return substr_hit
 RESULT_TOTAL_VARIANTS: tuple[tuple[float, float, float, float], ...] = ((0, 0, 0, 0), (0, -3, 0, 6), (20, 0, -20, 0))
 
 

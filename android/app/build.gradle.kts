@@ -15,7 +15,10 @@ val syncCorePython by tasks.registering(Sync::class) {
             "device/pc_win32.py",
             "device/mumu_ipc.py",
             "gui.py",
+            "gui_web.py",
             "corner_popup.py",
+            "ui_assets/**",
+            "portal_minigames/**",
         )
     }
     from(rootProject.projectDir.resolve("../resource/image/play_pause.png")) {

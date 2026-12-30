@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import logging
 import math
+import os
 import re
 import subprocess
 import threading
@@ -57,6 +58,7 @@ from .screens import (
     MULTI_AUTO_TOGGLE_ROI,
     MULTI_DIFF_AUTO_ROI,
     MULTI_PICKUP_BTN_ROI,
+    MULTI_PICKUP_LOWER_ROI,
     MULTI_SYSTEM_GEN_ROI,
     NEXT_ROI,
     OK_POPUP_BLOCK,
@@ -81,6 +83,7 @@ from .screens import (
     detect_lb_slider_buttons,
     detect_multi_lb_flame_button,
     find,
+    find_multi_pickup,
     frame_size,
     in_roi,
     is_safe_cyan_banner_ok,
@@ -97,7 +100,10 @@ from .screens import (
     loading,
     maintenance_period,
     multi_diff_active_difficulty,
+    multi_pickup_btn_roi,
     multi_remaining_seconds,
+    multi_song_ok_roi,
+    multi_system_gen_roi,
     next_button,
     note_speed,
     parse_level,
@@ -438,7 +444,7 @@ class GameNavigator(DailyMixin):
         frame, _ = self.source.grab()
         self._frame = frame
         items = self._items = self.ocr.read(frame)
-        screen = classify(items)
+        screen = classify(items, frame)
         if screen is Screen.UNKNOWN and is_safe_cyan_banner_ok(frame, items):
             sample = " / ".join(it.text.strip() for it in items[:8] if it.text.strip())
             logger.warning(
@@ -464,7 +470,7 @@ class GameNavigator(DailyMixin):
                     frame, _ = self.source.grab()
                     self._frame = frame
                     items = self._items = self.ocr.read(frame)
-                    screen = classify(items)
+                    screen = classify(items, frame)
                     if screen is Screen.UNKNOWN and is_safe_cyan_banner_ok(frame, items):
                         sample = " / ".join(it.text.strip() for it in items[:8] if it.text.strip())
                         logger.warning(
@@ -737,12 +743,33 @@ class GameNavigator(DailyMixin):
         frame = self._frame if frame is None else frame
         if frame is None:
             return None
-        path = Path("debug/nav") / f"{time.strftime('%Y%m%d_%H%M%S')}_{name}.png"
-        path.parent.mkdir(parents=True, exist_ok=True)
+        env_dir = os.environ.get("HOLODREAMS_DEBUG_DIR", "").strip()
+        debug_dir = Path(env_dir) if env_dir else Path("debug/nav")
+        debug_dir.mkdir(parents=True, exist_ok=True)
+        stamp = time.strftime("%Y%m%d_%H%M%S")
+        path = debug_dir / f"{stamp}_{name}.png"
+        if path.exists():
+            ms = int(time.time() * 1000) % 1000
+            for idx in range(100):
+                cand = debug_dir / f"{stamp}_{ms:03d}_{idx}_{name}.png"
+                if not cand.exists():
+                    path = cand
+                    break
         ok, buf = cv2.imencode(".png", frame)
         if not ok:
             return None
         path.write_bytes(buf.tobytes())
+        try:
+            pngs = [p for p in debug_dir.iterdir() if p.is_file() and p.suffix.lower() == ".png"]
+            if len(pngs) > 50:
+                pngs.sort(key=lambda p: (p.stat().st_mtime_ns, p.name))
+                for stale in pngs[:-50]:
+                    try:
+                        stale.unlink()
+                    except OSError:
+                        pass
+        except OSError:
+            pass
         return path
 
     def _fail(self, message: str, error=None):
@@ -1535,8 +1562,13 @@ class GameNavigator(DailyMixin):
         party_wait_logged = False
         selected_on_song_select = False
         unit_back_count = 0
+        pending_look: tuple[Screen, list[OcrItem]] | None = None
         while True:
-            screen, items = self.look()
+            if pending_look is not None:
+                screen, items = pending_look
+                pending_look = None
+            else:
+                screen, items = self.look()
             if screen in RELOGIN_SCREENS or (is_party and screen is Screen.MULTI_MATCHING):
                 # 组排模式在多人等候室等人满期间永不超时，直到人满自动开始或手动停止
                 deadline = time.monotonic() + effective_timeout
@@ -1704,11 +1736,15 @@ class GameNavigator(DailyMixin):
                     sw, sh = self._screen_size()
                     matching_logged = False
                     if not multi_picked or (time.monotonic() - picked_at) > 6.0:
-                        pickup_roi = wide_roi(MULTI_PICKUP_BTN_ROI, sw, sh, anchor="right")
-                        sysgen_roi = wide_roi(MULTI_SYSTEM_GEN_ROI, sw, sh, anchor="center")
-                        decide_roi = wide_roi((1000, 570, 280, 140), sw, sh, anchor="right")
+                        pickup_roi = multi_pickup_btn_roi(sw, sh)
+                        sysgen_roi = multi_system_gen_roi(sw, sh)
+                        decide_roi = multi_song_ok_roi(sw, sh)
+                        left_song_select = False
                         if use_pickup:
-                            pickup = find(items, "Pickup", pickup_roi) or find(items, "Pickup")
+                            pickup = (
+                                find_multi_pickup(items, pickup_roi)
+                                or find_multi_pickup(items, MULTI_PICKUP_LOWER_ROI)
+                            )
                             if (
                                 pickup is None
                                 and find(items, "系统生成", sysgen_roi) is None
@@ -1717,11 +1753,92 @@ class GameNavigator(DailyMixin):
                             ):
                                 self._sleep(0.5)
                                 continue
-                            self.tap(
-                                center(pickup) if pickup is not None else wide_point(BTN_MULTI_PICKUP, sw, sh, anchor="right"),
-                                "共同演出选曲·Pickup",
+
+                            def _song_ocr_sig(its: list[OcrItem]) -> tuple[str, ...]:
+                                sig: list[str] = []
+                                for it in its:
+                                    t = it.text.strip()
+                                    if not t or "还剩" in t or t.isdigit() or re.match(r"^\d+\s*[秒sS]$", t):
+                                        continue
+                                    sig.append(f"{t}@{round(it.x // 20)},{round(it.y // 20)}")
+                                return tuple(sorted(sig))
+
+                            def _resolve_pickup_pt(its: list[OcrItem]) -> tuple[tuple[int, int], bool]:
+                                hit = (
+                                    find_multi_pickup(its, pickup_roi)
+                                    or find_multi_pickup(its, MULTI_PICKUP_LOWER_ROI)
+                                )
+                                if hit is not None:
+                                    return center(hit), False
+                                decide_hint = find(its, "决定", decide_roi) or find(its, "确定", decide_roi)
+                                if decide_hint is not None and is_wide_aspect(sw, sh):
+                                    dx = round((BTN_MULTI_SONG_OK[0] - BTN_MULTI_PICKUP[0]) * wide_x_scale(sw, sh))
+                                    return (max(0, center(decide_hint)[0] - dx), center(decide_hint)[1]), True
+                                return wide_point(BTN_MULTI_PICKUP, sw, sh, anchor="right"), True
+
+                            def _save_pickup_miss(its: list[OcrItem], reason: str) -> None:
+                                dbg = self.save_debug("multi_pickup_miss")
+                                ocr_dump = [
+                                    (round(it.x), round(it.y), round(it.w), round(it.h), it.text.strip())
+                                    for it in its[:24]
+                                    if it.text.strip()
+                                ]
+                                logger.warning(
+                                    "共同演出选曲 Pickup 未确认（%s，分辨率=%dx%d，诊断图=%s，OCR=%s）",
+                                    reason,
+                                    sw,
+                                    sh,
+                                    dbg or "无",
+                                    ocr_dump,
+                                )
+
+                            before_sig = _song_ocr_sig(items)
+                            before_frame = (
+                                self._frame.copy()
+                                if isinstance(self._frame, np.ndarray) and self._frame.size > 0
+                                else None
                             )
-                            self._sleep(0.45)
+                            pickup_pt, used_fallback = _resolve_pickup_pt(items)
+                            miss_diag_saved = False
+                            if used_fallback:
+                                _save_pickup_miss(items, "OCR未命中Pickup，走坐标兜底")
+                                miss_diag_saved = True
+                            self.tap(pickup_pt, "共同演出选曲·Pickup")
+                            for check_idx in range(3):
+                                self._sleep(0.4)
+                                scr_after, items_after = self.look()
+                                if scr_after is not Screen.MULTI_SONG_SELECT:
+                                    pending_look = (scr_after, items_after)
+                                    left_song_select = True
+                                    break
+                                items = items_after
+                                after_sig = _song_ocr_sig(items_after)
+                                ocr_changed = after_sig != before_sig
+                                visual_changed = False
+                                cur_frame = self._frame
+                                if (
+                                    not ocr_changed
+                                    and before_frame is not None
+                                    and isinstance(cur_frame, np.ndarray)
+                                    and cur_frame.shape == before_frame.shape
+                                ):
+                                    diff_val = float(cv2.absdiff(before_frame, cur_frame).mean())
+                                    visual_changed = diff_val >= 4.0
+                                if ocr_changed or visual_changed:
+                                    break
+                                rem_s = multi_remaining_seconds(items_after, cur_frame)
+                                if rem_s is not None and rem_s <= 4:
+                                    break
+                                if check_idx < 2:
+                                    if not miss_diag_saved:
+                                        _save_pickup_miss(items_after, f"点击后第{check_idx + 1}次复检无变化，补点重试")
+                                        miss_diag_saved = True
+                                    retry_pt, _ = _resolve_pickup_pt(items_after)
+                                    self.tap(retry_pt, "共同演出选曲·Pickup")
+                            if left_song_select:
+                                multi_picked = True
+                                picked_at = time.monotonic()
+                                continue
                         elif is_party:
                             # 组排模式关闭 Pickup 时：直接确认当前选中曲目
                             pass
@@ -1746,6 +1863,7 @@ class GameNavigator(DailyMixin):
                                 self._sleep(0.55)
                                 scr_after, items = self.look()
                                 if scr_after is not Screen.MULTI_SONG_SELECT:
+                                    pending_look = (scr_after, items)
                                     continue
                         decide = (
                             find(items, "决定", decide_roi)

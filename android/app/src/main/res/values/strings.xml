@@ -17,33 +17,49 @@
     <string name="btn_test_ocr">测一次识屏</string>
     <string name="label_difficulty">难度：</string>
     <string name="label_offset_ms">偏移(ms):</string>
+    <string name="label_vision_offset_ms">视觉偏移(ms):</string>
     <string name="label_note_speed">流速:</string>
     <string name="hint_offset_ms">偏移 (ms)</string>
     <string name="hint_note_speed">流速</string>
     <string name="btn_save_offset">存偏移</string>
     <string name="label_loop_mode">连打循环模式（每局结束后自动等待下一局）</string>
-    <string name="btn_start_floating">开启悬浮控制条</string>
-    <string name="btn_stop_all">停止</string>
+    <string name="label_standalone_no_life_guard">开启血条归零保护（No Life 守卫）</string>
+    <string name="btn_start_floating">开启 / 唤出悬浮控制台</string>
+    <string name="btn_stop_all">停止全部</string>
     <string name="label_logs">实时运行日志</string>
     <string name="btn_copy_logs">复制日志</string>
     <string name="btn_clear_logs">清空日志</string>
     <string name="log_placeholder">等待初始化…</string>
-    <string name="label_task_mode">任务模式：</string>
+    <string name="label_queue_section">多任务连续队列总览（与常驻悬浮窗实时同步）</string>
+    <string name="label_continue_on_error">队列单步异常时安全回主页并继续下一步</string>
+    <string name="label_task_mode">编辑模式参数：</string>
+    <string name="label_play_method">打歌方式：</string>
+    <string name="label_song_mode">选曲方式：</string>
+    <string name="hint_song_list">歌单列表（逗号分隔，仅 song_mode=list 生效）</string>
     <string name="label_target_score">目标分数：</string>
     <string name="hint_target_score">如 2963619（留空仅清体力）</string>
+    <string name="hint_target_score_only">必填，例如 2963619</string>
     <string name="label_clear_boost">清完体力即停</string>
     <string name="hint_farm_song">指定曲目（可选，留空保持当前曲）</string>
     <string name="label_farm_runs">最大局数：</string>
     <string name="hint_farm_runs">0 = 不限</string>
     <string name="label_lb_cost">能耗：</string>
+    <string name="label_lb_refill_zero_diamond">自动道具回体（仅用恢复饮料，绝不消耗红/蓝钻石）</string>
+    <string name="label_lb_refill_limit">回体次数上限：</string>
+    <string name="hint_lb_refill_limit">0 = 不限次数（仅用道具）</string>
+    <string name="label_target_event_pt">目标Pt：</string>
+    <string name="label_target_event_badges">目标徽章：</string>
+    <string name="label_multi_pickup">共同演出优先选择 Pickup 加成曲</string>
+    <string name="label_multi_reselect_leader">难度页重切领队（防领队加成失效 Bug）</string>
     <string name="label_aps_target">补标目标：</string>
-    <string name="label_aps_diffs">目标难度：</string>
+    <string name="label_aps_diffs">目标难度（可多选）：</string>
     <string name="hint_aps_diffs">如 expert 或 hard,expert</string>
     <string name="label_aps_retries">单曲重试上限：</string>
     <string name="label_aps_use_filter">开启游戏内「未达成筛选」加速</string>
     <string name="board_summary_empty">尚未导入面板方案（0 钻石安全红线已默认开启）</string>
     <string name="btn_open_board_webview">🌐 打开 holodori.best 一键抓方案</string>
     <string name="btn_import_board_clipboard">📋 从剪贴板导入 JSON</string>
+    <string name="label_board_fast_path">最短路径极速解锁（fast_path）</string>
     <string name="label_board_connect_cards">自动装备连结卡</string>
     <string name="label_board_skip_matched">余点与解锁一致时自动跳过成员</string>
     <string name="label_board_reconcile">全盘视觉扫描校对偏差（较慢）</string>
@@ -64,8 +80,16 @@
     <string name="label_daily_event">活动任务领取</string>
     <string name="label_daily_shop">商店每周免费礼包</string>
     <string name="label_daily_gifts">礼物收件箱领取</string>
-    <string name="label_multi_room_type">房间类型：</string>
-    <string name="label_multi_runs">目标局数：</string>
-    <string name="hint_multi_runs">0 = 清完体力或手动停</string>
-    <string name="label_multi_clear_boost">清完体力即停</string>
+    <string name="label_humanize_enabled">看谱拟人化随机偏移（仅偏孤立安全单键）</string>
+    <string name="label_humanize_count">数量:</string>
+    <string name="label_humanize_min_ms">最小ms:</string>
+    <string name="label_humanize_max_ms">最大ms:</string>
+    <string name="label_global_settings_section">全局打歌参数与任务推送通知</string>
+    <string name="label_notify_channel">推送渠道：</string>
+    <string name="hint_notify_target">推送目标 / 密钥（已遮罩防录屏，绝不输出日志）</string>
+    <string name="label_notify_events">推送事件：</string>
+    <string name="label_debug_section">调试诊断截图管理（外部目录自动保留最近 50 张）</string>
+    <string name="btn_refresh_debug">刷新</string>
+    <string name="btn_export_debug_album">📤 导出到相册 (Pictures/HoloAA_Debug)</string>
+    <string name="btn_clear_debug">🗑 清空截图</string>
 </resources>

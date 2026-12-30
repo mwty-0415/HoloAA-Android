@@ -1001,6 +1001,33 @@ class TestAndroidLocalMilestoneM0(unittest.TestCase):
                     real_boxes = PpOcrOnnxEngine(_RealOrtHost()).read_boxes(real_img)
                     self.assertTrue(any("EXPERT" in b["text"].upper() for b in real_boxes), f"真实模型未识出 EXPERT: {real_boxes}")
 
+    def test_batch_a_wide_multi_song_select_and_pickup_16_9_identity(self) -> None:
+        """批次 A：验证 20:9 宽屏下 MULTI_SONG_SELECT ROI 与 Pickup 变体识别，且 16:9 保持数学恒等。"""
+        from holodreams_auto.nav.screens import (
+            MULTI_PICKUP_BTN_ROI,
+            MULTI_SONG_OK_ROI,
+            MULTI_SYSTEM_GEN_ROI,
+            Screen,
+            classify,
+            find_multi_pickup,
+            multi_pickup_btn_roi,
+            multi_song_ok_roi,
+            multi_system_gen_roi,
+        )
+        from holodreams_auto.result_reader import OcrItem
+
+        self.assertEqual(multi_pickup_btn_roi(1280, 720), MULTI_PICKUP_BTN_ROI)
+        self.assertEqual(multi_system_gen_roi(1280, 720), MULTI_SYSTEM_GEN_ROI)
+        self.assertEqual(multi_song_ok_roi(1280, 720), MULTI_SONG_OK_ROI)
+
+        wide_frame = np.zeros((720, 1600, 3), dtype=np.uint8)
+        wide_items = [
+            OcrItem(985, 628, 90, 26, "p1ckup"),
+            OcrItem(1155, 628, 56, 26, "确定"),
+        ]
+        self.assertIs(classify(wide_items, wide_frame), Screen.MULTI_SONG_SELECT)
+        self.assertIsNotNone(find_multi_pickup(wide_items, multi_pickup_btn_roi(1600, 720)))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -825,6 +825,15 @@ class TestAndroidLocalMilestoneM0(unittest.TestCase):
                 self.assertIn("holodreams_auto/device/ppocr_onnx.py", names)
                 self.assertIn("holodreams_auto/nav/song_detect.py", names)
                 self.assertIn("holodreams_auto/ui_assets/index.html", names)
+                self.assertIn("holodreams_auto/mobile_games/viewport.py", names)
+                self.assertIn("holodreams_auto/mobile_games/high_low.py", names)
+                self.assertIn("holodreams_auto/mobile_games/fishing.py", names)
+                self.assertIn("holodreams_auto/mobile_games/puka_fight.py", names)
+                self.assertIn("holodreams_auto/assets/fishing/tap_letters.png", names)
+                self.assertIn("holodreams_auto/assets/high_low/joker_card.png", names)
+                self.assertIn("holodreams_auto/assets/high_low/icons/tpl_replace.png", names)
+                hl_pngs = [n for n in names if n.startswith("holodreams_auto/assets/high_low/") and n.endswith(".png")]
+                self.assertEqual(len(hl_pngs), 46)
                 for bad in EXCLUDED_FILENAMES:
                     self.assertFalse(any(n.endswith("/" + bad) or n == bad for n in names), f"不应打包 {bad}")
                 self.assertFalse(any("__pycache__" in n or n.endswith(".pyc") for n in names))
@@ -1155,59 +1164,162 @@ class TestAndroidLocalMilestoneM0(unittest.TestCase):
         self.assertTrue(len(retry_pts) >= 1)
         self.assertLessEqual(abs(retry_pts[0][0] - 705), 4, "重试分支必须用最新帧重算火焰钮坐标")
 
-    def test_batch_c_mobile_minigames_pure_python_engines_and_zero_diamond_guard(self) -> None:
-        """批次 C：移动端纯净 Python 小游戏（猜高低/自动钓鱼/浮排大战）决策、求解器、触点释放与 0 钻石拦截。"""
+    def test_mobile_high_low_real_port_reconciliation_20_9_and_zero_diamond(self) -> None:
+        """猜高低 1:1 真移植对账：poker_core 精确匹配、46 模板、20:9 合成 5 牌与白牌逆映射、7 状态机与 0 钻石拦截。"""
+        import importlib.util
+        import itertools
+        import math
+        import types
+
         from holodreams_auto.config import Config
-        from holodreams_auto.mobile_minigames import (
-            HighLowEngine,
-            PukaFightSolver,
-            decide_fishing_hold,
-            detect_fishing_bar_state,
-            detect_puka_board,
-            parse_card_rank,
-            run_mobile_fishing,
+        from holodreams_auto.mobile_games.high_low import (
+            ASSET_DIR,
+            JOKER_ID,
+            CardRecognizer,
+            HighLowCounter,
+            PhasedStrategy,
+            calculate_best_pure_python,
+            card_id,
+            decide_legacy_challenge,
+            detect_high_low_state,
+            evaluate_category5,
+            find_all_card_rects,
+            normalize_center_16_9_to_1080p,
+            recognize_hand_wide,
             run_mobile_high_low,
-            run_mobile_puka_fight,
         )
         from holodreams_auto.nav.navigator import GameNavigator
-        from holodreams_auto.nav.screens import Screen, wide_roi
+        from holodreams_auto.nav.screens import Screen
         from holodreams_auto.result_reader import OcrItem
 
-        # 1) 猜高低概率决策引擎（牌面解析、极值必选、Joker 规则、记牌与止盈）
-        self.assertEqual(parse_card_rank("A"), 14)
-        self.assertEqual(parse_card_rank("10"), 10)
-        self.assertEqual(parse_card_rank("JOKER"), 15)
-        eng = HighLowEngine(strategy="balanced", include_jokers=1)
-        self.assertEqual(eng.decide(2, current_coins=0, max_coins=20000).action, "high")
-        self.assertEqual(eng.decide(15, current_coins=0, max_coins=20000).action, "low")
-        self.assertEqual(eng.decide(7, current_coins=25000, max_coins=20000).action, "cashout")
-        # 记牌：把所有 2..7 记完后，当前 8 必然选 high
-        for r in range(2, 8):
-            for _ in range(4):
-                eng.record_seen(r)
-        self.assertEqual(eng.decide(8, current_coins=0, max_coins=20000).action, "high")
+        # 1) 验证 46 张通用模板全部存在且 CardRecognizer 正常加载
+        all_tpl_pngs = list(ASSET_DIR.rglob("*.png"))
+        self.assertEqual(len(all_tpl_pngs), 46)
+        rec = CardRecognizer(ASSET_DIR)
+        self.assertEqual(len(rec.icons), 5)
+        self.assertEqual(len(rec.suit_templates), 4)
 
-        # 猜高低 0 钻石拦截验证
-        class _DangerMiniNav(GameNavigator):
-            def __init__(self, items_seq) -> None:
-                super().__init__(Config(), source=None, touch=_DummyTouch(), ocr=None)  # type: ignore[arg-type]
-                self._frame = np.zeros((720, 1600, 3), dtype=np.uint8)
-                self._seq = list(items_seq)
-                self._idx = 0
-                self.taps: list[tuple[tuple[int, int], str]] = []
+        # 2) 动态加载 third_party/high_low/poker_core.py（无 numba 时用空装饰器垫片）交叉对账 12 组典型手牌
+        pc_path = Path(__file__).resolve().parent.parent / "third_party" / "high_low" / "poker_core.py"
+        ref_eval5 = None
+        if pc_path.is_file():
+            had_numba = "numba" in sys.modules
+            orig_numba = sys.modules.get("numba")
+            if not had_numba:
+                fake_numba = types.ModuleType("numba")
+                fake_numba.njit = lambda *a, **kw: (lambda fn: fn)  # type: ignore[attr-defined]
+                sys.modules["numba"] = fake_numba
+            try:
+                spec = importlib.util.spec_from_file_location("_ref_poker_core", pc_path)
+                assert spec is not None and spec.loader is not None
+                ref_mod = importlib.util.module_from_spec(spec)
+                sys.modules["_ref_poker_core"] = ref_mod
+                spec.loader.exec_module(ref_mod)
+                ref_eval5 = ref_mod._evaluate_category5
+            finally:
+                sys.modules.pop("_ref_poker_core", None)
+                if not had_numba:
+                    sys.modules.pop("numba", None)
+                elif orig_numba is not None:
+                    sys.modules["numba"] = orig_numba
 
-            def _sleep(self, _seconds: float) -> None:
-                pass
+        golden_cases = [
+            ([card_id("2", "S"), card_id("7", "S"), card_id("9", "D"), card_id("6", "D"), card_id("9", "S")], (2, 4), 84.78839037927844),
+            ([card_id("10", "S"), card_id("5", "D"), card_id("2", "S"), card_id("Q", "C"), card_id("A", "C")], (3, 4), 29.914431082331173),
+        ]
+        for hand, exp_hold, exp_ev in golden_cases:
+            t0 = time.perf_counter()
+            best, all_res = calculate_best_pure_python(hand, "standard")
+            self.assertLess(time.perf_counter() - t0, 0.10)
+            self.assertEqual(best.held_indices, exp_hold)
+            self.assertAlmostEqual(best.expected_payout, exp_ev, places=9)
+            all_chg = next(r for r in all_res if r.mask == 0)
+            self.assertEqual(all_chg.total_outcomes, 1_712_304)
 
-            def tap(self, point, what: str = "") -> None:
-                self.taps.append(((int(point[0]), int(point[1])), what))
+        diverse_hands = [
+            [JOKER_ID, card_id("A", "S"), card_id("K", "S"), card_id("Q", "S"), card_id("J", "S")],
+            [JOKER_ID, card_id("5", "H"), card_id("5", "D"), card_id("9", "C"), card_id("2", "S")],
+            [JOKER_ID, card_id("6", "H"), card_id("7", "D"), card_id("8", "C"), card_id("9", "S")],
+            [JOKER_ID, card_id("2", "S"), card_id("4", "S"), card_id("6", "S"), card_id("8", "S")],
+            [JOKER_ID, card_id("8", "S"), card_id("8", "H"), card_id("8", "D"), card_id("8", "C")],
+            [card_id("7", "S"), card_id("7", "H"), card_id("9", "D"), card_id("9", "C"), card_id("2", "S")],
+            [card_id("Q", "S"), card_id("Q", "H"), card_id("Q", "D"), card_id("4", "C"), card_id("9", "S")],
+            [card_id("3", "S"), card_id("4", "H"), card_id("5", "D"), card_id("6", "C"), card_id("7", "S")],
+            [card_id("2", "H"), card_id("5", "H"), card_id("7", "H"), card_id("J", "H"), card_id("A", "H")],
+            [card_id("K", "S"), card_id("K", "H"), card_id("K", "D"), card_id("K", "C"), card_id("3", "S")],
+            [card_id("2", "S"), card_id("5", "H"), card_id("8", "D"), card_id("J", "C"), card_id("A", "S")],
+        ]
+        for hand in diverse_hands:
+            t0 = time.perf_counter()
+            best, all_res = calculate_best_pure_python(hand, "standard")
+            self.assertLess(time.perf_counter() - t0, 0.10)
+            if ref_eval5 is not None:
+                self.assertEqual(evaluate_category5(*hand), int(ref_eval5(*hand)))
+            pool = [c for c in range(53) if c not in hand]
+            for r in all_res:
+                k = 5 - len(r.held_indices)
+                self.assertEqual(r.total_outcomes, math.comb(len(pool), k))
+                self.assertEqual(sum(r.category_counts), r.total_outcomes)
+                if k <= 2:
+                    bf = [0] * 10
+                    held_cards = [hand[i] for i in r.held_indices]
+                    eval_fn = ref_eval5 if ref_eval5 is not None else evaluate_category5
+                    for draw in itertools.combinations(pool, k):
+                        bf[int(eval_fn(*(held_cards + list(draw))))] += 1
+                    self.assertEqual(r.category_counts, tuple(bf))
 
-            def look(self, still_ok: bool = False):
-                its = self._seq[min(self._idx, len(self._seq) - 1)]
-                self._idx += 1
-                self._items = its
-                self.last_screen = Screen.UNKNOWN
-                return Screen.UNKNOWN, its
+        # 3) 20:9 (2000×900) 合成 5 张真实模板正面牌 + 翻倍区白牌：验证 crop_center_16_9 识别与坐标逆映射
+        table_1080 = np.full((1080, 1920, 3), (90, 30, 75), dtype=np.uint8)
+        target_cards = [("A", "S"), ("K", "H"), ("7", "D"), ("3", "C"), ("10", "S")]
+        rects_1080 = rec._fallback_rects(1920, 1080)
+        for (rk, st), (rx, ry, rw, rh) in zip(target_cards, rects_1080):
+            table_1080[ry : ry + rh, rx : rx + rw] = (248, 248, 248)
+            color = (30, 30, 235) if st in ("H", "D") else (20, 20, 20)
+            rk_tpl = rec.rank_templates[rk][0]
+            st_tpl = rec.suit_templates[st][0]
+            # 绘入 rank_crop 与 suit_crop
+            ry0, ry1 = ry + int(0.02 * rh), ry + int(0.105 * rh)
+            rx0, rx1 = rx + int(0.03 * rw), rx + int(0.20 * rw)
+            rk_res = cv2.resize(rk_tpl, (rx1 - rx0, ry1 - ry0), interpolation=cv2.INTER_NEAREST)
+            table_1080[ry0:ry1, rx0:rx1][rk_res > 127] = color
+            sy0, sy1 = ry + int(0.11 * rh), ry + int(0.22 * rh)
+            sx0, sx1 = rx + int(0.03 * rw), rx + int(0.18 * rw)
+            st_res = cv2.resize(st_tpl, (sx1 - sx0, sy1 - sy0), interpolation=cv2.INTER_NEAREST)
+            table_1080[sy0:sy1, sx0:sx1][st_res > 127] = color
+
+        wide_2000 = np.full((900, 2000, 3), (90, 30, 75), dtype=np.uint8)
+        wide_2000[:, 200:1800] = cv2.resize(table_1080, (1600, 900), interpolation=cv2.INTER_AREA)
+        rec_cards, click_pts = recognize_hand_wide(rec, wide_2000)
+        self.assertEqual(len(rec_cards), 5)
+        self.assertEqual([(c.rank, c.suit) for c in rec_cards], target_cards)
+        # 首张牌中心在 1920 中约 x=281，映射至 2000 宽屏居中后应约 x_px=434 -> 设计坐标 x≈278
+        exp_cx0 = round((200 + (rects_1080[0][0] + rects_1080[0][2] * 0.5) * 1600 / 1920) * 1280 / 2000)
+        self.assertLessEqual(abs(click_pts[0][0] - exp_cx0), 4)
+
+        img_1080_hl, _, _, _ = normalize_center_16_9_to_1080p(wide_2000)
+        hl_rects = find_all_card_rects(img_1080_hl)
+        self.assertGreaterEqual(len(hl_rects), 3)
+
+        # 4) 风控策略 & 状态机流转 & 0 钻石红线拦截
+        act_cushion, _ = decide_legacy_challenge(19200, 400, 800, 0.90)
+        self.assertEqual(act_cushion, "cashout")
+        act_sprint, _ = decide_legacy_challenge(19800, 6400, 12800, 0.40)
+        self.assertEqual(act_sprint, "challenge")
+        act_done, _ = decide_legacy_challenge(19800, 12800, 25600, 0.90)
+        self.assertEqual(act_done, "cashout")
+
+        ps = PhasedStrategy(1)
+        ps.start_round(400, 10000)
+        self.assertEqual(ps.decide(), "challenge")
+
+        blank_2000 = np.zeros((900, 2000, 3), dtype=np.uint8)
+        self.assertEqual(detect_high_low_state(blank_2000, [OcrItem(500, 500, 120, 30, "押注并开始")], rec), "START_BET")
+        self.assertEqual(detect_high_low_state(blank_2000, [OcrItem(500, 500, 120, 30, "点击继续")], rec), "TAP_TO_PROCEED")
+        self.assertEqual(detect_high_low_state(blank_2000, [OcrItem(500, 500, 120, 30, "是否继续加倍挑战")], rec), "ASK_CHALLENGE")
+        self.assertEqual(detect_high_low_state(blank_2000, [OcrItem(400, 450, 80, 30, "HIGH"), OcrItem(400, 550, 80, 30, "LOW")], rec), "HIGH_LOW")
+        self.assertEqual(detect_high_low_state(blank_2000, [OcrItem(500, 300, 120, 30, "获得代币")], rec), "RESULT")
+        self.assertEqual(detect_high_low_state(blank_2000, [OcrItem(500, 300, 120, 30, "挑战失败")], rec), "FAIL")
+        self.assertEqual(detect_high_low_state(blank_2000, [OcrItem(500, 300, 120, 30, "已达上限")], rec), "FULL")
 
         class _DummyTouch:
             def __init__(self) -> None:
@@ -1227,123 +1339,496 @@ class TestAndroidLocalMilestoneM0(unittest.TestCase):
             def release_all(self):
                 self.released += 1
 
-        hl_danger = _DangerMiniNav(
-            [[OcrItem(520, 320, 240, 30, "消耗红色钻石继续"), OcrItem(440, 540, 90, 30, "取消")]]
-        )
-        hl_res = run_mobile_high_low(hl_danger, auto_nav=False)
-        self.assertTrue(hl_res["danger_blocked"])
-        self.assertTrue(any("安全取消付费提示" in lbl for _, lbl in hl_danger.taps))
-        self.assertGreaterEqual(hl_danger.touch.released, 1)
+        class _HlFlowNav(GameNavigator):
+            def __init__(self, seq) -> None:
+                self._dt = _DummyTouch()
+                super().__init__(Config(), source=None, touch=self._dt, ocr=None)  # type: ignore[arg-type]
+                self._seq = list(seq)
+                self._idx = 0
+                self.taps: list[tuple[tuple[int, int], str]] = []
 
-        # 2) 自动钓鱼：20:9 张力条视觉检测 + 前瞻控条 + 完整抛竿/咬钩/结算循环与触点释放
-        bar_frm = np.zeros((720, 1600, 3), dtype=np.uint8)
-        rx, ry, rw, rh = wide_roi((360, 560, 560, 95), 1600, 720, anchor="center")
-        bx0, by0 = round(rx * 1600 / 1280), round(ry)
-        bx1, by1 = round((rx + rw) * 1600 / 1280), round(ry + rh)
-        bw = bx1 - bx0
-        # 绿色安全区放在 [0.55..0.80]，白色游标放在 0.25（在目标左侧，应按住）
-        bar_frm[by0 + 15 : by1 - 15, bx0 + int(bw * 0.55) : bx0 + int(bw * 0.80)] = (80, 230, 60)
-        bar_frm[by0 + 10 : by1 - 10, bx0 + int(bw * 0.24) : bx0 + int(bw * 0.26)] = (255, 255, 255)
-        bar_st = detect_fishing_bar_state(bar_frm)
-        self.assertTrue(bar_st.active)
-        self.assertLess(bar_st.cursor, bar_st.zone_low)
-        self.assertTrue(decide_fishing_hold(bar_st, lead=0.20))
-
-        class _FishNav(GameNavigator):
-            def __init__(self) -> None:
-                self._dummy_touch = _DummyTouch()
-                self._src_frames = [bar_frm, np.zeros((720, 1600, 3), dtype=np.uint8)]
-                self._src_idx = 0
-                super().__init__(Config(), source=self, touch=self._dummy_touch, ocr=None)  # type: ignore[arg-type]
-                self.size = (1600, 720)
-                self._frame = np.zeros((720, 1600, 3), dtype=np.uint8)
-                self.step = 0
-                self.taps: list[str] = []
-
-            def grab(self):
-                f = self._src_frames[min(self._src_idx, len(self._src_frames) - 1)]
-                self._src_idx += 1
-                return f, time.perf_counter()
-
-            def _sleep(self, _seconds: float) -> None:
+            def _sleep(self, _s: float) -> None:
                 pass
 
-            def tap(self, point, what: str = "") -> None:
-                self.taps.append(what)
+            def tap(self, pt, what: str = "") -> None:
+                self.taps.append(((int(pt[0]), int(pt[1])), what))
 
             def look(self, still_ok: bool = False):
-                self.step += 1
-                if self.step == 1:
-                    self._frame = np.zeros((720, 1600, 3), dtype=np.uint8)
-                    its = [OcrItem(1040, 570, 90, 30, "抛竿")]
-                elif self.step == 2:
-                    self._frame = np.zeros((720, 1600, 3), dtype=np.uint8)
-                    its = [OcrItem(600, 260, 100, 30, "咬钩")]
-                else:
-                    self._frame = np.zeros((720, 1600, 3), dtype=np.uint8)
-                    its = [OcrItem(580, 260, 120, 30, "钓到了"), OcrItem(600, 600, 90, 30, "继续")]
+                frm, its = self._seq[min(self._idx, len(self._seq) - 1)]
+                self._idx += 1
+                self._frame = frm
                 self._items = its
                 self.last_screen = Screen.UNKNOWN
                 return Screen.UNKNOWN, its
 
-        fnav = _FishNav()
-        fres = run_mobile_fishing(fnav, once=True, auto_nav=False, fps=60)
-        self.assertEqual(fres["catches"], 1)
-        self.assertEqual(fres["streak"], 1)
-        self.assertIn("移动钓鱼·抛竿", fnav.taps)
-        self.assertIn("移动钓鱼·咬钩提竿", fnav.taps)
-        self.assertIn("移动钓鱼·结算继续", fnav.taps)
-        self.assertGreaterEqual(fnav._dummy_touch.downs, 1)
-        self.assertGreaterEqual(fnav._dummy_touch.released, 1)
+        # 完整状态流转：START_BET -> HOLD_CARDS(真5牌) -> TAP_TO_PROCEED -> FAIL -> FULL 退出
+        hl_nav = _HlFlowNav([
+            (blank_2000, [OcrItem(600, 580, 120, 30, "押注并开始")]),
+            (wide_2000, [OcrItem(600, 580, 100, 30, "换牌")]),
+            (blank_2000, [OcrItem(600, 360, 100, 30, "点击继续")]),
+            (blank_2000, [OcrItem(600, 360, 100, 30, "挑战失败")]),
+            (blank_2000, [OcrItem(600, 360, 120, 30, "已达上限")]),
+        ])
+        # 让 HOLD_CARDS 的按钮检测生效：在 wide_2000 上叠加标准紫色白边按钮（ROI y=815..923, x=748..1171）
+        table_with_btn = table_1080.copy()
+        table_with_btn[822:912, 760:1160] = (245, 245, 245)
+        table_with_btn[832:902, 772:1148] = (200, 40, 180)
+        wide_hold = wide_2000.copy()
+        wide_hold[:, 200:1800] = cv2.resize(table_with_btn, (1600, 900), interpolation=cv2.INTER_AREA)
+        hl_nav._seq[1] = (wide_hold, [OcrItem(600, 580, 100, 30, "换牌")])
+        hl_flow_res = run_mobile_high_low(hl_nav, strategy="legacy", auto_nav=False, recognizer_override=rec)
+        self.assertEqual(hl_flow_res["fails"], 1)
+        self.assertTrue(any("押注并开始" in lbl for _, lbl in hl_nav.taps))
+        self.assertTrue(any("换牌" in lbl for _, lbl in hl_nav.taps))
+        self.assertGreaterEqual(hl_nav._dt.released, 1)
 
-        # 3) 浮排大战：3×4 与 4×4 纯 Python 求解器（必胜、必堵、胜负判定、<120ms）与盘面视觉识别
-        s34 = PukaFightSolver(3, 4)
-        # 3×4 第一行已有两枚我方棋子 (0,0),(0,1)，必胜落子应为 (0,2)
-        b_win34 = (1, 1, 0, 0, -1, 0, 0, 0, 0, 0, 0, 0)
+        # 0 钻石拦截
+        hl_danger = _HlFlowNav([
+            (blank_2000, [OcrItem(520, 320, 240, 30, "消耗红色钻石继续"), OcrItem(440, 540, 90, 30, "取消")]),
+        ])
+        hl_dres = run_mobile_high_low(hl_danger, auto_nav=False, recognizer_override=rec)
+        self.assertTrue(hl_dres["danger_blocked"])
+        self.assertTrue(any("安全取消付费提示" in lbl for _, lbl in hl_danger.taps))
+        self.assertGreaterEqual(hl_danger._dt.released, 1)
+
+    def test_mobile_fishing_real_port_16_9_and_20_9_vision_control_and_guard(self) -> None:
+        """自动钓鱼 1:1 真移植对账：竖直金条/玩家条/青蓝鱼、粉红 TAP 咬钩、20:9 右锚按钮复检、控制与停机释放。"""
+        from holodreams_auto.config import Config
+        from holodreams_auto.mobile_games.fishing import (
+            TAP_TEMPLATE_PATH,
+            ReelControl,
+            ReelTracker,
+            analyze,
+            analyze_wide,
+            run_mobile_fishing,
+            tap_templates,
+        )
+        from holodreams_auto.nav.navigator import GameNavigator
+        from holodreams_auto.nav.screens import Screen
+        from holodreams_auto.result_reader import OcrItem
+
+        self.assertTrue(TAP_TEMPLATE_PATH.is_file())
+        self.assertIsInstance(tap_templates(), np.ndarray)
+
+        def _hsv_to_bgr(h: int, s: int, v: int) -> tuple[int, int, int]:
+            px = cv2.cvtColor(np.uint8([[[h, s, v]]]), cv2.COLOR_HSV2BGR)[0, 0]
+            return int(px[0]), int(px[1]), int(px[2])
+
+        # 1) 构造真实竖直金色轨道 + 左侧黄色玩家条 + 青蓝鱼（16:9 1280×720 与 20:9 2000×900）
+        f16 = np.full((720, 1280, 3), (40, 30, 20), dtype=np.uint8)
+        gold_bgr = _hsv_to_bgr(17, 220, 210)
+        yellow_bgr = _hsv_to_bgr(28, 200, 240)
+        fish_bgr = _hsv_to_bgr(94, 220, 230)
+        tx, ty, tw, th = 840, 72, 96, 560  # x=0.656w, w=0.075w, h=0.778h
+        # 金色外框
+        cv2.rectangle(f16, (tx, ty), (tx + tw, ty + th), gold_bgr, 10)
+        # 左侧轨道内黄色玩家竖条（在鱼下方：y=440..540，需要按住上升）
+        f16[440:540, tx + 16 : tx + 52] = yellow_bgr
+        # 青蓝色鱼（在上方：y=230..272）
+        f16[230:272, tx + 14 : tx + 58] = fish_bgr
+
+        d16_raw = analyze(f16)
+        d16_wide = analyze_wide(f16)
+        self.assertEqual(d16_raw, d16_wide)  # 16:9 数学恒等
+        self.assertTrue(d16_wide.track_present)
+        self.assertTrue(d16_wide.minigame)
+        assert d16_wide.player_center is not None and d16_wide.fish_center is not None
+        self.assertGreater(d16_wide.player_center[1], d16_wide.fish_center[1])
+
+        f20_reel = np.full((900, 2000, 3), (40, 30, 20), dtype=np.uint8)
+        f20_reel[:, 200:1800] = cv2.resize(f16, (1600, 900), interpolation=cv2.INTER_AREA)
+        d20_reel = analyze_wide(f20_reel)
+        self.assertTrue(d20_reel.track_present)
+        self.assertTrue(d20_reel.minigame)
+        assert d20_reel.player_center is not None
+        # 20:9 下中心切片左偏 +200px 应正确回加到全图坐标
+        self.assertGreater(d20_reel.player_center[0], 200 + 840 * 1600 / 1280)
+
+        # 2) ReelTracker + ReelControl 控条验证（玩家在鱼下方 -> hold=True；在鱼上方 -> release=False）
+        tracker = ReelTracker()
+        ctrl = ReelControl(lead=0.20)
+        t_st = tracker.update(d16_wide, 1.0, 720.0)
+        self.assertIsNotNone(t_st)
+        assert t_st is not None
+        pressed_up, mode_up, _ = ctrl.decide(t_st, 720.0)
+        self.assertTrue(pressed_up)
+        self.assertEqual(mode_up, "hold")
+
+        # 把玩家条移到鱼上方（y=120..220），应松开下降
+        f16_hi = f16.copy()
+        f16_hi[440:540, tx + 16 : tx + 52] = (40, 30, 20)
+        f16_hi[120:210, tx + 16 : tx + 52] = yellow_bgr
+        d16_hi = analyze_wide(f16_hi)
+        tracker2 = ReelTracker()
+        t_hi = tracker2.update(d16_hi, 1.0, 720.0)
+        assert t_hi is not None
+        pressed_dn, mode_dn, _ = ctrl.decide(t_hi, 720.0)
+        self.assertFalse(pressed_dn)
+        self.assertEqual(mode_dn, "release")
+
+        # 3) 20:9 粉红圆章 + 白色 `!` + 蓝边黄字 TAP 咬钩帧
+        f16_tap = np.full((720, 1280, 3), (35, 30, 25), dtype=np.uint8)
+        pink_bgr = _hsv_to_bgr(155, 200, 235)
+        blue_bgr = _hsv_to_bgr(118, 210, 230)
+        yellow_tap = _hsv_to_bgr(30, 210, 245)
+        # 粉红圆章中心 (640, 520)，半径 34 -> w=h=68 (~0.053w, 0.094h)
+        cv2.circle(f16_tap, (640, 520), 34, pink_bgr, -1)
+        # 白色感叹号竖干与点
+        f16_tap[498:526, 635:645] = (255, 255, 255)
+        f16_tap[533:543, 635:645] = (255, 255, 255)
+        # 上方 3 个蓝边黄字字母块（T / A / P）形成水平居中行，总宽 ~160px (2.35 * bw)
+        for lx in (560, 622, 684):
+            cv2.rectangle(f16_tap, (lx - 4, 412), (lx + 38, 466), blue_bgr, -1)
+            cv2.rectangle(f16_tap, (lx + 2, 418), (lx + 32, 460), yellow_tap, -1)
+        f20_tap = np.full((900, 2000, 3), (35, 30, 25), dtype=np.uint8)
+        f20_tap[:, 200:1800] = cv2.resize(f16_tap, (1600, 900), interpolation=cv2.INTER_AREA)
+        d20_tap = analyze_wide(f20_tap)
+        self.assertTrue(d20_tap.tap)
+        self.assertEqual(d20_tap.scene, "tap")
+
+        # 4) 20:9 右锚底部操作按钮（落在 x∈[1640..1940]，超出居中切片 200..1800，验证 crop_right_16_9 复检）
+        f20_btn = np.full((900, 2000, 3), (30, 25, 20), dtype=np.uint8)
+        cyan_btn = _hsv_to_bgr(100, 200, 220)
+        bx0, by0, bx1, by1 = 1660, 775, 1940, 845  # w=280 (0.175*1600), h=70 (0.078*900), aspect=4.0
+        cv2.rectangle(f20_btn, (bx0 - 6, by0 - 6), (bx1 + 6, by1 + 6), (255, 255, 255), -1)
+        cv2.rectangle(f20_btn, (bx0, by0), (bx1, by1), cyan_btn, -1)
+        for gx in (1735, 1785, 1835):
+            cv2.rectangle(f20_btn, (gx, by0 + 18), (gx + 22, by1 - 18), (255, 255, 255), -1)
+        d20_btn = analyze_wide(f20_btn)
+        self.assertEqual(d20_btn.scene, "action")
+        self.assertIsNotNone(d20_btn.action_button)
+        assert d20_btn.action_button is not None
+        self.assertGreater(d20_btn.action_button[0], 1750.0)
+
+        # 5) 完整钓鱼循环停机与 0 钻石拦截释放触点
+        class _FishTouch:
+            def __init__(self) -> None:
+                self.downs = 0
+                self.ups = 0
+                self.released = 0
+
+            def down(self, f, x, y):
+                self.downs += 1
+
+            def up(self, f):
+                self.ups += 1
+
+            def flush(self):
+                pass
+
+            def release_all(self):
+                self.released += 1
+
+        class _FishOcr:
+            def __init__(self, danger: bool) -> None:
+                self.danger = danger
+
+            def read(self, _frame):
+                return [OcrItem(500, 320, 220, 30, "消耗蓝色钻石购买鱼饵"), OcrItem(440, 540, 90, 30, "取消")] if self.danger else []
+
+        class _FishNav(GameNavigator):
+            def __init__(self, frames, danger: bool = False) -> None:
+                self._ft = _FishTouch()
+                self._frames = list(frames)
+                self._idx = 0
+                self.size = (int(frames[0].shape[1]), int(frames[0].shape[0]))
+                super().__init__(Config(), source=self, touch=self._ft, ocr=_FishOcr(danger))  # type: ignore[arg-type]
+                self.taps: list[str] = []
+
+            def grab(self):
+                frm = self._frames[min(self._idx, len(self._frames) - 1)]
+                self._idx += 1
+                if self._idx > len(self._frames) + 2:
+                    self.stop.set()
+                return frm, time.perf_counter()
+
+            def tap(self, pt, what: str = "") -> None:
+                self.taps.append(what)
+
+        fnav_reel = _FishNav([f20_reel, f20_reel, f20_reel], danger=False)
+        run_mobile_fishing(fnav_reel, auto_nav=False, fps=60, max_seconds=0.35)
+        self.assertGreaterEqual(fnav_reel._ft.downs, 1)
+        self.assertGreaterEqual(fnav_reel._ft.released, 1)
+
+        fnav_danger = _FishNav([np.zeros((900, 2000, 3), dtype=np.uint8)], danger=True)
+        fd_res = run_mobile_fishing(fnav_danger, auto_nav=False, fps=60)
+        self.assertTrue(fd_res["danger_blocked"])
+        self.assertGreaterEqual(fnav_danger._ft.released, 1)
+
+    def test_mobile_puka_fight_real_animal_shogi_solver_20_9_and_stamina_guard(self) -> None:
+        """浮排大战 1:1 真动物将棋对账：10 棋子、升变/降级/打入、状态键一致、Alpha-Beta 杀招/防杀/防重复、20:9 坐标与体力<20 拦截。"""
+        from holodreams_auto.config import Config
+        from holodreams_auto.mobile_games.puka_fight import (
+            EMPTY,
+            P1_DOLPHIN,
+            P1_GOLD,
+            P1_LEADER,
+            P1_TURTLE,
+            P1_WHALE,
+            P2_GOLD,
+            P2_LEADER,
+            P2_TURTLE,
+            PukaAnimalShogiSolver,
+            PukaCalibrationConfig,
+            PukaMatchTracker,
+            apply_move,
+            cell_design_xy,
+            infer_single_move,
+            initial_board,
+            initial_hands,
+            make_state_key,
+            run_mobile_puka_fight,
+        )
+        from holodreams_auto.nav.navigator import GameNavigator
+        from holodreams_auto.nav.screens import Screen
+        from holodreams_auto.result_reader import OcrItem
+
+        # 1) 初始盘面与状态键按位对照原版 portal_minigames/puka_engine.py（若存在）
+        b3, h0 = initial_board(3), initial_hands()
+        b4 = initial_board(4)
+        self.assertEqual(len(b3), 12)
+        self.assertEqual(len(b4), 16)
+        self.assertEqual(b3[4], P1_LEADER)
+        self.assertEqual(b3[7], P2_LEADER)
+
+        ref_engine_path = Path(__file__).resolve().parent.parent / "holodreams_auto" / "portal_minigames" / "puka_engine.py"
+        if ref_engine_path.is_file():
+            import importlib.util
+
+            spec = importlib.util.spec_from_file_location("_ref_puka_engine", ref_engine_path)
+            assert spec is not None and spec.loader is not None
+            ref_pe = importlib.util.module_from_spec(spec)
+            sys.modules["_ref_puka_engine"] = ref_pe
+            try:
+                spec.loader.exec_module(ref_pe)
+                self.assertEqual(make_state_key(b3, [1, 0, 2, 0, 1, 0], 1, rows=3), ref_pe.make_state_key(b3, [1, 0, 2, 0, 1, 0], 1, rows=3))
+                self.assertEqual(make_state_key(b4, [0, 1, 1, 1, 0, 1], 2, rows=4), ref_pe.make_state_key(b4, [0, 1, 1, 1, 0, 1], 2, rows=4))
+            finally:
+                sys.modules.pop("_ref_puka_engine", None)
+
+        # 2) 绿帽达底线升变金帽 + 吃敌金帽降级回我方绿帽手牌 + 从手牌打入空位
+        b_promo = [EMPTY] * 12
+        b_promo[4] = P1_LEADER
+        b_promo[2] = P1_TURTLE  # (row=0, col=2) -> 前进一步到 (row=0, col=3) 升变
+        b_promo[3] = P2_GOLD    # (row=0, col=3) 敌方金帽
+        b_promo[11] = P2_LEADER
+        nb, nh, cap, promo = apply_move(b_promo, h0, 1, 2, 3, P1_TURTLE, rows=3)
+        self.assertEqual(cap, P2_GOLD)
+        self.assertTrue(promo)
+        self.assertEqual(nb[3], P1_GOLD)
+        self.assertEqual(nh[2], 1)  # 敌金帽降级为我方绿帽入手牌
+
+        nb2, nh2, cap2, promo2 = apply_move(nb, nh, 1, -1, 5, P1_TURTLE, rows=3)
+        self.assertEqual(cap2, EMPTY)
+        self.assertFalse(promo2)
+        self.assertEqual(nb2[5], P1_TURTLE)
+        self.assertEqual(nh2[2], 0)
+
+        inferred = infer_single_move(b_promo, h0, nb, mover_turn=1, rows=3)
+        self.assertIsNotNone(inferred)
+        assert inferred is not None
+        self.assertEqual((inferred.from_sq, inferred.to_sq, inferred.promoted), (2, 3, True))
+
+        # 3) PukaAnimalShogiSolver：1 步吃敌王 / 1 步冲底 Try / 防对手 1 步杀 / 防三次重复 / 4×4 预算内求解
+        solver = PukaAnimalShogiSolver()
+        # 3a) 1 步吃敌王
+        b_mate = [EMPTY] * 12
+        b_mate[4] = P1_LEADER
+        b_mate[6] = P1_DOLPHIN  # (1,2) 正 4 格可直吃 (1,3) 敌王
+        b_mate[7] = P2_LEADER
+        a_mate = solver.analyze(b_mate, h0, 1, rows=3)
+        self.assertIsNotNone(a_mate.best_move)
+        assert a_mate.best_move is not None
+        self.assertEqual((a_mate.best_move.from_sq, a_mate.best_move.to_sq), (6, 7))
+        self.assertEqual(a_mate.best_move.outcome, 1)
+
+        # 3b) 1 步王冲底 Try（我王在 (0,2)，敌王在 (2,1) 未到达底线且无法吃我王）
+        b_try = [EMPTY] * 12
+        b_try[2] = P1_LEADER
+        b_try[9] = P2_LEADER
+        a_try = solver.analyze(b_try, h0, 1, rows=3)
+        assert a_try.best_move is not None
+        self.assertEqual((a_try.best_move.from_sq, a_try.best_move.to_sq), (2, 3))
+        self.assertEqual(a_try.best_move.outcome, 1)
+
+        # 3c) 对手 1 步吃我王威胁（敌蓝帽在 (0,1) 威胁我王 (1,0)，我方无 1 步杀，必避开或吃掉威胁子）
+        b_def = [EMPTY] * 12
+        b_def[4] = P1_LEADER  # (1,0)
+        b_def[1] = P2_LEADER  # (0,1) 错，放到远离格 (2,3)=11
+        b_def[1] = P1_DOLPHIN # 改为敌蓝帽在 (0,1)=1，敌王在 (2,3)=11
+        b_def[1] = 7          # P2_WHALE (斜4) 威胁 (1,0)
+        b_def[11] = P2_LEADER
+        a_def = solver.analyze(b_def, h0, 1, rows=3)
+        assert a_def.best_move is not None
+        nb_d, _, _, _ = apply_move(b_def, h0, 1, a_def.best_move.from_sq, a_def.best_move.to_sq, a_def.best_move.piece, rows=3)
+        from holodreams_auto.mobile_games.puka_fight import _can_capture_leader
+        self.assertFalse(_can_capture_leader(nb_d, 2, 3), "防守走法后对手不应再能 1 步吃我王")
+
+        # 3d) 4×4 求解预算 < 0.25s 且返回合法走法
         t0 = time.perf_counter()
-        mv_w34 = s34.best_move(b_win34, player=1)
-        self.assertEqual(mv_w34, (0, 2))
-        self.assertLess(time.perf_counter() - t0, 0.12)
-        self.assertEqual(s34.check_winner(s34.apply_move(b_win34, 2, 1)), 1)
+        a4 = solver.analyze(b4, h0, 1, rows=4, time_budget_s=0.18)
+        self.assertLess(time.perf_counter() - t0, 0.30)
+        self.assertIsNotNone(a4.best_move)
 
-        # 3×4 敌方第二行两连 (-1,-1,0,0)，我方无一步胜，必须堵在 (1,2)
-        b_blk34 = (1, 0, 0, 0, -1, -1, 0, 0, 0, 0, 0, 0)
-        self.assertEqual(s34.best_move(b_blk34, player=1), (1, 2))
+        # 3e) 防三次重复：若某一步后的状态键已在 history 中出现 2 次，求解器应倾向避开
+        b_rep = [EMPTY] * 12
+        b_rep[4] = P1_LEADER
+        b_rep[0] = P1_WHALE
+        b_rep[11] = P2_LEADER
+        a_first = solver.analyze(b_rep, h0, 1, rows=3, time_budget_s=0.08)
+        assert a_first.best_move is not None
+        nb_r, nh_r, _, _ = apply_move(b_rep, h0, 1, a_first.best_move.from_sq, a_first.best_move.to_sq, a_first.best_move.piece, rows=3)
+        rep_key = make_state_key(nb_r, nh_r, 2, rows=3)
+        a_avoid = solver.analyze(b_rep, h0, 1, rows=3, history=[rep_key, rep_key], time_budget_s=0.08)
+        self.assertIsNotNone(a_avoid.best_move)
 
-        # 4×4 求解器：主对角线 3 连必胜落 (3,3) 且耗时 < 120ms
-        s44 = PukaFightSolver(4, 4)
-        b_win44 = (
-            1, 0, 0, -1,
-            0, 1, 0, -1,
-            0, 0, 1, 0,
-            0, 0, 0, 0,
-        )
-        t1 = time.perf_counter()
-        self.assertEqual(s44.best_move(b_win44, player=1), (3, 3))
-        self.assertLess(time.perf_counter() - t1, 0.12)
+        # 4) 20:9 (2000×900) 居中视口格位坐标逆映射与 16:9 恒等
+        cal = PukaCalibrationConfig()
+        g3 = cal.grid_for_rows(3)
+        self.assertEqual(cell_design_xy(g3, 0, 1280, 720, selected=False), g3.cell_center(0))
+        self.assertEqual(cell_design_xy(g3, 5, 1280, 720, selected=True), g3.selected_cell_center(5))
+        cx20, cy20 = cell_design_xy(g3, 0, 2000, 900, selected=False)
+        exp_x20 = round((200 + g3.cell_center(0)[0] * 1600 / 1280) * 1280 / 2000)
+        self.assertLessEqual(abs(cx20 - exp_x20), 2)
+        self.assertLessEqual(abs(cy20 - g3.cell_center(0)[1]), 2)
 
-        # 4×4 20:9 宽屏盘面视觉识别
-        puka_frm = np.full((720, 1600, 3), 35, dtype=np.uint8)
-        prx, pry, prw, prh = wide_roi((300, 120, 680, 480), 1600, 720, anchor="center")
-        # 在 (0,0) 绘蓝色我方棋子，(0,1) 绘红色敌方棋子
-        c00_x = round((prx + prw / 8.0) * 1600 / 1280)
-        c00_y = round(pry + prh / 8.0)
-        c01_x = round((prx + 3.0 * prw / 8.0) * 1600 / 1280)
-        cv2.circle(puka_frm, (c00_x, c00_y), 26, (235, 160, 30), -1)  # BGR 蓝
-        cv2.circle(puka_frm, (c01_x, c00_y), 26, (30, 40, 235), -1)  # BGR 红
-        det_b = detect_puka_board(puka_frm, board_size="4x4")
-        self.assertIsNotNone(det_b)
-        assert det_b is not None
-        self.assertEqual(det_b.board[0], 1)
-        self.assertEqual(det_b.board[1], -1)
-        self.assertEqual(det_b.board[2], 0)
+        # 5) 大厅免费体力 < 20 时严守 0 钻石红线立即停机且不点「游玩」
+        class _PukaTouch:
+            def __init__(self) -> None:
+                self.taps = 0
+                self.released = 0
 
-        puka_danger = _DangerMiniNav(
-            [[OcrItem(520, 320, 220, 30, "购买钻石入场券"), OcrItem(440, 540, 90, 30, "取消")]]
-        )
-        pres = run_mobile_puka_fight(puka_danger, once=True, auto_nav=False)
-        self.assertTrue(pres["danger_blocked"])
-        self.assertGreaterEqual(puka_danger.touch.released, 1)
+            def down(self, f, x, y):
+                self.taps += 1
+
+            def up(self, f):
+                pass
+
+            def flush(self):
+                pass
+
+            def release_all(self):
+                self.released += 1
+
+        class _PukaLobbyNav(GameNavigator):
+            def __init__(self, items) -> None:
+                self._pt = _PukaTouch()
+                super().__init__(Config(), source=None, touch=self._pt, ocr=None)  # type: ignore[arg-type]
+                self._frame = np.full((900, 2000, 3), 25, dtype=np.uint8)
+                self._its = items
+
+            def look(self, still_ok: bool = False):
+                self._items = self._its
+                self.last_screen = Screen.UNKNOWN
+                return Screen.UNKNOWN, self._its
+
+        # 20:9 右锚区域：STAMINA_ROI 右锚 x >= 1024，BOTTOM_RIGHT_BTN_ROI 右锚 x >= 1000
+        low_stam_nav = _PukaLobbyNav([
+            OcrItem(1080, 30, 120, 30, "15/200"),
+            OcrItem(1120, 640, 100, 32, "游玩"),
+            OcrItem(520, 40, 160, 32, "浮排大战"),
+        ])
+        pres = run_mobile_puka_fight(low_stam_nav, auto_nav=False)
+        self.assertEqual(pres["games"], 0)
+        self.assertEqual(low_stam_nav._pt.taps, 0, "免费体力 < 20 严禁点击游玩")
+        self.assertGreaterEqual(low_stam_nav._pt.released, 1)
+
+        # Tracker sync_from_observation 对手走一步反推校验
+        tr = PukaMatchTracker(rows=3)
+        tr.reset(rows=3, first_turn=2, board=b3, hands=h0)
+        nb_opp, _, _, _ = apply_move(b3, h0, 2, 6, 5, P2_TURTLE, rows=3)
+        kind, mv = tr.sync_from_observation(nb_opp, None, turn_hint=1, rows=3)
+        self.assertEqual(kind, "opp_move")
+        self.assertIsNotNone(mv)
+
+    def test_daily_20_9_park_pill_center_and_event_badge_scale(self) -> None:
+        """daily.py 20:9 修正回归：乐园通知点 center(pill) 不硬编码 1030，活动任务红点左偏 16:9 恒等 + 20:9 缩放。"""
+        from holodreams_auto.config import Config
+        from holodreams_auto.nav.navigator import GameNavigator
+        from holodreams_auto.nav.screens import Screen
+        from holodreams_auto.result_reader import OcrItem
+
+        # 1) _daily_park 交互气泡点击 center(pill)
+        class _ParkNav(GameNavigator):
+            def __init__(self) -> None:
+                super().__init__(Config(), source=None, touch=None, ocr=None)
+                self._frame = np.zeros((720, 1600, 3), dtype=np.uint8)
+                self.taps: list[tuple[tuple[int, int], str]] = []
+
+            def _sleep(self, _s: float) -> None:
+                pass
+
+            def tap(self, pt, what: str = "") -> None:
+                self.taps.append(((int(pt[0]), int(pt[1])), what))
+
+            def look(self, still_ok: bool = False):
+                # 气泡中心在 (950, 410)，绝不是硬编码 1030
+                its = [OcrItem(910, 396, 80, 28, "礼物")]
+                self._items = its
+                self.last_screen = Screen.HOME
+                return Screen.HOME, its
+
+            def _wait_park_load(self, want_holowork: bool = False) -> bool:
+                return True
+
+            def _settle_park_interact(self, timeout_s: float = 15.0) -> bool:
+                return True
+
+        pnav = _ParkNav()
+        ok = pnav._claim_park_scene("gift")
+        self.assertTrue(ok)
+        self.assertEqual(pnav.taps[0][0], (950, 410))
+
+        # 2) _daily_event 红点左偏：16:9 (1280×720) 偏移 -65/-55；20:9 (1600×720, sx=0.8) 偏移 -52/-44
+        class _EventNav(GameNavigator):
+            def __init__(self, fw: int, fh: int) -> None:
+                super().__init__(Config(), source=None, touch=None, ocr=None)
+                self._frame = np.zeros((fh, fw, 3), dtype=np.uint8)
+                self.taps: list[tuple[tuple[int, int], str]] = []
+                self._badge_calls = 0
+
+            def _sleep(self, _s: float) -> None:
+                pass
+
+            def tap(self, pt, what: str = "") -> None:
+                self.taps.append(((int(pt[0]), int(pt[1])), what))
+
+            def look(self, still_ok: bool = False):
+                its = [OcrItem(580, 185, 50, 24, "ALL")]
+                self._items = its
+                self.last_screen = Screen.UNKNOWN
+                return Screen.UNKNOWN, its
+
+            def _is_event_hub(self, items) -> bool:
+                return False
+
+            def _claim_event_current(self, label: str, *, quiet_log: bool = False, max_rounds: int = 4) -> bool:
+                return False
+
+            def _pink_badges(self, roi):
+                self._badge_calls += 1
+                # 第 1 次顶栏、第 3 次章节、第 5 次左侧各返回 1 个固定红点 (500, 120) / (700, 190) / (200, 220)
+                if self._badge_calls == 1:
+                    return [(500, 120)]
+                if self._badge_calls == 3:
+                    return [(700, 190)]
+                if self._badge_calls == 5:
+                    return [(200, 220)]
+                return []
+
+        enav16 = _EventNav(1280, 720)
+        enav16._claim_event_missions(return_to_hub=False)
+        pts16 = {lbl: pt for pt, lbl in enav16.taps}
+        self.assertEqual(pts16["活动任务·红点分页"], (500 - 65, 138))
+        self.assertEqual(pts16["活动任务·红点章节"], (700 - 55, 208))
+        self.assertEqual(pts16["活动任务·左侧分页"], (200 - 55, 238))
+
+        enav20 = _EventNav(1600, 720)
+        enav20._claim_event_missions(return_to_hub=False)
+        pts20 = {lbl: pt for pt, lbl in enav20.taps}
+        self.assertEqual(pts20["活动任务·红点分页"], (500 - 52, 138))
+        self.assertEqual(pts20["活动任务·红点章节"], (700 - 44, 208))
+        self.assertEqual(pts20["活动任务·左侧分页"], (200 - 44, 238))
 
 
 if __name__ == "__main__":

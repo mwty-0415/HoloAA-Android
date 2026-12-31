@@ -80,6 +80,11 @@ MOBILE_CORE_MODULES: tuple[str, ...] = (
     "holodreams_auto.board_optimizer",
     "holodreams_auto.minigames",
     "holodreams_auto.mobile_minigames",
+    "holodreams_auto.mobile_games",
+    "holodreams_auto.mobile_games.viewport",
+    "holodreams_auto.mobile_games.high_low",
+    "holodreams_auto.mobile_games.fishing",
+    "holodreams_auto.mobile_games.puka_fight",
     "holodreams_auto.player.chart",
     "holodreams_auto.player.chart_player",
     "holodreams_auto.player.chart_sync",
@@ -140,6 +145,11 @@ def _collect_bundle_files(repo_root: Path = REPO_ROOT) -> list[tuple[str, Path]]
         dirs[:] = sorted(d for d in dirs if d not in EXCLUDED_DIRS and not d.startswith("."))
         rel_dir = root_path.relative_to(pkg_dir)
         in_ui_assets = bool(rel_dir.parts and rel_dir.parts[0] == "ui_assets")
+        in_game_assets = bool(
+            len(rel_dir.parts) >= 2
+            and rel_dir.parts[0] == "assets"
+            and rel_dir.parts[1] in ("high_low", "fishing")
+        )
 
         for fname in sorted(files):
             if fname in EXCLUDED_FILENAMES:
@@ -147,7 +157,7 @@ def _collect_bundle_files(repo_root: Path = REPO_ROOT) -> list[tuple[str, Path]]
             fpath = root_path / fname
             if fpath.suffix.lower() in EXCLUDED_SUFFIXES:
                 continue
-            if not in_ui_assets and fpath.suffix.lower() != ".py":
+            if not in_ui_assets and not (in_game_assets and fpath.suffix.lower() == ".png") and fpath.suffix.lower() != ".py":
                 continue
             arcname = fpath.relative_to(repo_root).as_posix()
             collected.append((arcname, fpath))

@@ -31,6 +31,7 @@ from .screens import (
     wide_point,
     wide_roi,
     wide_x,
+    wide_x_scale,
 )
 
 logger = logging.getLogger(__name__)
@@ -835,7 +836,7 @@ class DailyMixin:
         if pill is None:
             logger.info("乐园通知：走近后未出现「%s」交互按钮，跳过%s", want_word, self._debug_snapshot(f"park_{kind}_no_pill"))
             return False
-        self.tap((1030, round(center(pill)[1])), f"乐园·{want_word}")
+        self.tap(center(pill), f"乐园·{want_word}")
         return self._settle_park_interact()
 
     def _settle_park_interact(self, timeout_s: float = 15.0) -> bool:
@@ -1107,7 +1108,7 @@ class DailyMixin:
                 break
             bx, by = target
             tried_top_badges.add(round(bx / 120))
-            self.tap((bx - 65, by + 18), "活动任务·红点分页")
+            self.tap((bx - round(65 * wide_x_scale(*self._screen_size())), by + 18), "活动任务·红点分页")
             self._sleep(0.8)
             self.look()
             claimed |= self._claim_event_current("活动任务·红点分页")
@@ -1128,7 +1129,7 @@ class DailyMixin:
                 break
             bx, by = target
             tried_chapters.add(round(bx / 120))
-            self.tap((bx - 55, by + 18), "活动任务·红点章节")
+            self.tap((bx - round(55 * wide_x_scale(*self._screen_size())), by + 18), "活动任务·红点章节")
             self._sleep(0.8)
             self.look()
             claimed |= self._claim_event_current("活动任务·红点章节")
@@ -1143,7 +1144,7 @@ class DailyMixin:
                 break
             bx, by = target
             tried_left.add(round(by / 60))
-            self.tap((max(80, bx - 55), by + 18), "活动任务·左侧分页")
+            self.tap((max(80, bx - round(55 * wide_x_scale(*self._screen_size()))), by + 18), "活动任务·左侧分页")
             self._sleep(0.8)
             self.look()
             claimed |= self._claim_event_current("活动任务·左侧分页")

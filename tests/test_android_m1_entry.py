@@ -2873,12 +2873,106 @@ class TestAndroidM1EntryAndProject(unittest.TestCase):
             self.assertEqual(fish_kw["target_catches"], 5)
             self.assertAlmostEqual(float(fish_kw["lead"]), 0.22, places=3)
             hl_kw = dict(order_log[4][1])
-            self.assertEqual(hl_kw["strategy"], "conservative")
+            # 历史值 "conservative" 必须静默兼容映射为 "legacy"
+            self.assertEqual(hl_kw["strategy"], "legacy")
             self.assertEqual(hl_kw["max_coins"], 15000)
             puka_kw = dict(order_log[5][1])
             self.assertEqual(puka_kw["difficulty"], "hard")
             self.assertEqual(puka_kw["board_size"], "4x4")
             self.assertEqual(puka_kw["target_wins"], 2)
+
+    def test_apk_v11_static_audit_blob_hook_hl_2_strategies_cooking_ui_and_entry(self) -> None:
+        """APK v11 静态与入口回归：holodori.best blob 下载 Hook、猜高低 2 策略兼容、拼配厨房 ONNX 桥与 UI 队列接入。"""
+        app_java = REPO_ROOT / "android" / "app" / "src" / "main" / "java" / "dev" / "holoaa" / "app"
+        res_layout = REPO_ROOT / "android" / "app" / "src" / "main" / "res" / "layout"
+
+        # 1. BoardWebViewActivity.kt blob 下载 Hook & 独立 onDownloadError
+        bw_txt = (app_java / "ui" / "BoardWebViewActivity.kt").read_text(encoding="utf-8")
+        for tok in (
+            "__HOLOAA_BLOB_DL_HOOKED__",
+            "URL.createObjectURL",
+            "URL.revokeObjectURL",
+            "HTMLAnchorElement.prototype.click",
+            "fun onDownloadError(",
+            "injectBlobDownloadHook(",
+            "MediaStore.Downloads",
+            "isAllowedHolodoriHost(",
+        ):
+            self.assertIn(tok, bw_txt, f"BoardWebViewActivity.kt 缺少：{tok}")
+
+        # 2. AndroidOnnxModelRunner.kt & AndroidHostBridge.kt
+        onnx_runner_txt = (app_java / "onnx" / "AndroidOnnxModelRunner.kt").read_text(encoding="utf-8")
+        for tok in (
+            "fun ortRunFloat32Model(",
+            "fun ortReleaseCookingModels(",
+            "appContext.filesDir.canonicalFile",
+            "OnnxJavaType.FLOAT",
+            "OnnxJavaType.INT64",
+        ):
+            self.assertIn(tok, onnx_runner_txt, f"AndroidOnnxModelRunner.kt 缺少：{tok}")
+
+        bridge_txt = (app_java / "bridge" / "AndroidHostBridge.kt").read_text(encoding="utf-8")
+        for tok in (
+            "ort_run_float32_model",
+            "ort_release_cooking_models",
+            "fun checkCookingModels(",
+            "fun downloadCookingModels(",
+        ):
+            self.assertIn(tok, bridge_txt, f"AndroidHostBridge.kt 缺少：{tok}")
+
+        # 3. 猜高低 2 策略 + 拼配厨房队列/配置弹窗
+        store_txt = (app_java / "ui" / "AndroidUiStateStore.kt").read_text(encoding="utf-8")
+        for tok in (
+            'listOf("phased", "legacy")',
+            "三阶段翻倍策略 (phased，推荐)",
+            "稳健普通策略 (legacy)",
+            'const val TASK_COOKING = "cooking"',
+            "data class CookingConfig(",
+            '"balanced", "aggressive", "conservative" -> "legacy"',
+        ):
+            self.assertIn(tok, store_txt, f"AndroidUiStateStore.kt 缺少：{tok}")
+
+        dlg_xml = (res_layout / "dialog_config_minigame.xml").read_text(encoding="utf-8")
+        for tok in (
+            "最大局数（0 = 不限）",
+            "最长运行秒数（0 = 不限）",
+            "section_cooking",
+            "spinner_cooking_mode",
+            "spinner_cooking_point_model",
+            "switch_cooking_zero_stamina",
+            "txt_cooking_model_status",
+            "btn_cooking_download_models",
+        ):
+            self.assertIn(tok, dlg_xml, f"dialog_config_minigame.xml 缺少：{tok}")
+
+        # 4. android_entry.py 策略兼容 + cooking / auto_ticket 模式解析 + check_cooking_models
+        with tempfile.TemporaryDirectory() as td:
+            host = _MockAndroidHost(1600, 720)
+            init_res = json.loads(android_entry.init_runtime(td, host))
+            self.assertTrue(init_res["ok"])
+            spec_hl_def = android_entry._prepare_auto_step_spec({"mode": "high_low"})
+            self.assertEqual(spec_hl_def["minigame_opts"]["strategy"], "phased")
+            for old_st in ("balanced", "aggressive", "conservative"):
+                spec_old = android_entry._prepare_auto_step_spec({"mode": "high_low", "strategy": old_st})
+                self.assertEqual(spec_old["minigame_opts"]["strategy"], "legacy")
+
+            spec_ck = android_entry._prepare_auto_step_spec({
+                "mode": "auto_ticket",
+                "burst_after_dish": True,
+                "zero_stamina": True,
+                "point_model": "resnet18",
+                "target_tickets": 10,
+            })
+            self.assertEqual(spec_ck["mode"], "cooking")
+            self.assertTrue(spec_ck["minigame_opts"]["burst_after_dish"])
+            self.assertTrue(spec_ck["minigame_opts"]["zero_stamina"])
+            self.assertEqual(spec_ck["minigame_opts"]["point_model"], "resnet18")
+            self.assertEqual(spec_ck["minigame_opts"]["target_tickets"], 10)
+
+            chk = json.loads(android_entry.check_cooking_models("resnet18"))
+            self.assertTrue(chk["ok"])
+            self.assertFalse(chk["ready"])
+            self.assertIn("missing_files", chk)
 
 
 if __name__ == "__main__":

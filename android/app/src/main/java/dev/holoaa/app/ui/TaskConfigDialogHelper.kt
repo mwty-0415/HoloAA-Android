@@ -1,6 +1,8 @@
 package dev.holoaa.app.ui
 
 import android.content.Context
+import android.os.Handler
+import android.os.Looper
 import android.text.Editable
 import android.text.TextWatcher
 import android.view.LayoutInflater
@@ -18,7 +20,9 @@ import dev.holoaa.app.databinding.DialogConfigDailyBinding
 import dev.holoaa.app.databinding.DialogConfigMinigameBinding
 import dev.holoaa.app.databinding.ViewHumanizeSectionBinding
 import dev.holoaa.app.databinding.ViewLiveTaskSectionBinding
+import org.json.JSONObject
 import java.util.Locale
+import java.util.concurrent.Executors
 
 /**
  * 10 项队列任务的独立全量配置对话框助手：
@@ -26,6 +30,11 @@ import java.util.Locale
  * - 对话框内任意开关/下拉/输入改动均实时持久化至 AndroidUiStateStore 并同步悬浮窗。
  */
 object TaskConfigDialogHelper {
+
+    private val bgExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "HoloAATaskDialogBg").apply { isDaemon = true }
+    }
+    private val mainHandler = Handler(Looper.getMainLooper())
 
     fun showTaskConfigDialog(
         context: Context,
@@ -103,6 +112,7 @@ object TaskConfigDialogHelper {
             AndroidUiStateStore.TASK_HIGH_LOW,
             AndroidUiStateStore.TASK_FISHING,
             AndroidUiStateStore.TASK_PUKA_FIGHT,
+            AndroidUiStateStore.TASK_COOKING,
             -> buildMinigameOrStartView(context, inflater, bridge, taskKey)
 
             else -> return
@@ -468,10 +478,13 @@ object TaskConfigDialogHelper {
         b.sectionHighLow.visibility = if (taskKey == AndroidUiStateStore.TASK_HIGH_LOW) View.VISIBLE else View.GONE
         b.sectionFishing.visibility = if (taskKey == AndroidUiStateStore.TASK_FISHING) View.VISIBLE else View.GONE
         b.sectionPukaFight.visibility = if (taskKey == AndroidUiStateStore.TASK_PUKA_FIGHT) View.VISIBLE else View.GONE
+        b.sectionCooking.visibility = if (taskKey == AndroidUiStateStore.TASK_COOKING) View.VISIBLE else View.GONE
 
         b.spinnerHlStrategy.adapter = makeAdapter(context, AndroidUiStateStore.HIGH_LOW_STRATEGY_LABELS)
         b.spinnerPukaDifficulty.adapter = makeAdapter(context, AndroidUiStateStore.PUKA_DIFF_LABELS)
         b.spinnerPukaBoardSize.adapter = makeAdapter(context, AndroidUiStateStore.PUKA_BOARD_SIZE_LABELS)
+        b.spinnerCookingMode.adapter = makeAdapter(context, AndroidUiStateStore.COOKING_MODE_LABELS)
+        b.spinnerCookingPointModel.adapter = makeAdapter(context, AndroidUiStateStore.COOKING_POINT_MODEL_LABELS)
 
         val st0 = AndroidUiStateStore.getCachedState()
         var bindingFlag = true
@@ -506,6 +519,64 @@ object TaskConfigDialogHelper {
         b.switchPukaOnce.isChecked = st0.pukaFight.once
         b.switchPukaAutoNav.isChecked = st0.pukaFight.autoNav
 
+        // 5. cooking
+        setSpinner(b.spinnerCookingMode, if (st0.cooking.burstAfterDish) 0 else 1)
+        setSpinner(
+            b.spinnerCookingPointModel,
+            AndroidUiStateStore.COOKING_POINT_MODEL_VALUES.indexOf(st0.cooking.pointModel).coerceAtLeast(0),
+        )
+        b.editCookingTargetGames.setText(st0.cooking.targetGames.toString())
+        b.editCookingTargetTickets.setText(st0.cooking.targetTickets.toString())
+        b.editCookingMaxSeconds.setText(st0.cooking.maxSeconds.toString())
+        b.switchCookingZeroStamina.isChecked = st0.cooking.zeroStamina
+        b.switchCookingAutoNav.isChecked = st0.cooking.autoNav
+
+        fun refreshCookingModelStatus(pointModel: String) {
+            if (taskKey != AndroidUiStateStore.TASK_COOKING) return
+            b.txtCookingModelStatus.text = "模型状态（$pointModel）：正在检测…"
+            bgExecutor.execute {
+                val resStr = bridge.checkCookingModels(pointModel, verifyHash = false)
+                val summary = try {
+                    val obj = JSONObject(resStr)
+                    val sumText = obj.optString("summary", "")
+                    if (sumText.isNotBlank()) sumText else obj.optString("error", "未知状态")
+                } catch (_: Throwable) {
+                    "检测失败"
+                }
+                mainHandler.post {
+                    b.txtCookingModelStatus.text = "模型状态（$pointModel）：$summary"
+                }
+            }
+        }
+
+        if (taskKey == AndroidUiStateStore.TASK_COOKING) {
+            refreshCookingModelStatus(st0.cooking.pointModel)
+            b.btnCookingDownloadModels.setOnClickListener {
+                val pm = AndroidUiStateStore.COOKING_POINT_MODEL_VALUES
+                    .getOrElse(b.spinnerCookingPointModel.selectedItemPosition) { "resnet18" }
+                b.btnCookingDownloadModels.isEnabled = false
+                b.txtCookingModelStatus.text = "正在后台下载并校验 ONNX 模型（$pm，约 237 MB），可在「记录/日志」查看进度…"
+                bgExecutor.execute {
+                    val resStr = bridge.downloadCookingModels(pm, forceRedownload = false)
+                    val (ok, summary) = try {
+                        val obj = JSONObject(resStr)
+                        obj.optBoolean("ok", false) to obj.optString("summary", obj.optString("error", "完成"))
+                    } catch (t: Throwable) {
+                        false to "解析结果失败：${t.message}"
+                    }
+                    mainHandler.post {
+                        b.btnCookingDownloadModels.isEnabled = true
+                        b.txtCookingModelStatus.text = "模型状态（$pm）：$summary"
+                        Toast.makeText(
+                            context,
+                            if (ok) "拼配厨房模型已就绪：$summary" else "拼配厨房模型下载失败：$summary",
+                            Toast.LENGTH_LONG,
+                        ).show()
+                    }
+                }
+            }
+        }
+
         fun save() {
             if (bindingFlag) return
             val cur = AndroidUiStateStore.getCachedState()
@@ -520,7 +591,7 @@ object TaskConfigDialogHelper {
                 AndroidUiStateStore.TASK_HIGH_LOW -> cur.copy(
                     highLow = AndroidUiStateStore.HighLowConfig(
                         strategy = AndroidUiStateStore.HIGH_LOW_STRATEGY_VALUES
-                            .getOrElse(b.spinnerHlStrategy.selectedItemPosition) { "balanced" },
+                            .getOrElse(b.spinnerHlStrategy.selectedItemPosition) { "phased" },
                         maxCoins = b.editHlMaxCoins.text?.toString()?.trim()?.toIntOrNull()?.coerceAtLeast(0) ?: 20000,
                         maxGames = b.editHlMaxGames.text?.toString()?.trim()?.toIntOrNull()?.coerceAtLeast(0) ?: 0,
                         maxSeconds = b.editHlMaxSeconds.text?.toString()?.trim()?.toIntOrNull()?.coerceAtLeast(0) ?: 0,
@@ -555,6 +626,20 @@ object TaskConfigDialogHelper {
                     ),
                 )
 
+                AndroidUiStateStore.TASK_COOKING -> cur.copy(
+                    cooking = AndroidUiStateStore.CookingConfig(
+                        burstAfterDish = AndroidUiStateStore.COOKING_MODE_VALUES
+                            .getOrElse(b.spinnerCookingMode.selectedItemPosition) { "burst" } == "burst",
+                        zeroStamina = b.switchCookingZeroStamina.isChecked,
+                        pointModel = AndroidUiStateStore.COOKING_POINT_MODEL_VALUES
+                            .getOrElse(b.spinnerCookingPointModel.selectedItemPosition) { "resnet18" },
+                        targetGames = b.editCookingTargetGames.text?.toString()?.trim()?.toIntOrNull()?.coerceAtLeast(0) ?: 0,
+                        targetTickets = b.editCookingTargetTickets.text?.toString()?.trim()?.toIntOrNull()?.coerceAtLeast(0) ?: 0,
+                        maxSeconds = b.editCookingMaxSeconds.text?.toString()?.trim()?.toIntOrNull()?.coerceAtLeast(0) ?: 0,
+                        autoNav = b.switchCookingAutoNav.isChecked,
+                    ),
+                )
+
                 else -> cur
             }
             AndroidUiStateStore.updateState(bridge, next)
@@ -583,6 +668,17 @@ object TaskConfigDialogHelper {
         watchText(b.editPukaMaxSeconds, isB, ::save)
         b.switchPukaOnce.setOnCheckedChangeListener { _, _ -> save() }
         b.switchPukaAutoNav.setOnCheckedChangeListener { _, _ -> save() }
+        watchSpinner(b.spinnerCookingMode, isB) { save() }
+        watchSpinner(b.spinnerCookingPointModel, isB) { pos ->
+            save()
+            val pm = AndroidUiStateStore.COOKING_POINT_MODEL_VALUES.getOrElse(pos) { "resnet18" }
+            refreshCookingModelStatus(pm)
+        }
+        watchText(b.editCookingTargetGames, isB, ::save)
+        watchText(b.editCookingTargetTickets, isB, ::save)
+        watchText(b.editCookingMaxSeconds, isB, ::save)
+        b.switchCookingZeroStamina.setOnCheckedChangeListener { _, _ -> save() }
+        b.switchCookingAutoNav.setOnCheckedChangeListener { _, _ -> save() }
 
         b.root.post { bindingFlag = false }
         return b.root

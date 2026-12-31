@@ -655,9 +655,14 @@ class DailyMixin:
         self.go_home()
         return claimed or dispatched
 
-    def _holowork_claim_btn(self, items: list[OcrItem]) -> OcrItem | None:
+    @_ClassOrInstanceMethod
+    def _holowork_claim_btn(owner_or_self: Any, items: list[OcrItem]) -> OcrItem | None:
         """定位 Holowork 结算确认列表右下角「领取 / Claim」按钮（严格排除看板卡片上的单项「领取」按钮 y≈570）。"""
-        hw_btn_roi = self._wr(HOLOWORK_BOTTOM_BTN_ROI, "right")
+        hw_btn_roi = (
+            owner_or_self._wr(HOLOWORK_BOTTOM_BTN_ROI, "right")
+            if not isinstance(owner_or_self, type) and hasattr(owner_or_self, "_wr")
+            else HOLOWORK_BOTTOM_BTN_ROI
+        )
         # 若画面中存在「一键领取(全部领取)」「统一设置」或卡片上的「选择holo成员」，说明仍在看板首页而非结算确认列表
         if (
             find(items, "一键领取", hw_btn_roi) is not None
@@ -1271,7 +1276,7 @@ class DailyMixin:
                 break
             bx, by = target
             tried_top_badges.add(round(bx / 120))
-            self.tap((bx - round(65 * wide_x_scale(*self._screen_size())), by + 18), "活动任务·红点分页")
+            self.tap((bx - round(65 * wide_x_scale(*self._daily_screen_size())), by + 18), "活动任务·红点分页")
             self._sleep(0.8)
             self.look()
             claimed |= self._claim_event_current("活动任务·红点分页")
@@ -1292,7 +1297,7 @@ class DailyMixin:
                 break
             bx, by = target
             tried_chapters.add(round(bx / 120))
-            self.tap((bx - round(55 * wide_x_scale(*self._screen_size())), by + 18), "活动任务·红点章节")
+            self.tap((bx - round(55 * wide_x_scale(*self._daily_screen_size())), by + 18), "活动任务·红点章节")
             self._sleep(0.8)
             self.look()
             claimed |= self._claim_event_current("活动任务·红点章节")
@@ -1307,7 +1312,7 @@ class DailyMixin:
                 break
             bx, by = target
             tried_left.add(round(by / 60))
-            self.tap((max(80, bx - round(55 * wide_x_scale(*self._screen_size()))), by + 18), "活动任务·左侧分页")
+            self.tap((max(80, bx - round(55 * wide_x_scale(*self._daily_screen_size()))), by + 18), "活动任务·左侧分页")
             self._sleep(0.8)
             self.look()
             claimed |= self._claim_event_current("活动任务·左侧分页")
@@ -1348,7 +1353,7 @@ class DailyMixin:
     def _cyan_btn_lit(self, btn: OcrItem) -> bool:
         """判断青色主按钮是否亮起（按 wide_x_scale 缩放水平探针，严格区分实机禁用暗青 V≈215 与亮青 V≈255）。"""
         pt = center(btn)
-        dx = round(EVENT_CLAIM_LIT_DX * wide_x_scale(*self._screen_size()))
+        dx = round(EVENT_CLAIM_LIT_DX * wide_x_scale(*self._daily_screen_size()))
         for probe in ((pt[0], pt[1] - 22), (pt[0] + dx, pt[1])):
             patch = self._patch(probe)
             if not patch.size:

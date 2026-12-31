@@ -102,7 +102,28 @@ class BoardWebViewActivity : AppCompatActivity() {
 
         @JavascriptInterface
         fun onFileDownloaded(fileName: String, mimeType: String, base64Data: String) {
-            saveBase64Download(fileName, mimeType, base64Data)
+            runOnUiThread {
+                val curUrl = binding.webBoard.url
+                if (!isAllowedHolodoriHost(curUrl)) {
+                    val warn = "已拦截非白名单域名导出文件：${curUrl.orEmpty()}"
+                    binding.txtBoardWebStatus.text = warn
+                    bridge.recordLog("WARNING", warn)
+                    Toast.makeText(this@BoardWebViewActivity, warn, Toast.LENGTH_LONG).show()
+                    return@runOnUiThread
+                }
+                saveBase64Download(fileName, mimeType, base64Data)
+            }
+        }
+
+        @JavascriptInterface
+        fun onDownloadError(msg: String) {
+            val clean = msg.trim().ifBlank { "导出文件失败（未知原因）" }
+            runOnUiThread {
+                val err = "导出文件失败：$clean"
+                binding.txtBoardWebStatus.text = err
+                Toast.makeText(this@BoardWebViewActivity, err, Toast.LENGTH_LONG).show()
+                bridge.recordLog("WARNING", "网页导出文件失败：$clean")
+            }
         }
     }
 
@@ -151,6 +172,9 @@ class BoardWebViewActivity : AppCompatActivity() {
             override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
                 binding.txtBoardWebStatus.text = "已加载：${url.orEmpty()}"
+                if (view != null && isAllowedHolodoriHost(url)) {
+                    injectBlobDownloadHook(view)
+                }
             }
         }
         binding.webBoard.webChromeClient = object : WebChromeClient() {
@@ -232,6 +256,122 @@ class BoardWebViewActivity : AppCompatActivity() {
         val scheme = parsed.scheme?.lowercase(Locale.US) ?: return false
         val host = parsed.host?.lowercase(Locale.US) ?: return false
         return (scheme == "https" || scheme == "http") && (host == "holodori.best" || host == "www.holodori.best")
+    }
+
+    private fun injectBlobDownloadHook(view: WebView) {
+        val js = """
+            (function(){
+                if (window.__HOLOAA_BLOB_DL_HOOKED__) return;
+                window.__HOLOAA_BLOB_DL_HOOKED__ = true;
+                var MAX_CACHE = 16;
+                var blobMap = new Map();
+                var origCreate = URL.createObjectURL.bind(URL);
+                var origRevoke = URL.revokeObjectURL.bind(URL);
+                var origClick = HTMLAnchorElement.prototype.click;
+
+                URL.createObjectURL = function(obj) {
+                    var url = origCreate(obj);
+                    try {
+                        if (typeof Blob !== 'undefined' && obj instanceof Blob) {
+                            if (blobMap.has(url)) blobMap.delete(url);
+                            blobMap.set(url, obj);
+                            while (blobMap.size > MAX_CACHE) {
+                                var oldest = blobMap.keys().next().value;
+                                blobMap.delete(oldest);
+                            }
+                        }
+                    } catch (_) {}
+                    return url;
+                };
+
+                URL.revokeObjectURL = function(url) {
+                    try {
+                        if (typeof url === 'string' && blobMap.has(url)) {
+                            setTimeout(function() {
+                                blobMap.delete(url);
+                                try { origRevoke(url); } catch (_) {}
+                            }, 8000);
+                            return;
+                        }
+                    } catch (_) {}
+                    return origRevoke(url);
+                };
+
+                function reportErr(msg) {
+                    try {
+                        if (window.$JS_BRIDGE_NAME && window.$JS_BRIDGE_NAME.onDownloadError) {
+                            window.$JS_BRIDGE_NAME.onDownloadError(String(msg || '未知错误'));
+                        }
+                    } catch (_) {}
+                }
+
+                function sendBlob(fileName, blob) {
+                    try {
+                        var rd = new FileReader();
+                        rd.onloadend = function() {
+                            try {
+                                var res = String(rd.result || '');
+                                if (!res) {
+                                    reportErr('读取导出文件内容为空');
+                                    return;
+                                }
+                                window.$JS_BRIDGE_NAME.onFileDownloaded(
+                                    String(fileName || ''),
+                                    String((blob && blob.type) || 'application/octet-stream'),
+                                    res
+                                );
+                            } catch (e) {
+                                reportErr('回传导出文件异常: ' + e);
+                            }
+                        };
+                        rd.onerror = function() {
+                            reportErr('FileReader 读取导出文件失败');
+                        };
+                        rd.readAsDataURL(blob);
+                    } catch (e) {
+                        reportErr('初始化 FileReader 失败: ' + e);
+                    }
+                }
+
+                HTMLAnchorElement.prototype.click = function() {
+                    try {
+                        var rawHref = (this.getAttribute && this.getAttribute('href')) || this.href || '';
+                        var hasDl = (this.hasAttribute && this.hasAttribute('download')) || !!this.download;
+                        var isBlob = typeof rawHref === 'string' && rawHref.indexOf('blob:') === 0;
+                        var isData = typeof rawHref === 'string' && rawHref.indexOf('data:') === 0;
+                        if ((hasDl || isBlob || isData) && window.$JS_BRIDGE_NAME && window.$JS_BRIDGE_NAME.onFileDownloaded) {
+                            var dlName = (this.getAttribute && this.getAttribute('download')) || this.download || '';
+                            if (isData) {
+                                var mime = 'application/octet-stream';
+                                var m = /^data:([^;,]+)/i.exec(rawHref);
+                                if (m && m[1]) mime = m[1];
+                                window.$JS_BRIDGE_NAME.onFileDownloaded(String(dlName), mime, rawHref);
+                                return;
+                            }
+                            if (isBlob) {
+                                var cached = blobMap.get(rawHref);
+                                if (cached) {
+                                    sendBlob(dlName, cached);
+                                    return;
+                                }
+                                fetch(rawHref)
+                                    .then(function(r) {
+                                        if (!r.ok) throw new Error('HTTP ' + r.status);
+                                        return r.blob();
+                                    })
+                                    .then(function(b) { sendBlob(dlName, b); })
+                                    .catch(function(e) { reportErr('拉取 Blob 失败: ' + e); });
+                                return;
+                            }
+                        }
+                    } catch (e) {
+                        reportErr('拦截下载点击异常: ' + e);
+                    }
+                    return origClick.apply(this, arguments);
+                };
+            })();
+        """.trimIndent()
+        view.evaluateJavascript(js, null)
     }
 
     private fun triggerBoardExtraction() {
@@ -331,10 +471,25 @@ class BoardWebViewActivity : AppCompatActivity() {
         mimeType: String?,
     ) {
         if (url.isNullOrBlank()) return
+        val pageUrl = binding.webBoard.url
+        if (!isAllowedHolodoriHost(pageUrl)) {
+            val warn = "仅允许在 holodori.best 页面导出下载文件"
+            binding.txtBoardWebStatus.text = warn
+            bridge.recordLog("WARNING", "$warn（当前：${pageUrl.orEmpty()}）")
+            Toast.makeText(this, warn, Toast.LENGTH_LONG).show()
+            return
+        }
         val fileName = resolveDownloadFileName(url, contentDisposition, mimeType)
         val safeMime = mimeType?.takeIf { it.isNotBlank() } ?: "application/octet-stream"
         when {
             url.startsWith("http://", ignoreCase = true) || url.startsWith("https://", ignoreCase = true) -> {
+                if (!isAllowedHolodoriHost(url)) {
+                    val warn = "已拦截非白名单域名下载链接"
+                    binding.txtBoardWebStatus.text = warn
+                    bridge.recordLog("WARNING", "$warn：$url")
+                    Toast.makeText(this, warn, Toast.LENGTH_LONG).show()
+                    return
+                }
                 try {
                     val req = DownloadManager.Request(Uri.parse(url)).apply {
                         setTitle(fileName)
@@ -355,6 +510,7 @@ class BoardWebViewActivity : AppCompatActivity() {
                 } catch (t: Throwable) {
                     val err = "下载文件失败：${t.message}"
                     binding.txtBoardWebStatus.text = err
+                    bridge.recordLog("WARNING", err)
                     Toast.makeText(this, err, Toast.LENGTH_LONG).show()
                 }
             }
@@ -377,12 +533,17 @@ class BoardWebViewActivity : AppCompatActivity() {
                                             b.type || ${JSONObject.quote(safeMime)},
                                             String(rd.result || '')
                                         );
-                                    } catch (e) {}
+                                    } catch (e) {
+                                        try { window.$JS_BRIDGE_NAME.onDownloadError('回传文件失败: ' + e); } catch (_) {}
+                                    }
+                                };
+                                rd.onerror = function(){
+                                    try { window.$JS_BRIDGE_NAME.onDownloadError('读取 Blob 失败'); } catch (_) {}
                                 };
                                 rd.readAsDataURL(b);
                             })
                             .catch(function(e){
-                                try { window.$JS_BRIDGE_NAME.onError('导出文件失败: ' + e); } catch (_) {}
+                                try { window.$JS_BRIDGE_NAME.onDownloadError('拉取 Blob 失败: ' + e); } catch (_) {}
                             });
                     })();
                 """.trimIndent()

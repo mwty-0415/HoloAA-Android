@@ -829,6 +829,14 @@ class TestAndroidLocalMilestoneM0(unittest.TestCase):
                 self.assertIn("holodreams_auto/mobile_games/high_low.py", names)
                 self.assertIn("holodreams_auto/mobile_games/fishing.py", names)
                 self.assertIn("holodreams_auto/mobile_games/puka_fight.py", names)
+                self.assertIn("holodreams_auto/mobile_games/cooking_models.py", names)
+                self.assertIn("holodreams_auto/mobile_games/cooking.py", names)
+                self.assertIn("holodreams_auto/mobile_games/kitchen_bot/inference_backend.py", names)
+                self.assertIn("holodreams_auto/mobile_games/kitchen_bot/perception.py", names)
+                self.assertIn("holodreams_auto/mobile_games/kitchen_bot/ui-order-mask.png", names)
+                self.assertIn("holodreams_auto/mobile_games/kitchen_bot/models-manifest.json", names)
+                kb_masks = [n for n in names if n.startswith("holodreams_auto/mobile_games/kitchen_bot/ui-") and n.endswith(".png")]
+                self.assertEqual(len(kb_masks), 8)
                 self.assertIn("holodreams_auto/assets/fishing/tap_letters.png", names)
                 self.assertIn("holodreams_auto/assets/high_low/joker_card.png", names)
                 self.assertIn("holodreams_auto/assets/high_low/icons/tpl_replace.png", names)
@@ -2331,6 +2339,240 @@ class TestAndroidLocalMilestoneM0(unittest.TestCase):
         self.assertTrue(d_rt.minigame)
         assert d_rt.player_center is not None
         self.assertGreater(d_rt.player_center[0], 1500.0)
+
+    def test_mobile_cooking_20_9_onnx_bridge_sha256_zero_stamina_and_daily_compat(self) -> None:
+        """APK v11 硬单测：拼配厨房 20:9 坐标映射、Android ORT 桥接、SHA-256 校验、0 体力/0 钻石拦截与 daily 桩兼容。"""
+        import os
+
+        from holodreams_auto.config import Config
+        from holodreams_auto.device.android_local import (
+            get_android_local_host,
+            register_android_local_host,
+            unregister_android_local_host,
+        )
+        from holodreams_auto.mobile_games.cooking import (
+            DEFAULT_BOOST_MIN_XY,
+            _is_boost_popup_zero,
+            cooking_slice_px_to_design,
+            cooking_slice_px_to_full_px,
+            run_mobile_cooking,
+        )
+        from holodreams_auto.mobile_games.cooking_models import (
+            MobileCookingModelError,
+            _validate_host_allowed,
+            check_mobile_cooking_models,
+            extract_verified_mobile_cooking_archive,
+        )
+        from holodreams_auto.mobile_games.kitchen_bot.inference_backend import (
+            InferenceRuntime,
+            ModelSession,
+            release_android_cooking_models,
+        )
+        from holodreams_auto.nav.daily import DailyMixin
+        from holodreams_auto.nav.navigator import GameNavigator
+        from holodreams_auto.nav.screens import Screen
+        from holodreams_auto.result_reader import OcrItem
+
+        # 1) 16:9 恒等与 20:9 (2000×900) 居中 16:9 切片坐标逆映射
+        self.assertEqual(cooking_slice_px_to_full_px(640, 360, offset_x=0, full_w=1280, full_h=720), (640, 360))
+        self.assertEqual(cooking_slice_px_to_full_px(800, 450, offset_x=200, full_w=2000, full_h=900), (1000, 450))
+        self.assertEqual(
+            cooking_slice_px_to_design(640, 360, offset_x=0, slice_w=1280, slice_h=720, full_w=1280, full_h=720),
+            (640, 360),
+        )
+        dx20, dy20 = cooking_slice_px_to_design(0, 450, offset_x=200, slice_w=1600, slice_h=900, full_w=2000, full_h=900)
+        self.assertEqual((dx20, dy20), (128, 360))
+
+        # 2) Android ORT 桥接 Mock：验证 ModelSession.infer 走 ort_run_float32_model（单 float32 + 双 int64/float32）及释放
+        with tempfile.TemporaryDirectory() as td:
+            mdir = Path(td) / "cooking_models"
+            mdir.mkdir(parents=True, exist_ok=True)
+            fake_onnx = mdir / "segmenter-adapted.onnx"
+            fake_bytes = b"FAKE_ONNX_PAYLOAD_V11"
+            fake_onnx.write_bytes(fake_bytes)
+            fake_sha = hashlib.sha256(fake_bytes).hexdigest()
+            (mdir / "segmenter-adapted.json").write_text(
+                json.dumps({"kind": "segmenter", "onnx_sha256": fake_sha, "labels": ["bg", "ham"]}),
+                encoding="utf-8",
+            )
+
+            ort_calls: list[tuple[str, str, list[int], list[str]]] = []
+            released_cnt = [0]
+
+            class _FakeCookingOrtHost:
+                def ort_run_float32_model(self, mp, in_name, shp, raw_bytes, out_names):
+                    ort_calls.append((mp, in_name, list(shp), list(out_names)))
+                    if list(out_names) == ["probabilities"]:
+                        out_arr = np.full((1, 2, 4, 4), 0.75, dtype="<f4")
+                        return ((list(out_arr.shape), out_arr.tobytes(), "float32"),)
+                    lbl = np.ones((1, 4, 4), dtype="<i8")
+                    conf = np.full((1, 4, 4), 0.95, dtype="<f4")
+                    return (
+                        (list(lbl.shape), lbl.tobytes(), "int64"),
+                        (list(conf.shape), conf.tobytes(), "float32"),
+                    )
+
+                def ort_release_cooking_models(self):
+                    released_cnt[0] += 1
+                    return 1
+
+            prev_host = get_android_local_host()
+            prev_env = os.environ.get("COOKING_MODEL_DIR")
+            try:
+                os.environ["COOKING_MODEL_DIR"] = str(mdir)
+                register_android_local_host(_FakeCookingOrtHost())
+                rt = InferenceRuntime("auto")
+                self.assertEqual(rt.backend, "android_ort")
+                sess = ModelSession("segmenter-adapted", rt)
+                inp = np.zeros((1, 3, 4, 4), dtype=np.float32)
+                probs = sess.infer(inp)
+                self.assertEqual(probs.shape, (1, 2, 4, 4))
+                self.assertAlmostEqual(float(probs[0, 0, 0, 0]), 0.75, places=5)
+                dual = sess.infer(inp, ("labels", "confidence"))
+                self.assertEqual(dual["labels"].dtype, np.int64)
+                self.assertEqual(int(dual["labels"][0, 0, 0]), 1)
+                self.assertAlmostEqual(float(dual["confidence"][0, 0, 0]), 0.95, places=5)
+                self.assertEqual(len(ort_calls), 2)
+                self.assertEqual(release_android_cooking_models(), 1)
+                self.assertEqual(released_cnt[0], 1)
+            finally:
+                if prev_env is None:
+                    os.environ.pop("COOKING_MODEL_DIR", None)
+                else:
+                    os.environ["COOKING_MODEL_DIR"] = prev_env
+                if prev_host is not None:
+                    register_android_local_host(prev_host)
+                else:
+                    unregister_android_local_host()
+
+            # 3) 模型下载域名白名单 & 压缩包 SHA-256 篡改拦截 + 合法解压校验
+            with self.assertRaises(MobileCookingModelError):
+                _validate_host_allowed("http://github.com/a/b.zip")
+            with self.assertRaises(MobileCookingModelError):
+                _validate_host_allowed("https://evil.example.com/models.zip")
+            self.assertTrue(_validate_host_allowed("https://objects.githubusercontent.com/x/models.zip").startswith("https://"))
+
+            # 构造小型合法 manifest + zip，测试合法解压与篡改拦截
+            p_icon_onnx = b"ICON_ONNX_TEST"
+            p_icon_json = json.dumps({"onnx_sha256": hashlib.sha256(p_icon_onnx).hexdigest()}).encode("utf-8")
+            p_r18_onnx = b"R18_ONNX_TEST"
+            p_r18_json = json.dumps({"onnx_sha256": hashlib.sha256(p_r18_onnx).hexdigest()}).encode("utf-8")
+            zip_p = Path(td) / "test_models.zip"
+            with zipfile.ZipFile(zip_p, "w") as zf:
+                zf.writestr("models/inference/icon-classifier.onnx", p_icon_onnx)
+                zf.writestr("models/inference/icon-classifier.json", p_icon_json)
+                zf.writestr("models/inference/point-classifier-resnet18.onnx", p_r18_onnx)
+                zf.writestr("models/inference/point-classifier-resnet18.json", p_r18_json)
+            zip_raw = zip_p.read_bytes()
+            mini_manifest = {
+                "archive_bytes": len(zip_raw),
+                "archive_sha256": hashlib.sha256(zip_raw).hexdigest(),
+                "files": {
+                    "models/inference/icon-classifier.onnx": {
+                        "bytes": len(p_icon_onnx),
+                        "sha256": hashlib.sha256(p_icon_onnx).hexdigest(),
+                    },
+                    "models/inference/icon-classifier.json": {
+                        "bytes": len(p_icon_json),
+                        "sha256": hashlib.sha256(p_icon_json).hexdigest(),
+                    },
+                },
+                "archive_only": [
+                    "models/inference/point-classifier-resnet18.onnx",
+                    "models/inference/point-classifier-resnet18.json",
+                ],
+            }
+            out_m = Path(td) / "extracted"
+            extract_verified_mobile_cooking_archive(zip_p, out_m, mini_manifest)
+            self.assertTrue((out_m / "point-classifier-resnet18.onnx").is_file())
+            # 篡改 SHA-256 必须抛出 MobileCookingModelError
+            bad_manifest = dict(mini_manifest, archive_sha256="0" * 64)
+            with self.assertRaises(MobileCookingModelError):
+                extract_verified_mobile_cooking_archive(zip_p, out_m, bad_manifest)
+
+        # 4) 20:9 BOOST 弹窗 0 消耗视觉判断 + run_mobile_cooking 0 钻石拦截与释放
+        f20_boost = np.full((900, 2000, 3), 25, dtype=np.uint8)
+        # 右对齐 16:9 切片 (x=400..2000 -> 1280×720) 内绘禁用灰蓝「<<」按钮 (V≈210) 且无青蓝进度条
+        r_slice = np.full((720, 1280, 3), 30, dtype=np.uint8)
+        bx, by = DEFAULT_BOOST_MIN_XY
+        r_slice[by - 20 : by + 20, bx - 20 : bx + 20] = (205, 195, 185)  # V=205 < 235
+        f20_boost[:, 400:2000] = cv2.resize(r_slice, (1600, 900), interpolation=cv2.INTER_AREA)
+        self.assertTrue(_is_boost_popup_zero(f20_boost))
+
+        class _CookTouch:
+            def __init__(self) -> None:
+                self.released = 0
+
+            def down(self, f, x, y):
+                pass
+
+            def up(self, f):
+                pass
+
+            def flush(self):
+                pass
+
+            def release_all(self):
+                self.released += 1
+
+        class _CookDangerNav(GameNavigator):
+            def __init__(self) -> None:
+                self._ct = _CookTouch()
+                self.size = (2000, 900)
+                super().__init__(Config(), source=self, touch=self._ct, ocr=None)  # type: ignore[arg-type]
+                self._frame = f20_boost
+                self.taps: list[str] = []
+
+            def grab(self):
+                return self._frame, time.perf_counter()
+
+            def _sleep(self, _s: float) -> None:
+                pass
+
+            def tap(self, _pt, what: str = "") -> None:
+                self.taps.append(what)
+
+            def look(self, still_ok: bool = False):
+                its = [OcrItem(520, 320, 220, 30, "消耗红色钻石继续"), OcrItem(440, 540, 90, 30, "取消")]
+                self._items = its
+                return Screen.UNKNOWN, its
+
+        class _DummyModel:
+            device = "android_ort"
+
+            def normalize(self, im):
+                return cv2.resize(im, (1536, 864)), 0, 1.0
+
+            class screen_state:
+                @staticmethod
+                def classify(_c):
+                    return {"phase": "unknown"}
+
+        c_nav = _CookDangerNav()
+        cres = run_mobile_cooking(c_nav, auto_nav=False, model_override=_DummyModel())
+        self.assertTrue(cres["danger_blocked"])
+        self.assertTrue(any("安全取消付费提示" in t for t in c_nav.taps))
+        self.assertGreaterEqual(c_nav._ct.released, 1)
+
+        # 5) daily.py 静态调用 DailyMixin._holowork_claim_btn(items) 与无 _screen_size 最小桩兼容
+        hw_btn = DailyMixin._holowork_claim_btn([
+            OcrItem(107, 53, 120, 30, "holowork"),
+            OcrItem(540, 110, 120, 30, "获得奖励"),
+            OcrItem(1060, 620, 70, 26, "领取"),
+        ])
+        self.assertIsNotNone(hw_btn)
+
+        class _MinimalStub(DailyMixin):
+            def __init__(self) -> None:
+                self._frame = np.full((720, 1280, 3), (255, 203, 68), dtype=np.uint8)
+
+            def _patch(self, pt, radius: int = 3):
+                return self._frame[600:607, 1000:1007]
+
+            def _lit(self, pt, threshold: float = 150.0):
+                return True
+
+        self.assertTrue(_MinimalStub()._cyan_btn_lit(OcrItem(1080, 630, 80, 24, "一键领取")))
 
 
 if __name__ == "__main__":

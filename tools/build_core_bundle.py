@@ -85,6 +85,12 @@ MOBILE_CORE_MODULES: tuple[str, ...] = (
     "holodreams_auto.mobile_games.high_low",
     "holodreams_auto.mobile_games.fishing",
     "holodreams_auto.mobile_games.puka_fight",
+    "holodreams_auto.mobile_games.cooking_models",
+    "holodreams_auto.mobile_games.cooking",
+    "holodreams_auto.mobile_games.kitchen_bot",
+    "holodreams_auto.mobile_games.kitchen_bot.inference_backend",
+    "holodreams_auto.mobile_games.kitchen_bot.perception",
+    "holodreams_auto.mobile_games.kitchen_bot.planner",
     "holodreams_auto.player.chart",
     "holodreams_auto.player.chart_player",
     "holodreams_auto.player.chart_sync",
@@ -150,14 +156,26 @@ def _collect_bundle_files(repo_root: Path = REPO_ROOT) -> list[tuple[str, Path]]
             and rel_dir.parts[0] == "assets"
             and rel_dir.parts[1] in ("high_low", "fishing")
         )
+        in_kitchen_bot = bool(
+            len(rel_dir.parts) >= 2
+            and rel_dir.parts[0] == "mobile_games"
+            and rel_dir.parts[1] == "kitchen_bot"
+        )
 
         for fname in sorted(files):
             if fname in EXCLUDED_FILENAMES:
                 continue
             fpath = root_path / fname
-            if fpath.suffix.lower() in EXCLUDED_SUFFIXES:
+            sfx = fpath.suffix.lower()
+            if sfx in EXCLUDED_SUFFIXES:
                 continue
-            if not in_ui_assets and not (in_game_assets and fpath.suffix.lower() == ".png") and fpath.suffix.lower() != ".py":
+            allowed = (
+                in_ui_assets
+                or sfx == ".py"
+                or (in_game_assets and sfx == ".png")
+                or (in_kitchen_bot and sfx in (".png", ".json"))
+            )
+            if not allowed:
                 continue
             arcname = fpath.relative_to(repo_root).as_posix()
             collected.append((arcname, fpath))

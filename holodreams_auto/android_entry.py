@@ -91,11 +91,15 @@ _VALID_AUTO_MODES = frozenset(
         "fishing",
         "high_low",
         "puka_fight",
+        "cooking",
+        "auto_ticket",
         "start_game",
     )
 )
 _VALID_QUEUE_MODES = frozenset((*_VALID_AUTO_MODES, "board", "standalone"))
-_VALID_HIGH_LOW_STRATEGIES = frozenset(("aggressive", "balanced", "conservative", "legacy", "phased"))
+_VALID_HIGH_LOW_STRATEGIES = frozenset(("phased", "legacy", "aggressive", "balanced", "conservative"))
+_LEGACY_HIGH_LOW_ALIAS_SET = frozenset(("aggressive", "balanced", "conservative"))
+_VALID_COOKING_POINT_MODELS = frozenset(("resnet18", "resnet101"))
 _VALID_PUKA_DIFFICULTIES = frozenset(("auto", "easy", "normal", "hard"))
 _VALID_PUKA_BOARD_SIZES = frozenset(("auto", "3x4", "4x4"))
 _VALID_AP_S_TARGETS = frozenset(("both", "ap", "s"))
@@ -240,6 +244,12 @@ class _HostAdapter:
             return lambda inp, h, w: _as_uint8_array(attr(inp, int(h), int(w)))
         if name == "ort_run_rec_ctc" and callable(attr):
             return lambda inp, b, h, w: self._normalize_rec_ctc_tuple(attr(inp, int(b), int(h), int(w)))
+        if name == "ort_run_float32_model" and callable(attr):
+            return lambda mp, in_name, shp, inp, outs: tuple(
+                attr(str(mp), str(in_name), [int(d) for d in shp], inp, [str(o) for o in outs])
+            )
+        if name == "ort_release_cooking_models" and callable(attr):
+            return lambda: int(attr() or 0)
         return attr
 
 
@@ -913,7 +923,9 @@ def init_runtime(files_dir: str, host: Any, debug_dir: str | None = None) -> str
     resolved_debug_dir = Path(raw_debug).resolve() if raw_debug else (root / "debug" / "nav").resolve()
     charts_dir.mkdir(parents=True, exist_ok=True)
     (root / "data" / "board_plans").mkdir(parents=True, exist_ok=True)
+    (root / "cooking_models").mkdir(parents=True, exist_ok=True)
     resolved_debug_dir.mkdir(parents=True, exist_ok=True)
+    os.environ["HOLOAA_FILES_DIR"] = str(root)
     os.environ["HOLODREAMS_DEBUG_DIR"] = str(resolved_debug_dir)
 
     # Android 真机默认 cwd 为只读 "/"，自动切换至应用可写根目录；可写环境（如桌面测试）不改变 cwd
@@ -1247,9 +1259,10 @@ def _prepare_auto_step_spec(
             "fps": max(10, min(60, int(merged.get("fps", 30) or 30))),
         }
     elif mode == "high_low":
-        hl_strategy = str(merged.get("strategy", "balanced") or "balanced").strip().lower()
-        if hl_strategy not in _VALID_HIGH_LOW_STRATEGIES:
-            raise ValueError(f"不支持的猜高低策略：{hl_strategy!r}")
+        raw_hl_st = str(merged.get("strategy", "phased") or "phased").strip().lower()
+        if raw_hl_st not in _VALID_HIGH_LOW_STRATEGIES:
+            raise ValueError(f"不支持的猜高低策略：{raw_hl_st!r}")
+        hl_strategy = "legacy" if raw_hl_st in _LEGACY_HIGH_LOW_ALIAS_SET else raw_hl_st
         minigame_opts = {
             "strategy": hl_strategy,
             "max_coins": max(0, parse_int_number(merged.get("max_coins", 20000), default=20000)),
@@ -1257,6 +1270,23 @@ def _prepare_auto_step_spec(
             "max_seconds": max(0.0, float(merged.get("max_seconds", 0.0) or 0.0)),
             "auto_nav": _parse_bool(merged.get("auto_nav"), True),
         }
+    elif mode in ("cooking", "auto_ticket"):
+        mode = "cooking"
+        pm_raw = str(merged.get("point_model", "resnet18") or "resnet18").strip().lower()
+        if pm_raw not in _VALID_COOKING_POINT_MODELS:
+            raise ValueError(f"不支持的拼配厨房点位模型：{pm_raw!r}")
+        minigame_opts = {
+            "burst_after_dish": _parse_bool(merged.get("burst_after_dish"), True),
+            "zero_stamina": _parse_bool(merged.get("zero_stamina"), True),
+            "point_model": pm_raw,
+            "target_games": max(0, int(merged.get("target_games", 0) or 0)),
+            "target_tickets": max(0, int(merged.get("target_tickets", 0) or 0)),
+            "max_seconds": max(0.0, float(merged.get("max_seconds", 0.0) or 0.0)),
+            "once": _parse_bool(merged.get("once"), False),
+            "auto_nav": _parse_bool(merged.get("auto_nav"), True),
+            "auto_download_models": _parse_bool(merged.get("auto_download_models"), True),
+        }
+        diff_val = base_diff
     elif mode == "puka_fight":
         puka_diff = str(merged.get("difficulty", "auto") or "auto").strip().lower()
         if puka_diff not in _VALID_PUKA_DIFFICULTIES:
@@ -1352,7 +1382,7 @@ def _prepare_auto_step_spec(
 
     h_en, h_cnt, h_min, h_max = _parse_humanize_params(
         merged,
-        is_chart=(play_method == "chart" and mode not in ("daily", "fishing", "high_low", "puka_fight", "start_game")),
+        is_chart=(play_method == "chart" and mode not in ("daily", "fishing", "high_low", "puka_fight", "cooking", "start_game")),
     )
 
     run_cfg = copy.deepcopy(base_cfg)
@@ -1413,8 +1443,12 @@ def _prepare_auto_step_spec(
         "multi_grade": f"共同演出·公开匹配（难度={diff_val.upper()}）",
         "multi_party": f"共同演出·派对房（难度={diff_val.upper()}，含退房保护）",
         "fishing": "自动钓鱼（0 钻石保护）",
-        "high_low": f"猜高低（策略={minigame_opts.get('strategy', 'balanced')}，0 钻石保护）",
+        "high_low": f"猜高低（策略={minigame_opts.get('strategy', 'phased')}，0 钻石保护）",
         "puka_fight": f"浮排大战（{minigame_opts.get('board_size', 'auto')}，0 钻石保护）",
+        "cooking": (
+            f"拼配厨房（{'1轮爆槽刷自动券' if minigame_opts.get('burst_after_dish', True) else '完整料理'}，"
+            f"{minigame_opts.get('point_model', 'resnet18')}，0 钻石保护）"
+        ),
         "start_game": "启动游戏并进入主页",
     }
     return {
@@ -1838,6 +1872,18 @@ def _execute_auto_spec(spec: dict[str, Any], stop_ev: threading.Event, log_callb
                     log_callback,
                     "INFO",
                     f"浮排大战已完成：共 {res.get('games', 0)} 局，胜 {res.get('wins', 0)} 场",
+                )
+            elif mode == "cooking":
+                from .mobile_minigames import run_mobile_cooking
+
+                with _STATE_LOCK:
+                    c_model_dir = (_files_dir / "cooking_models") if _files_dir is not None else None
+                res = run_mobile_cooking(nav, model_dir=c_model_dir, **mg_opts)
+                _emit_log(
+                    log_callback,
+                    "INFO",
+                    f"拼配厨房已完成：共 {res.get('games_played', 0)} 局，料理 {res.get('dishes_completed', 0)} 轮，"
+                    f"自动券 +{res.get('auto_tickets_earned', 0)} 张（{res.get('stopped_reason') or '完成'}）",
                 )
             elif mode == "start_game":
                 host_now = get_android_local_host()
@@ -2438,6 +2484,62 @@ def start_task_queue(queue_json: str, log_callback: Any = None) -> str:
         },
         ensure_ascii=False,
     )
+
+
+def check_cooking_models(point_model: str = "resnet18", verify_hash: bool = False) -> str:
+    """检查手机端拼配厨房 ONNX 模型就绪状态，返回 JSON。"""
+    from .mobile_games.cooking_models import check_mobile_cooking_models, resolve_mobile_cooking_models_dir
+
+    with _STATE_LOCK:
+        model_dir = (_files_dir / "cooking_models") if _files_dir is not None else resolve_mobile_cooking_models_dir()
+    try:
+        pm = str(point_model or "resnet18").strip().lower()
+        if pm not in _VALID_COOKING_POINT_MODELS:
+            pm = "resnet18"
+        st = check_mobile_cooking_models(model_dir, point_model=pm, verify_hash=bool(verify_hash))
+        payload = st.to_dict()
+        payload["ok"] = True
+        return json.dumps(payload, ensure_ascii=False)
+    except Exception as exc:
+        return json.dumps({"ok": False, "ready": False, "error": str(exc), "summary": f"检查失败：{exc}"}, ensure_ascii=False)
+
+
+def download_cooking_models(point_model: str = "resnet18", log_callback: Any = None, force_redownload: bool = False) -> str:
+    """按需从官方 GitHub Releases 下载并校验拼配厨房 ONNX 权重至 ``<files_dir>/cooking_models/``，返回 JSON。"""
+    from .mobile_games.cooking_models import download_mobile_cooking_models, resolve_mobile_cooking_models_dir
+
+    with _STATE_LOCK:
+        model_dir = (_files_dir / "cooking_models") if _files_dir is not None else resolve_mobile_cooking_models_dir()
+    pm = str(point_model or "resnet18").strip().lower()
+    if pm not in _VALID_COOKING_POINT_MODELS:
+        pm = "resnet18"
+    last_pct = [-1]
+
+    def _progress(done: int, total: int) -> None:
+        pct = int(min(100, done * 100 // max(1, total)))
+        if pct >= last_pct[0] + 10 or pct == 100:
+            last_pct[0] = pct
+            _emit_log(
+                log_callback,
+                "INFO",
+                f"拼配厨房模型下载进度：{done / (1024 * 1024):.1f} / {total / (1024 * 1024):.1f} MB ({pct}%)",
+            )
+
+    try:
+        _emit_log(log_callback, "INFO", f"开始检查/下载拼配厨房 ONNX 模型（{pm}）→ {model_dir}")
+        st = download_mobile_cooking_models(
+            model_dir,
+            point_model=pm,
+            force_redownload=bool(force_redownload),
+            progress_cb=_progress,
+        )
+        _emit_log(log_callback, "INFO", f"拼配厨房模型就绪：{st.summary_text()}")
+        payload = st.to_dict()
+        payload["ok"] = True
+        return json.dumps(payload, ensure_ascii=False)
+    except Exception as exc:
+        _emit_log(log_callback, "WARNING", f"拼配厨房模型下载/校验失败：{exc}")
+        return json.dumps({"ok": False, "ready": False, "error": str(exc), "summary": f"下载失败：{exc}"}, ensure_ascii=False)
 
 
 def stop_play(timeout_s: float = 5.0) -> str:

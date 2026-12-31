@@ -8,6 +8,7 @@ import com.chaquo.python.Python
 import com.chaquo.python.android.AndroidPlatform
 import dev.holoaa.app.capture.ScreenCaptureService
 import dev.holoaa.app.ocr.AndroidOnnxOcrRunner
+import dev.holoaa.app.onnx.AndroidOnnxModelRunner
 import dev.holoaa.app.shizuku.ShizukuTouchClient
 import dev.holoaa.app.update.CoreHotUpdater
 import org.json.JSONArray
@@ -31,6 +32,7 @@ class AndroidHostBridge(
     private val appContext: Context,
     val touchClient: ShizukuTouchClient,
     val ocrRunner: AndroidOnnxOcrRunner = AndroidOnnxOcrRunner(appContext),
+    val onnxModelRunner: AndroidOnnxModelRunner = AndroidOnnxModelRunner(appContext),
 ) {
     interface LogListener {
         fun onLog(level: String, message: String)
@@ -497,6 +499,7 @@ class AndroidHostBridge(
     fun stopPlay(): String {
         if (!Python.isStarted()) {
             touchClient.releaseAll()
+            onnxModelRunner.ortReleaseCookingModels()
             return """{"ok":true,"stopped":true}"""
         }
         return try {
@@ -507,6 +510,41 @@ class AndroidHostBridge(
             """{"ok":false,"error":"${t.message}"}"""
         } finally {
             touchClient.releaseAll()
+            try {
+                onnxModelRunner.ortReleaseCookingModels()
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    fun checkCookingModels(pointModel: String = "resnet18", verifyHash: Boolean = false): String {
+        if (!runtimeInitialized) ensureRuntimeInitialized()
+        val entry = ensurePythonStarted().getModule(ENTRY_MODULE)
+        return try {
+            entry.callAttr("check_cooking_models", pointModel, verifyHash).toString()
+        } catch (t: Throwable) {
+            JSONObject().apply {
+                put("ok", false)
+                put("ready", false)
+                put("error", t.message ?: "检查模型失败")
+                put("summary", "当前核心暂不支持拼配厨房模型检查，请升级热更包或 APK")
+            }.toString()
+        }
+    }
+
+    fun downloadCookingModels(pointModel: String = "resnet18", forceRedownload: Boolean = false): String {
+        if (!runtimeInitialized) ensureRuntimeInitialized()
+        val entry = ensurePythonStarted().getModule(ENTRY_MODULE)
+        return try {
+            entry.callAttr("download_cooking_models", pointModel, pythonLogSink, forceRedownload).toString()
+        } catch (t: Throwable) {
+            recordLog("WARNING", "拼配厨房模型下载异常：${t.message}")
+            JSONObject().apply {
+                put("ok", false)
+                put("ready", false)
+                put("error", t.message ?: "下载模型失败")
+                put("summary", "下载失败：${t.message}")
+            }.toString()
         }
     }
 
@@ -685,6 +723,18 @@ class AndroidHostBridge(
     @Suppress("FunctionName")
     fun ort_run_rec_ctc(inputFloatBytes: ByteArray, batch: Int, height: Int, width: Int): Array<Any> =
         ocrRunner.ortRunRecCtc(inputFloatBytes, batch, height, width)
+
+    @Suppress("FunctionName")
+    fun ort_run_float32_model(
+        modelPath: String,
+        inputName: String,
+        shape: LongArray,
+        inputFloatBytes: ByteArray,
+        outputNames: Array<String>,
+    ): Array<Any> = onnxModelRunner.ortRunFloat32Model(modelPath, inputName, shape, inputFloatBytes, outputNames)
+
+    @Suppress("FunctionName")
+    fun ort_release_cooking_models(): Int = onnxModelRunner.ortReleaseCookingModels()
 
     @Suppress("FunctionName")
     fun get_capture_fps(): Double = ScreenCaptureService.getCaptureFps()

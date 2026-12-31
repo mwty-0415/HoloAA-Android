@@ -1,5 +1,20 @@
 """移动端纯 Python 小游戏真移植包（16:9 / 20:9 宽屏自适应，零桌面依赖）。"""
 
+from .cooking import (
+    MobileCookingStats,
+    cooking_slice_px_to_design,
+    cooking_slice_px_to_full_px,
+    run_mobile_cooking,
+)
+from .cooking_models import (
+    COOKING_POINT_MODELS,
+    MobileCookingModelError,
+    MobileCookingModelStatus,
+    check_mobile_cooking_models,
+    download_mobile_cooking_models,
+    ensure_mobile_cooking_models,
+    resolve_mobile_cooking_models_dir,
+)
 from .fishing import (
     BiteGuard,
     CatchLedger,
@@ -86,6 +101,17 @@ __all__ = [
     "run_mobile_fishing",
     "run_mobile_high_low",
     "run_mobile_puka_fight",
+    "run_mobile_cooking",
+    "check_mobile_cooking_models",
+    "download_mobile_cooking_models",
+    "ensure_mobile_cooking_models",
+    "resolve_mobile_cooking_models_dir",
+    "COOKING_POINT_MODELS",
+    "MobileCookingModelError",
+    "MobileCookingModelStatus",
+    "MobileCookingStats",
+    "cooking_slice_px_to_design",
+    "cooking_slice_px_to_full_px",
     "crop_center_16_9",
     "crop_right_16_9",
     "slice_px_to_design",

@@ -19,7 +19,7 @@ import java.util.concurrent.Executors
  */
 object AndroidUiStateStore {
 
-    // 10 项连续串联任务队列（与 PC 端任务队列对齐）
+    // 11 项连续串联任务队列（与 PC 端任务队列对齐，含拼配厨房刷自动券）
     const val TASK_START_GAME = "start_game"
     const val TASK_DAILY = "daily"
     const val TASK_CLEAR_SOLO = "clear_solo"
@@ -30,6 +30,7 @@ object AndroidUiStateStore {
     const val TASK_HIGH_LOW = "high_low"
     const val TASK_FISHING = "fishing"
     const val TASK_PUKA_FIGHT = "puka_fight"
+    const val TASK_COOKING = "cooking"
 
     // 独立小工具（归入「小工具」分页与悬浮窗快捷区，不混入串联队列）
     const val TASK_BOARD = "board"
@@ -46,6 +47,7 @@ object AndroidUiStateStore {
         TASK_HIGH_LOW,
         TASK_FISHING,
         TASK_PUKA_FIGHT,
+        TASK_COOKING,
     )
 
     val ALL_TASK_KEYS: List<String> = QUEUE_TASK_KEYS + listOf(TASK_BOARD, TASK_STANDALONE)
@@ -68,8 +70,14 @@ object AndroidUiStateStore {
     val APS_TARGET_VALUES: List<String> = listOf("both", "ap", "s")
     val APS_TARGET_LABELS: List<String> = listOf("补 AP+S", "仅补 AP", "仅补 S")
 
-    val HIGH_LOW_STRATEGY_VALUES: List<String> = listOf("balanced", "aggressive", "conservative")
-    val HIGH_LOW_STRATEGY_LABELS: List<String> = listOf("稳健 (balanced)", "激进 (aggressive)", "保守 (conservative)")
+    val HIGH_LOW_STRATEGY_VALUES: List<String> = listOf("phased", "legacy")
+    val HIGH_LOW_STRATEGY_LABELS: List<String> = listOf("三阶段翻倍策略 (phased，推荐)", "稳健普通策略 (legacy)")
+
+    val COOKING_MODE_VALUES: List<String> = listOf("burst", "full")
+    val COOKING_MODE_LABELS: List<String> = listOf("1轮爆槽刷自动券（推荐）", "完整料理模式")
+
+    val COOKING_POINT_MODEL_VALUES: List<String> = listOf("resnet18", "resnet101")
+    val COOKING_POINT_MODEL_LABELS: List<String> = listOf("轻量极速 (ResNet18，手机推荐)", "高精度标准 (ResNet101)")
 
     val PUKA_DIFF_VALUES: List<String> = listOf("auto", "easy", "normal", "hard")
     val PUKA_DIFF_LABELS: List<String> = listOf("自动 (auto)", "简单 (easy)", "普通 (normal)", "困难 (hard)")
@@ -326,7 +334,7 @@ object AndroidUiStateStore {
     }
 
     data class HighLowConfig(
-        val strategy: String = "balanced",
+        val strategy: String = "phased",
         val maxCoins: Int = 20000,
         val maxGames: Int = 0,
         val maxSeconds: Int = 0,
@@ -343,11 +351,52 @@ object AndroidUiStateStore {
         companion object {
             fun fromJson(obj: JSONObject?): HighLowConfig {
                 if (obj == null) return HighLowConfig()
-                val st = obj.optString("strategy", "balanced").lowercase(Locale.US)
+                val raw = obj.optString("strategy", "phased").trim().lowercase(Locale.US)
+                val normalized = when (raw) {
+                    "phased" -> "phased"
+                    "legacy", "balanced", "aggressive", "conservative" -> "legacy"
+                    else -> "phased"
+                }
                 return HighLowConfig(
-                    strategy = if (st in HIGH_LOW_STRATEGY_VALUES) st else "balanced",
+                    strategy = normalized,
                     maxCoins = obj.optInt("max_coins", 20000).coerceAtLeast(0),
                     maxGames = obj.optInt("max_games", 0).coerceAtLeast(0),
+                    maxSeconds = obj.optInt("max_seconds", 0).coerceAtLeast(0),
+                    autoNav = obj.optBoolean("auto_nav", true),
+                )
+            }
+        }
+    }
+
+    data class CookingConfig(
+        val burstAfterDish: Boolean = true,
+        val zeroStamina: Boolean = true,
+        val pointModel: String = "resnet18",
+        val targetGames: Int = 0,
+        val targetTickets: Int = 0,
+        val maxSeconds: Int = 0,
+        val autoNav: Boolean = true,
+    ) {
+        fun toJson(): JSONObject = JSONObject().apply {
+            put("burst_after_dish", burstAfterDish)
+            put("zero_stamina", zeroStamina)
+            put("point_model", pointModel)
+            put("target_games", targetGames.coerceAtLeast(0))
+            put("target_tickets", targetTickets.coerceAtLeast(0))
+            put("max_seconds", maxSeconds.coerceAtLeast(0))
+            put("auto_nav", autoNav)
+        }
+
+        companion object {
+            fun fromJson(obj: JSONObject?): CookingConfig {
+                if (obj == null) return CookingConfig()
+                val pm = obj.optString("point_model", "resnet18").trim().lowercase(Locale.US)
+                return CookingConfig(
+                    burstAfterDish = obj.optBoolean("burst_after_dish", true),
+                    zeroStamina = obj.optBoolean("zero_stamina", true),
+                    pointModel = if (pm in COOKING_POINT_MODEL_VALUES) pm else "resnet18",
+                    targetGames = obj.optInt("target_games", 0).coerceAtLeast(0),
+                    targetTickets = obj.optInt("target_tickets", 0).coerceAtLeast(0),
                     maxSeconds = obj.optInt("max_seconds", 0).coerceAtLeast(0),
                     autoNav = obj.optBoolean("auto_nav", true),
                 )
@@ -548,6 +597,7 @@ object AndroidUiStateStore {
         QueueItem(TASK_HIGH_LOW, false),
         QueueItem(TASK_FISHING, false),
         QueueItem(TASK_PUKA_FIGHT, false),
+        QueueItem(TASK_COOKING, false),
     )
 
     data class AndroidUiState(
@@ -570,6 +620,7 @@ object AndroidUiStateStore {
         val highLow: HighLowConfig = HighLowConfig(),
         val fishing: FishingConfig = FishingConfig(),
         val pukaFight: PukaFightConfig = PukaFightConfig(),
+        val cooking: CookingConfig = CookingConfig(),
         val board: BoardConfig = BoardConfig(),
         val standalone: StandaloneConfig = StandaloneConfig(),
         val queueItems: List<QueueItem> = defaultQueueItems(),
@@ -600,6 +651,7 @@ object AndroidUiStateStore {
             put(TASK_HIGH_LOW, highLow.toJson())
             put(TASK_FISHING, fishing.toJson())
             put(TASK_PUKA_FIGHT, pukaFight.toJson())
+            put(TASK_COOKING, cooking.toJson())
             put(TASK_BOARD, board.toJson())
             put(TASK_STANDALONE, standalone.toJson())
             val qArr = JSONArray()
@@ -658,6 +710,7 @@ object AndroidUiStateStore {
                     highLow = HighLowConfig.fromJson(obj.optJSONObject(TASK_HIGH_LOW)),
                     fishing = FishingConfig.fromJson(obj.optJSONObject(TASK_FISHING)),
                     pukaFight = PukaFightConfig.fromJson(obj.optJSONObject(TASK_PUKA_FIGHT)),
+                    cooking = CookingConfig.fromJson(obj.optJSONObject(TASK_COOKING)),
                     board = BoardConfig.fromJson(obj.optJSONObject(TASK_BOARD)),
                     standalone = StandaloneConfig.fromJson(obj.optJSONObject(TASK_STANDALONE)),
                     queueItems = if (parsedQueue.isNotEmpty()) {
@@ -930,6 +983,7 @@ object AndroidUiStateStore {
         TASK_HIGH_LOW -> "猜高低"
         TASK_FISHING -> "自动钓鱼"
         TASK_PUKA_FIGHT -> "浮排大战"
+        TASK_COOKING -> "拼配厨房（刷自动券）"
         TASK_BOARD -> "自动点面板"
         TASK_STANDALONE -> "独立打歌"
         else -> taskKey
@@ -996,11 +1050,7 @@ object AndroidUiStateStore {
 
         TASK_HIGH_LOW -> {
             val c = state.highLow
-            val stLabel = when (c.strategy) {
-                "aggressive" -> "激进"
-                "conservative" -> "保守"
-                else -> "稳健"
-            }
+            val stLabel = if (c.strategy == "legacy") "稳健普通" else "三阶段"
             val cap = if (c.maxCoins > 0) "止盈${c.maxCoins}" else "不限币"
             "$stLabel · $cap · 0钻保护"
         }
@@ -1025,6 +1075,18 @@ object AndroidUiStateStore {
                 else -> "持续对战"
             }
             "$sz · $tgt · 0钻保护"
+        }
+
+        TASK_COOKING -> {
+            val c = state.cooking
+            val modeLbl = if (c.burstAfterDish) "1轮爆槽刷券" else "完整料理"
+            val stam = if (c.zeroStamina) "0体" else "当前体"
+            val tgt = when {
+                c.targetTickets > 0 -> " · 目标${c.targetTickets}券"
+                c.targetGames > 0 -> " · ${c.targetGames}局"
+                else -> ""
+            }
+            "$modeLbl · $stam · ${c.pointModel}$tgt"
         }
 
         TASK_BOARD -> {
@@ -1332,6 +1394,23 @@ object AndroidUiStateStore {
                             put("move_delay", c.moveDelay.coerceIn(0.05, 3.0))
                             put("once", c.once)
                             put("auto_nav", c.autoNav)
+                        },
+                    )
+                }
+
+                TASK_COOKING -> {
+                    val c = state.cooking
+                    steps.put(
+                        JSONObject().apply {
+                            put("mode", "cooking")
+                            put("burst_after_dish", c.burstAfterDish)
+                            put("zero_stamina", c.zeroStamina)
+                            put("point_model", c.pointModel)
+                            put("target_games", c.targetGames.coerceAtLeast(0))
+                            put("target_tickets", c.targetTickets.coerceAtLeast(0))
+                            put("max_seconds", c.maxSeconds.coerceAtLeast(0))
+                            put("auto_nav", c.autoNav)
+                            put("auto_download_models", true)
                         },
                     )
                 }

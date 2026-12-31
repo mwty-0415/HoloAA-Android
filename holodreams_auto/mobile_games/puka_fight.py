@@ -13,7 +13,14 @@ import re
 import threading
 import time
 from dataclasses import dataclass, field
-from enum import StrEnum
+try:
+    from enum import StrEnum
+except ImportError:
+    from enum import Enum
+
+    class StrEnum(str, Enum):
+        def __str__(self) -> str:
+            return str(self.value)
 from typing import Any, Sequence
 
 import cv2
@@ -156,7 +163,8 @@ def initial_hands() -> list[int]:
 def format_square(sq: int, rows: int = 3) -> str:
     r, c = sq >> 2, sq & 3
     labels = _ROW_LABELS_4 if rows == 4 else _ROW_LABELS_3
-    return f"{labels[r] if 0 <= r < len(labels) else f'R{r + 1}'}{c + 1}"
+    r_txt = labels[r] if 0 <= r < len(labels) else f"R{r + 1}"
+    return f"{r_txt}{c + 1}"
 
 
 def format_move(from_sq: int, to_sq: int, piece: int, *, captured: int = 0, promoted: bool = False, rows: int = 3) -> str:
@@ -169,7 +177,8 @@ def format_move(from_sq: int, to_sq: int, piece: int, *, captured: int = 0, prom
         tags.append(f"吃{PIECE_NAMES.get(captured, str(captured))}")
     if promoted:
         tags.append("升变金帽")
-    return f"{pname} ({format_square(from_sq, rows)}) → ({dst}){f' [{'/'.join(tags)}]' if tags else ''}"
+    suffix = " [" + "/".join(tags) + "]" if tags else ""
+    return f"{pname} ({format_square(from_sq, rows)}) → ({dst}){suffix}"
 
 
 def make_state_key(board: Sequence[int], hands: Sequence[int], turn: int, rows: int | None = None) -> str:

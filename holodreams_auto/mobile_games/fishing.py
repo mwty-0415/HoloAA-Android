@@ -512,11 +512,16 @@ def analyze_wide(frame: np.ndarray) -> Detection:
                 d.confidence = max(d.confidence, dr.confidence)
         return d
 
-    # 若居中切片未见底部按钮或关闭 X，则在右对齐 16:9 切片复检右锚 UI
-    if d.action_button is None:
+    # 若居中切片未见轨道、咬钩与底部按钮，则在右对齐 16:9 切片复检右锚 UI / 轨道 / 咬钩
+    if not d.track_present and d.action_button is None:
         right_slice, rx_off, _rw, _rh = crop_right_16_9(frame)
         dr = _shift_detection(analyze(right_slice), rx_off)
-        if dr.action_button is not None or dr.scene in ("action", "encyclopedia", "item_detail", "result_continue", "reward_continue"):
+        if (
+            dr.track_present
+            or dr.tap
+            or dr.action_button is not None
+            or dr.scene in ("action", "encyclopedia", "item_detail", "result_continue", "reward_continue")
+        ):
             return dr
     return d
 
@@ -806,6 +811,7 @@ def run_mobile_fishing(
     minigame_seen = False
     lost_since: float | None = None
     last_ocr_check = 0.0
+    prev_scene = ""
 
     def _set_hold(want: bool, sw: int, sh: int, pt_px: tuple[int, int] | None = None) -> None:
         nonlocal holding
@@ -858,6 +864,9 @@ def run_mobile_fishing(
             fh, fw = frame.shape[:2]
             d = analyze_wide(frame)
             now = time.perf_counter()
+            if d.scene != prev_scene:
+                logger.info("移动钓鱼·场景切换：%s -> %s", prev_scene or "init", d.scene)
+                prev_scene = d.scene
 
             # 非拉条状态每 1.2s 执行一次 OCR 0 钻石检查
             if not d.track_present and getattr(nav, "ocr", None) is not None and (now_mono - last_ocr_check) >= 1.2:

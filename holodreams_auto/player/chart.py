@@ -2911,8 +2911,8 @@ def compile_6key_plan(
     )
 
 
-_HUMANIZE_SAFE_REASONS = frozenset(("tap", "flick"))
-_HUMANIZE_SAFE_UP_REASONS = frozenset(("tap_up", "flick_up", "tap", "flick"))
+_HUMANIZE_SAFE_REASONS = frozenset(("tap",))
+_HUMANIZE_SAFE_UP_REASONS = frozenset(("tap_up", "tap"))
 _HUMANIZE_SLIDE_GUARD_REASONS = frozenset(("slide_switch", "slide_switch_tap", "hold_flick_end", "hold_start"))
 
 
@@ -2924,11 +2924,11 @@ def apply_humanize_to_plan(
     max_ms: float = 42.0,
     rng: random.Random | None = None,
 ) -> tuple[Any, dict[str, Any]]:
-    """纯函数：从 ``ChartPlan`` / ``TouchChartPlan`` 中随机挑选最多 ``count`` 颗安全孤立单键施加 ``±[min_ms, max_ms]`` 偏移。
+    """纯函数：从 ``ChartPlan`` / ``TouchChartPlan`` 中随机挑选最多 ``count`` 颗安全孤立普通单键施加 ``±[min_ms, max_ms]`` 偏移。
 
     安全不变量：
     - 绝不原地修改入参 ``plan``，便于 ``--loop`` 连续多局每局独立重新抽签；
-    - 仅挑选 ``reason in ("tap", "flick")`` 且同键紧邻配对 ``down/up`` 的单键（绝不触碰长条/换轨/尾滑/短连按）；
+    - 仅挑选 ``reason == "tap"`` 且同键紧邻配对 ``down/up`` 的普通单键（排除所有 ``flick`` 上滑、长条/换轨/尾滑/短连按）；
     - 跳过开局首拍（``note_time_s <= first_note_time_s + 0.5``）；
     - 跨键滑条保护：``[down.time_s, up.time_s]`` 前后 ``0.15s`` 内，同键或邻键 ``k ± 1`` 存在滑条/长条关键事件则排除；
     - 贪心动态防撞：实时校验已偏移邻居区间，保证同键前后间隔严格 ``>= 18ms`` 且 ``new_down >= 0.0``；
@@ -3725,7 +3725,7 @@ def compile_chart_to_touch(
     )
 
 
-_TOUCH_HUMANIZE_SAFE_KINDS = frozenset(("tap", "flick"))
+_TOUCH_HUMANIZE_SAFE_KINDS = frozenset(("tap",))
 _TOUCH_SLIDE_REASONS = frozenset(("slide_start", "slide_move", "slide_end", "slide_flick_move", "slide_flick_up"))
 
 
@@ -3737,11 +3737,11 @@ def apply_humanize_to_touch_plan(
     max_ms: float = 42.0,
     rng: random.Random | None = None,
 ) -> tuple[TouchChartPlan, dict[str, Any]]:
-    """纯函数：对 :class:`TouchChartPlan` 中最多 ``count`` 颗安全孤立单键施加 ``±[min_ms, max_ms]`` 偏移。
+    """纯函数：对 :class:`TouchChartPlan` 中最多 ``count`` 颗安全孤立普通单键施加 ``±[min_ms, max_ms]`` 偏移。
 
     安全不变量：
     - 绝不原地修改入参 ``plan``；
-    - 仅偏移归属于孤立 ``tap`` / ``flick`` 的完整 ``note_id`` 事件组，绝不触碰任何长条/尾滑；
+    - 仅偏移归属于孤立普通 ``tap``（事件 ``reason in ("tap", "tap_up")``）的完整 ``note_id`` 事件组，绝不触碰任何 ``flick`` 上滑/长条/尾滑；
     - 跳过开局首拍（``note_time_s <= first_note_time_s + 0.5``）；
     - 滑条邻域保护：前后 ``0.15s`` 且横向 ``<= 3.0`` 小格内存在长条事件则跳过；
     - 同指动态防撞：实时校验同指前后事件间隔严格 ``>= 18ms`` 且 ``new_down >= 0.0``。
@@ -3822,6 +3822,8 @@ def apply_humanize_to_touch_plan(
                 continue
             evs = [plan.events[i] for i in note_event_indices[nid]]
             if any(e.reason in _TOUCH_SLIDE_REASONS for e in evs):
+                continue
+            if any(e.reason not in ("tap", "tap_up") for e in evs):
                 continue
             down_ev = next((e for e in evs if e.op == "down"), None)
             if down_ev is None or down_ev.note_time_s <= (first_note_time_s + 0.5):

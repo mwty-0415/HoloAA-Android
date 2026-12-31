@@ -35,9 +35,13 @@ from .high_low import (
     detect_high_low_state,
     evaluate_category5,
     find_all_card_rects,
+    is_success_prompt,
     parse_card_rank,
+    read_daily_record,
     recognize_hand_wide,
+    record_day,
     run_mobile_high_low,
+    write_daily_record,
 )
 from .puka_fight import (
     EMPTY,
@@ -62,6 +66,7 @@ from .puka_fight import (
     PukaVision,
     apply_move as apply_puka_move,
     cell_design_xy,
+    generate_legal_moves as generate_puka_legal_moves,
     generate_pseudo_moves as generate_puka_moves,
     infer_single_move as infer_puka_single_move,
     initial_board as initial_puka_board,

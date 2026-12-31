@@ -832,8 +832,13 @@ class TestAndroidLocalMilestoneM0(unittest.TestCase):
                 self.assertIn("holodreams_auto/assets/fishing/tap_letters.png", names)
                 self.assertIn("holodreams_auto/assets/high_low/joker_card.png", names)
                 self.assertIn("holodreams_auto/assets/high_low/icons/tpl_replace.png", names)
+                self.assertIn("holodreams_auto/assets/high_low/icons/zh/start_zh.png", names)
+                self.assertIn("holodreams_auto/assets/high_low/icons/zh/success_zh.png", names)
+                self.assertIn("holodreams_auto/assets/high_low/icons/zh/chance_zh.png", names)
+                zh_pngs = [n for n in names if n.startswith("holodreams_auto/assets/high_low/icons/zh/") and n.endswith(".png")]
+                self.assertEqual(len(zh_pngs), 8)
                 hl_pngs = [n for n in names if n.startswith("holodreams_auto/assets/high_low/") and n.endswith(".png")]
-                self.assertEqual(len(hl_pngs), 46)
+                self.assertEqual(len(hl_pngs), 54)
                 for bad in EXCLUDED_FILENAMES:
                     self.assertFalse(any(n.endswith("/" + bad) or n == bad for n in names), f"不应打包 {bad}")
                 self.assertFalse(any("__pycache__" in n or n.endswith(".pyc") for n in names))
@@ -1192,11 +1197,12 @@ class TestAndroidLocalMilestoneM0(unittest.TestCase):
         from holodreams_auto.nav.screens import Screen
         from holodreams_auto.result_reader import OcrItem
 
-        # 1) 验证 46 张通用模板全部存在且 CardRecognizer 正常加载
+        # 1) 验证 46 张通用模板 + 8 张 zh 模板（共 54 张）全部存在且 CardRecognizer 正常加载
         all_tpl_pngs = list(ASSET_DIR.rglob("*.png"))
-        self.assertEqual(len(all_tpl_pngs), 46)
+        self.assertEqual(len(all_tpl_pngs), 54)
         rec = CardRecognizer(ASSET_DIR)
         self.assertEqual(len(rec.icons), 5)
+        self.assertEqual(len(rec.zh_icons), 8)
         self.assertEqual(len(rec.suit_templates), 4)
 
         # 2) 动态加载 third_party/high_low/poker_core.py（无 numba 时用空装饰器垫片）交叉对账 12 组典型手牌
@@ -1376,20 +1382,26 @@ class TestAndroidLocalMilestoneM0(unittest.TestCase):
         wide_hold = wide_2000.copy()
         wide_hold[:, 200:1800] = cv2.resize(table_with_btn, (1600, 900), interpolation=cv2.INTER_AREA)
         hl_nav._seq[1] = (wide_hold, [OcrItem(600, 580, 100, 30, "换牌")])
-        hl_flow_res = run_mobile_high_low(hl_nav, strategy="legacy", auto_nav=False, recognizer_override=rec)
-        self.assertEqual(hl_flow_res["fails"], 1)
-        self.assertTrue(any("押注并开始" in lbl for _, lbl in hl_nav.taps))
-        self.assertTrue(any("换牌" in lbl for _, lbl in hl_nav.taps))
-        self.assertGreaterEqual(hl_nav._dt.released, 1)
+        with tempfile.TemporaryDirectory() as td_hl:
+            hl_rec_path = Path(td_hl) / "hl_daily.json"
+            hl_flow_res = run_mobile_high_low(
+                hl_nav, strategy="legacy", auto_nav=False, recognizer_override=rec, record_path=hl_rec_path
+            )
+            self.assertEqual(hl_flow_res["fails"], 1)
+            self.assertTrue(any("押注并开始" in lbl for _, lbl in hl_nav.taps))
+            self.assertTrue(any("换牌" in lbl for _, lbl in hl_nav.taps))
+            self.assertGreaterEqual(hl_nav._dt.released, 1)
 
-        # 0 钻石拦截
-        hl_danger = _HlFlowNav([
-            (blank_2000, [OcrItem(520, 320, 240, 30, "消耗红色钻石继续"), OcrItem(440, 540, 90, 30, "取消")]),
-        ])
-        hl_dres = run_mobile_high_low(hl_danger, auto_nav=False, recognizer_override=rec)
-        self.assertTrue(hl_dres["danger_blocked"])
-        self.assertTrue(any("安全取消付费提示" in lbl for _, lbl in hl_danger.taps))
-        self.assertGreaterEqual(hl_danger._dt.released, 1)
+            # 0 钻石拦截
+            hl_danger = _HlFlowNav([
+                (blank_2000, [OcrItem(520, 320, 240, 30, "消耗红色钻石继续"), OcrItem(440, 540, 90, 30, "取消")]),
+            ])
+            hl_dres = run_mobile_high_low(
+                hl_danger, auto_nav=False, recognizer_override=rec, record_path=Path(td_hl) / "hl_danger.json"
+            )
+            self.assertTrue(hl_dres["danger_blocked"])
+            self.assertTrue(any("安全取消付费提示" in lbl for _, lbl in hl_danger.taps))
+            self.assertGreaterEqual(hl_danger._dt.released, 1)
 
     def test_mobile_fishing_real_port_16_9_and_20_9_vision_control_and_guard(self) -> None:
         """自动钓鱼 1:1 真移植对账：竖直金条/玩家条/青蓝鱼、粉红 TAP 咬钩、20:9 右锚按钮复检、控制与停机释放。"""
@@ -1829,6 +1841,496 @@ class TestAndroidLocalMilestoneM0(unittest.TestCase):
         self.assertEqual(pts20["活动任务·红点分页"], (500 - 52, 138))
         self.assertEqual(pts20["活动任务·红点章节"], (700 - 44, 208))
         self.assertEqual(pts20["活动任务·左侧分页"], (200 - 44, 238))
+
+    def test_holowork_20_9_cyan_lit_right_roi_and_full_frame_confirm(self) -> None:
+        """硬单测：Holowork 亮青 vs 实机禁用暗青(V=215)、20:9 右锚推荐设置(x=912)、全图无推荐设置确认与跨行通知。"""
+        from holodreams_auto.config import Config
+        from holodreams_auto.nav.daily import DailyMixin
+        from holodreams_auto.nav.navigator import GameNavigator
+        from holodreams_auto.nav.screens import Screen
+        from holodreams_auto.result_reader import OcrItem
+
+        # 1) _cyan_btn_lit：20:9 宽屏下区分实机禁用暗青 BGR=[215,159,53] 与可点亮青 BGR=[255,203,68]
+        def _btn_frame(bgr: tuple[int, int, int]) -> np.ndarray:
+            f = np.zeros((720, 1600, 3), dtype=np.uint8)
+            f[580:690, 1100:1550] = bgr
+            return f
+
+        probe_nav = GameNavigator(Config(), source=None, touch=None, ocr=None)
+        btn = OcrItem(1085, 630, 90, 24, "统一设置")
+        probe_nav._frame = _btn_frame((255, 203, 68))
+        self.assertTrue(probe_nav._cyan_btn_lit(btn))
+        probe_nav._frame = _btn_frame((215, 159, 53))
+        self.assertFalse(probe_nav._cyan_btn_lit(btn), "实机禁用暗青 BGR=[215,159,53] 绝不能误判亮起")
+
+        # 2) _next_park_notice 兼容跨行拆框「有Holowork」+「可以执行。」与字符轻度误识
+        split_items = [
+            OcrItem(70, 126, 140, 24, "有Hol0work"),
+            OcrItem(70, 152, 120, 24, "可以执行。"),
+        ]
+        nxt = DailyMixin._next_park_notice(split_items, set())
+        self.assertIsNotNone(nxt)
+        assert nxt is not None
+        self.assertEqual(nxt[0], "holowork")
+
+        # 3) 20:9 实机推荐设置 x=912（右锚 ROI）+ 点击决定后全图仍残留「推荐设置」绝不假判成功
+        lit_f = _btn_frame((255, 203, 68))
+        dim_f = _btn_frame((215, 159, 53))
+        hw_title = OcrItem(105, 50, 167, 32, "holowork")
+
+        class _Hw20Nav(GameNavigator):
+            def __init__(self, seq) -> None:
+                super().__init__(Config(), source=None, touch=None, ocr=None)
+                self._seq = list(seq)
+                self._idx = 0
+                self.taps: list[str] = []
+                self._frame, self._items = self._seq[0]
+
+            def _sleep(self, _s: float) -> None:
+                pass
+
+            def _dismiss(self, screen, items) -> bool:
+                return False
+
+            def look(self, still_ok: bool = False):
+                self._frame, self._items = self._seq[min(self._idx, len(self._seq) - 1)]
+                if self._idx + 1 < len(self._seq):
+                    self._idx += 1
+                return Screen.UNKNOWN, self._items
+
+            def tap(self, pt, what: str = "") -> None:
+                self.taps.append(what)
+
+        # 场景 A：推荐设置在 20:9 右锚 x=912，点击决定后出现 WORKING START -> 成功
+        ok_nav = _Hw20Nav([
+            (lit_f, [hw_title, OcrItem(1085, 630, 90, 24, "统一设置")]),
+            (dim_f, [hw_title, OcrItem(880, 630, 80, 24, "推荐设置"), OcrItem(1085, 630, 80, 24, "决定")]),
+            (lit_f, [hw_title, OcrItem(880, 630, 80, 24, "推荐设置"), OcrItem(1085, 630, 80, 24, "决定")]),
+            (dim_f, [OcrItem(500, 320, 280, 40, "WORKING START")]),
+        ])
+        self.assertTrue(ok_nav._dispatch_holowork())
+        self.assertEqual(ok_nav.taps, ["Holowork·统一设置", "Holowork·推荐设置", "Holowork·决定"])
+
+        # 场景 B：点决定后界面未跳转（全图仍存在推荐设置）-> 严禁假判成功，应返回 False
+        stuck_nav = _Hw20Nav([
+            (lit_f, [hw_title, OcrItem(1085, 630, 90, 24, "统一设置")]),
+            (lit_f, [hw_title, OcrItem(880, 630, 80, 24, "推荐设置"), OcrItem(1085, 630, 80, 24, "决定")]),
+            (lit_f, [hw_title, OcrItem(880, 630, 80, 24, "推荐设置"), OcrItem(1085, 630, 80, 24, "决定")]),
+        ])
+        self.assertFalse(stuck_nav._dispatch_holowork())
+
+    def test_20_9_punchhole_minimap_gift_mask_and_daily_early_stop(self) -> None:
+        """硬单测：20:9 挖孔屏小地图自定位与礼物屏蔽、finger=9 高度等比转向、日常动作后即检早停、20:9 活动页判断。"""
+        from holodreams_auto.config import Config
+        from holodreams_auto.nav.navigator import GameNavigator
+        from holodreams_auto.nav.park_mover import (
+            BTN_PARK_JUMP,
+            POINTER_FINGER,
+            CapsuleNavController,
+            _GIFT_MASK_BASE,
+            angle_diff_deg,
+            detect_gift_icon,
+            detect_minimap_center_h720,
+            estimate_minimap_camera_yaw,
+            jump,
+            turn_camera,
+            turn_camera_to_yaw,
+            walk_holo_home_to_gift,
+        )
+        from holodreams_auto.nav.screens import Screen, wide_point
+        from holodreams_auto.result_reader import OcrItem
+
+        # 1) 20:9 左挖孔屏 (1600×720) 小地图中心位于 (212, 129) 且保持正圆不畸变
+        def _make_wide_minimap(yaw_deg: float, cx: int = 212, cy: int = 129, w: int = 1600, h: int = 720) -> np.ndarray:
+            img = np.full((h, w, 3), (35, 35, 45), dtype=np.uint8)
+            yy, xx = np.mgrid[0:h, 0:w]
+            r = np.hypot(xx - cx, yy - cy)
+            in_disk = r <= 62
+            img[in_disk] = (180, 175, 165)  # 明亮地图圆盘（B-R≈15）
+            ang = np.degrees(np.arctan2(xx - cx, -(yy - cy)))
+            diff = np.abs(((ang - yaw_deg + 180.0) % 360.0) - 180.0)
+            in_cone = (r >= 20) & (r <= 58) & (diff <= 42.0)
+            img[in_cone] = (245, 200, 120)  # 蓝白视锥（B-R≈125）
+            return img
+
+        f_k60 = _make_wide_minimap(-95.0, cx=212, cy=129, w=1600, h=720)
+        mm_c = detect_minimap_center_h720(f_k60)
+        self.assertIsNotNone(mm_c)
+        assert mm_c is not None
+        self.assertLessEqual(abs(mm_c[0] - 212.0), 8.0)
+        self.assertLessEqual(abs(mm_c[1] - 129.0), 8.0)
+        got_yaw = estimate_minimap_camera_yaw(f_k60)
+        self.assertIsNotNone(got_yaw)
+        assert got_yaw is not None
+        self.assertLessEqual(abs(angle_diff_deg(-95.0, got_yaw)), 8.0)
+
+        # 2) detect_gift_icon：20:9 挖孔小地图内即使贴一个白色礼物状纹理也绝不误检为 🎁；屏幕中右真 🎁 正常检出
+        f_k60_decoy = f_k60.copy()
+        tpl34 = cv2.resize(_GIFT_MASK_BASE, (34, 35), interpolation=cv2.INTER_AREA) > 0.5
+        # 在挖孔小地图中心右缘 (235, 130) 贴入高对比假 🎁（超出旧 16:9 屏蔽圆，但落在新 20:9 动态屏蔽圆内）
+        f_k60_decoy[115:150, 225:259] = (30, 30, 30)
+        f_k60_decoy[115:150, 225:259][tpl34] = (250, 250, 250)
+        self.assertIsNone(detect_gift_icon(f_k60_decoy), "20:9 挖孔小地图内的白色图案绝不能误判为 🎁")
+
+        # 3) turn_camera 使用 finger=9 + 高度等比缩放（20:9 1600×720 滑动位移不放大 1.25×）+ jump 右锚
+        class _WideTouch:
+            def __init__(self) -> None:
+                self.fingers: set[int] = set()
+                self.xs: list[int] = []
+
+            def down(self, f, x, y):
+                self.fingers.add(f)
+                self.xs.append(x)
+
+            def move(self, f, x, y):
+                self.fingers.add(f)
+                self.xs.append(x)
+
+            def up(self, f):
+                self.fingers.add(f)
+
+            def flush(self):
+                pass
+
+        class _WideCamNav:
+            def __init__(self) -> None:
+                self.touch = _WideTouch()
+                self.source = type("_S", (), {"size": (1600, 720)})()
+                self._frame = np.zeros((720, 1600, 3), dtype=np.uint8)
+                self.taps: list[tuple[int, int]] = []
+
+            def _sleep(self, _s: float) -> None:
+                pass
+
+            def tap(self, pt, _what: str = "") -> None:
+                self.taps.append((int(pt[0]), int(pt[1])))
+
+        wnav = _WideCamNav()
+        turn_camera(wnav, 30.0)
+        self.assertEqual(wnav.touch.fingers, {POINTER_FINGER})
+        dx_wide = abs(wnav.touch.xs[-1] - wnav.touch.xs[0])
+        self.assertLessEqual(abs(dx_wide - round(30.0 * 2.2)), 4)
+        jump(wnav)
+        self.assertEqual(wnav.taps[0], wide_point(BTN_PARK_JUMP, 1600, 720, anchor="right"))
+
+        # 4) 早停机制：turn_camera_to_yaw(stop_if) 首转命中即停；CapsuleNavController.step 绝不递归连步；_claim_park_scene 2 步出气泡即停
+        class _StopTurnNav:
+            def __init__(self) -> None:
+                self.stop = threading.Event()
+                self._frame = _make_wide_minimap(-75.0, cx=142, cy=129, w=1280, h=720)
+                self.turn_cnt = 0
+
+            def _turn_camera(self, _deg: float) -> None:
+                self.turn_cnt += 1
+
+            def look(self, still_ok: bool = False):
+                return Screen.HOME, []
+
+        st_nav = _StopTurnNav()
+        ok_early = turn_camera_to_yaw(st_nav, -150.0, max_iters=5, stop_if=lambda: st_nav.turn_cnt >= 1)
+        self.assertTrue(ok_early)
+        self.assertEqual(st_nav.turn_cnt, 1, "stop_if 命中后应立刻停转不再继续迭代")
+
+        # CapsuleNavController claw_back 达 2 步切换 claw_right 时绝不递归多走一步
+        class _CapSim:
+            def __init__(self) -> None:
+                self._frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+                self.walks: list[tuple[int, int]] = []
+
+            def _walk_step(self, dx, dy, hs, settle_s=None):
+                self.walks.append((dx, dy))
+
+        csim = _CapSim()
+        ctrl = CapsuleNavController()
+        ctrl.reset_for_claw_backup(csim._frame)
+        self.assertTrue(ctrl.step(csim))
+        self.assertEqual(len(csim.walks), 1)
+        self.assertTrue(ctrl.step(csim))
+        self.assertEqual(len(csim.walks), 2)
+        # 第 3 次 step 仅切换阶段 claw_back -> claw_right 并立即返回外层检气泡，不连走第 3 步
+        self.assertTrue(ctrl.step(csim))
+        self.assertEqual(ctrl.stage, "claw_right")
+        self.assertEqual(len(csim.walks), 2)
+
+        # _claim_park_scene 室外礼物第 2 短步出气泡即早停点击（绝不死板走完 4~5 步）
+        class _EarlyGiftNav(GameNavigator):
+            def __init__(self) -> None:
+                super().__init__(Config(), source=None, touch=None, ocr=None)
+                self._frame = np.zeros((720, 1600, 3), dtype=np.uint8)
+                self.walks = 0
+                self.taps: list[str] = []
+
+            def _sleep(self, _s: float) -> None:
+                pass
+
+            def _wait_park_load(self, want_holowork: bool = False) -> bool:
+                return True
+
+            def _walk_step(self, dx, dy, hold_s=0.4, *, settle_s=0.45):
+                self.walks += 1
+
+            def look(self, still_ok: bool = False):
+                its = [OcrItem(920, 410, 80, 28, "礼物")] if self.walks >= 2 else []
+                self._items = its
+                return Screen.HOME, its
+
+            def tap(self, pt, what: str = "") -> None:
+                self.taps.append(what)
+
+            def _settle_park_interact(self, timeout_s: float = 15.0) -> bool:
+                return True
+
+        eg_nav = _EarlyGiftNav()
+        self.assertTrue(eg_nav._claim_park_scene("gift"))
+        self.assertEqual(eg_nav.walks, 2, "第 2 短步出现气泡应立刻停步点击")
+
+        # 5) 20:9 下 _is_event_top / _is_event_missions 走 self._wr(...)
+        ev_w_nav = GameNavigator(Config(), source=None, touch=None, ocr=None)
+        ev_w_nav._frame = np.zeros((720, 1600, 3), dtype=np.uint8)
+        # 20:9 右锚 EVENT_GO_ROI: x∈[944, 1264]，在 x=1220 放 GO
+        self.assertTrue(ev_w_nav._is_event_top([OcrItem(1200, 620, 50, 30, "GO")]))
+        # 20:9 居中 EVENT_CH_ALL_ROI: x∈[432, 608]，在 x=480 放 ALL
+        self.assertTrue(ev_w_nav._is_event_missions([OcrItem(90, 25, 60, 28, "任务"), OcrItem(470, 170, 40, 26, "ALL")]))
+
+    def test_high_low_zh_templates_success_prompt_persistence_and_no_fake_fallbacks(self) -> None:
+        """硬单测：猜高低 is_success_prompt 不把「挑战加倍成功的话」误判、daily_accounting 持久化、无白牌不盲点 HIGH、不拿 expected 假入账。"""
+        from datetime import datetime
+        from holodreams_auto.config import Config
+        from holodreams_auto.mobile_games.high_low import (
+            ASSET_DIR,
+            CardRecognizer,
+            detect_high_low_state,
+            is_success_prompt,
+            read_daily_record,
+            record_day,
+            run_mobile_high_low,
+            write_daily_record,
+        )
+        from holodreams_auto.nav.navigator import GameNavigator
+        from holodreams_auto.nav.screens import Screen
+        from holodreams_auto.result_reader import OcrItem
+
+        rec = CardRecognizer(ASSET_DIR)
+        self.assertEqual(len(rec.zh_icons), 8)
+
+        # 1) 构造 20:9 (2000×900) 含 chance_zh 模板的帧 + OCR 含「挑战加倍成功的话」-> is_success_prompt 必为 False！
+        def _paste_zh_tpl(key: str) -> np.ndarray:
+            canvas = np.full((1080, 1920, 3), 20, dtype=np.uint8)
+            tpl = rec.zh_icons[key]
+            th, tw = tpl.shape[:2]
+            bgr_tpl = cv2.cvtColor(tpl, cv2.COLOR_GRAY2BGR)
+            canvas[200 : 200 + th, 500 : 500 + tw] = bgr_tpl
+            wide = np.full((900, 2000, 3), 20, dtype=np.uint8)
+            wide[:, 200:1800] = cv2.resize(canvas, (1600, 900), interpolation=cv2.INTER_AREA)
+            return wide
+
+        f_chance = _paste_zh_tpl("chance")
+        f_success = _paste_zh_tpl("success")
+        self.assertFalse(is_success_prompt(f_chance, rec), "chance_zh 帧严禁误判为翻倍成功态")
+        self.assertTrue(is_success_prompt(f_success, rec), "success_zh 帧应准确判为翻倍成功态")
+        self.assertEqual(detect_high_low_state(f_chance, [OcrItem(400, 300, 300, 30, "挑战加倍成功的话奖励翻倍")], rec), "ASK_CHALLENGE")
+
+        # 2) 永久删除「两对以上可获得加倍/翻倍」误判，且 START_BET / HOLD_CARDS 优先于 ASK_CHALLENGE
+        blank = np.zeros((900, 2000, 3), dtype=np.uint8)
+        self.assertEqual(detect_high_low_state(blank, [OcrItem(400, 120, 300, 30, "两对以上可获得加倍机会")], rec), "UNKNOWN")
+        self.assertEqual(detect_high_low_state(blank, [OcrItem(400, 580, 140, 30, "押注并开始游戏"), OcrItem(400, 120, 220, 30, "加倍挑战说明")], rec), "START_BET")
+        self.assertEqual(detect_high_low_state(blank, [OcrItem(400, 580, 100, 30, "替换"), OcrItem(400, 120, 220, 30, "加倍挑战说明")], rec), "HOLD_CARDS")
+
+        # 3) daily_accounting 持久化（同日延续，04:00 跨日重置）
+        with tempfile.TemporaryDirectory() as td:
+            rp = Path(td) / "high_low_daily_coins.json"
+            day1 = record_day(datetime(2026, 12, 31, 12, 0))
+            day_before_4am = record_day(datetime(2027, 1, 1, 3, 30))
+            day_after_4am = record_day(datetime(2027, 1, 1, 4, 5))
+            self.assertEqual(day1, day_before_4am)
+            self.assertNotEqual(day1, day_after_4am)
+            write_daily_record(rp, {"date": day1, "day_start_hour": 4, "coins": 6400, "fails": 2, "wins": 1, "wins_complete": True, "phased_stage": 2})
+            reloaded = read_daily_record(rp, today=day1)
+            self.assertEqual(reloaded["coins"], 6400)
+            self.assertEqual(reloaded["phased_stage"], 2)
+            rolled = read_daily_record(rp, today=day_after_4am)
+            self.assertEqual(rolled["coins"], 0)
+            self.assertEqual(rolled["phased_stage"], 0)
+
+            # 4) 无白牌绝不盲点 HIGH；RESULT 读不到真实数字绝不拿 expected 假入账
+            class _StrictHlNav(GameNavigator):
+                def __init__(self, seq) -> None:
+                    super().__init__(Config(), source=None, touch=None, ocr=None)
+                    self._seq = list(seq)
+                    self._idx = 0
+                    self.taps: list[str] = []
+
+                def _sleep(self, _s: float) -> None:
+                    pass
+
+                def tap(self, _pt, what: str = "") -> None:
+                    self.taps.append(what)
+
+                def look(self, still_ok: bool = False):
+                    if self._idx >= len(self._seq):
+                        self.stop.set()
+                        return Screen.UNKNOWN, []
+                    frm, its = self._seq[self._idx]
+                    self._idx += 1
+                    self._frame = frm
+                    self._items = its
+                    return Screen.UNKNOWN, its
+
+            no_card_nav = _StrictHlNav([
+                (blank, [OcrItem(400, 450, 80, 30, "HIGH"), OcrItem(400, 550, 80, 30, "LOW")]),
+                (blank, [OcrItem(400, 450, 80, 30, "HIGH"), OcrItem(400, 550, 80, 30, "LOW")]),
+            ])
+            run_mobile_high_low(no_card_nav, auto_nav=False, recognizer_override=rec, record_path=Path(td) / "no_blind.json")
+            self.assertEqual(no_card_nav.taps, [], "HIGH_LOW 未识别到白牌时严禁盲点 HIGH")
+
+            fake_res_nav = _StrictHlNav([(blank, [OcrItem(500, 300, 120, 30, "获得代币")])] * 3)
+            res_out = run_mobile_high_low(fake_res_nav, auto_nav=False, recognizer_override=rec, record_path=Path(td) / "no_fake.json")
+            self.assertEqual(res_out["wins"], 0, "RESULT 读不到真实数字时绝不能假入账")
+            self.assertEqual(res_out["coins_collected"], 0)
+
+    def test_puka_csharp_aligned_solver_guards_and_fishing_right_slice(self) -> None:
+        """硬单测：浮排叶子吃王判杀 + 禁送王 + 3x4开局最优 + t_sqs置信度排序 + 4s动画/死锁/打入前实机复核 + 钓鱼右切片轨道。"""
+        from holodreams_auto.config import Config
+        from holodreams_auto.mobile_games.fishing import analyze_wide as analyze_fishing_wide
+        from holodreams_auto.mobile_games.puka_fight import (
+            EMPTY,
+            P1_DOLPHIN,
+            P1_LEADER,
+            P1_TURTLE,
+            P1_WHALE,
+            P2_DOLPHIN,
+            P2_LEADER,
+            P2_TURTLE,
+            P2_WHALE,
+            HandSlotIcon,
+            PukaAnimalShogiSolver,
+            PukaBoardObservation,
+            PukaMatchTracker,
+            PukaScreenPhase,
+            PukaVision,
+            _MATE_THRESHOLD,
+            _can_capture_leader,
+            apply_move,
+            generate_legal_moves,
+            initial_board,
+            initial_hands,
+            run_mobile_puka_fight,
+        )
+        from holodreams_auto.nav.navigator import GameNavigator
+        from holodreams_auto.nav.screens import Screen
+        from holodreams_auto.result_reader import OcrItem
+
+        solver = PukaAnimalShogiSolver()
+        h0 = initial_hands()
+
+        # 1) 3×4 先手开局必走 PC 全解库最优开局（绿帽 (5) 吃敌绿帽 (6)）
+        open_a = solver.analyze(initial_board(3), h0, 1, rows=3)
+        assert open_a.best_move is not None
+        self.assertEqual((open_a.best_move.from_sq, open_a.best_move.to_sq, open_a.best_move.piece), (5, 6, P1_TURTLE))
+
+        # 2) 叶子 depth<=0 吃王必直接判杀（返回 >= _MATE_THRESHOLD），绝不仅在静态估值加 220 分
+        b_leaf = [EMPTY] * 12
+        b_leaf[4] = P1_LEADER
+        b_leaf[6] = P1_DOLPHIN
+        b_leaf[7] = P2_LEADER
+        sc_leaf, _, _ = solver._negamax(tuple(b_leaf), tuple(h0), 1, 3, 0, 1, -30000, 30000, time.perf_counter() + 1.0, {})
+        self.assertGreaterEqual(sc_leaf, _MATE_THRESHOLD, "depth<=0 叶子能吃敌王必须直接返回必胜杀分")
+
+        # 3) 禁贪吃送王：我王在 (1,0)=4，敌蓝帽在 (0,1)=1 威胁我王，我方粉帽在 (2,2)=10 可贪吃 (1,2)=6 但放任送王（敌王在远处 (0,3)=3）
+        b_trap = [EMPTY] * 12
+        b_trap[4] = P1_LEADER
+        b_trap[1] = P2_WHALE  # 斜吃 (1,0)=4
+        b_trap[10] = P1_DOLPHIN
+        b_trap[6] = P2_DOLPHIN  # 诱饵：我粉帽 (10) 可贪吃 (6)，但吃完我王即被 (1) 吃掉！
+        b_trap[3] = P2_LEADER
+        safe_mvs, imm_w = generate_legal_moves(b_trap, h0, 1, rows=3)
+        self.assertIsNone(imm_w)
+        self.assertTrue(all(not _can_capture_leader(m.next_board, 2, 3) for m in safe_mvs), "严禁保留任何走完后送王的走法")
+        self.assertFalse(any(m.from_sq == 10 and m.to_sq == 6 for m in safe_mvs), "严禁贪吃 (6) 放任敌蓝帽吃我王")
+        trap_a = solver.analyze(b_trap, h0, 1, rows=3, time_budget_s=0.3)
+        assert trap_a.best_move is not None
+        nb_t, _, _, _ = apply_move(b_trap, h0, 1, trap_a.best_move.from_sq, trap_a.best_move.to_sq, trap_a.best_move.piece, rows=3)
+        self.assertFalse(_can_capture_leader(nb_t, 2, 3))
+
+        # 4) t_sqs 置信度排序降级验证（保证低置信度格被降级、高置信度真棋子不被格子号误覆盖）
+        vis_src = Path("holodreams_auto/mobile_games/puka_fight.py").read_text(encoding="utf-8")
+        self.assertIn("t_sqs.sort(key=_alt_margin, reverse=True)", vis_src)
+
+        # 5) 5 大 runner 守卫：打入手牌前实机底部无该子 -> 自动校准并改走盘面合法步（绝不盲点空槽）
+        class _PukaGuardTouch:
+            def __init__(self) -> None:
+                self.taps: list[tuple[int, int]] = []
+                self.released = 0
+
+            def down(self, f, x, y):
+                self.taps.append((x, y))
+
+            def up(self, f):
+                pass
+
+            def flush(self):
+                pass
+
+            def release_all(self):
+                self.released += 1
+
+        # 构造盘面：我方缺 1 蓝帽，tracker 假定手牌有蓝帽，但实机 p1_hand_icons 为空 -> 求解器若建议打入必被校准重算
+        b_drop_guard = [EMPTY] * 12
+        b_drop_guard[4] = P1_LEADER
+        b_drop_guard[11] = P2_LEADER
+        b_drop_guard[10] = P2_TURTLE
+        fake_obs_no_hand = PukaBoardObservation(
+            rows=3,
+            board=tuple(b_drop_guard),
+            hands=(1, 0, 0, 0, 0, 0),  # 故意给出错误初始手牌 1 蓝帽
+            turn_hint=1,
+            confidence=0.95,
+            cell_confidences=(0.95,) * 12,
+            has_both_leaders=True,
+            p1_hand_icons=(),  # 实机底部空无一物！
+            p2_hand_icons=(),
+        )
+
+        class _DropGuardNav(GameNavigator):
+            def __init__(self) -> None:
+                self._pt = _PukaGuardTouch()
+                super().__init__(Config(), source=None, touch=self._pt, ocr=None)  # type: ignore[arg-type]
+                self._frame = np.full((720, 1280, 3), 80, dtype=np.uint8)
+                self._cnt = 0
+
+            def look(self, still_ok: bool = False):
+                self._cnt += 1
+                if self._cnt >= 6:
+                    self.stop.set()
+                its = [OcrItem(580, 20, 120, 26, "我方的回合")]
+                self._items = its
+                return Screen.UNKNOWN, its
+
+        dg_nav = _DropGuardNav()
+        with mock.patch.object(PukaVision, "observe_board", return_value=fake_obs_no_hand), mock.patch(
+            "holodreams_auto.mobile_games.puka_fight.sleep_cancelable", return_value=False
+        ):
+            dg_res = run_mobile_puka_fight(dg_nav, board_size="3x4", auto_nav=False)
+        self.assertGreaterEqual(dg_res["moves_made"], 1)
+        # 确认点击的起手坐标不是底部手牌栏 (y=665)，而是盘面棋子 (y<560)
+        self.assertTrue(all(y < 600 for _, y in dg_nav._pt.taps), f"实机底部无手牌绝不能盲点手牌槽：{dg_nav._pt.taps}")
+
+        # 6) 自动钓鱼 20:9 右切片同时采纳 dr.track_present（当金色轨道位于宽屏偏右 x∈[1520..1620] 仅落在右切片内时）
+        def _hsv_bgr(h: int, s: int, v: int) -> tuple[int, int, int]:
+            px = cv2.cvtColor(np.uint8([[[h, s, v]]]), cv2.COLOR_HSV2BGR)[0, 0]
+            return int(px[0]), int(px[1]), int(px[2])
+
+        f20_rtrack = np.full((900, 2000, 3), (35, 25, 20), dtype=np.uint8)
+        # 右切片为 x∈[400..2000] (w=1600)；轨道放在全图 x=1500..1610（右切片内 x_rel=1100..1210 ∈ [0.60w,0.79w]，完全超出居中切片轨道 ROI 右缘 1464）
+        rtx, rty, rtw, rth = 1500, 80, 110, 680
+        cv2.rectangle(f20_rtrack, (rtx, rty), (rtx + rtw, rty + rth), _hsv_bgr(17, 220, 210), 10)
+        f20_rtrack[480:600, rtx + 18 : rtx + 58] = _hsv_bgr(28, 200, 240)
+        f20_rtrack[260:312, rtx + 16 : rtx + 66] = _hsv_bgr(94, 220, 230)
+        d_rt = analyze_fishing_wide(f20_rtrack)
+        self.assertTrue(d_rt.track_present, "20:9 右切片复检必须采纳 dr.track_present")
+        self.assertTrue(d_rt.minigame)
+        assert d_rt.player_center is not None
+        self.assertGreater(d_rt.player_center[0], 1500.0)
 
 
 if __name__ == "__main__":

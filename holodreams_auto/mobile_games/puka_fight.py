@@ -29,7 +29,7 @@ import numpy as np
 from ..geometry import is_wide_aspect
 from ..nav.daily import BTN_HOME, BTN_TOP_CLOSE, home_icon
 from ..nav.navigator import GameNavigator
-from ..nav.screens import Rect, Screen, _compact, center, in_roi, wide_roi
+from ..nav.screens import Rect, Screen, _compact, center, in_roi, wide_point, wide_roi
 from .viewport import (
     DESIGN_H,
     DESIGN_W,
@@ -443,21 +443,51 @@ class PukaMatchTracker:
 
 
 # ---------------------------------------------------------------------------
-# 2. 纯 Python 动物将棋 Alpha-Beta 求解器（替代 SolverServer.exe，<=0.25s）
+# 2. 纯 Python 动物将棋 Alpha-Beta 求解器（1:1 对齐 C# GameCore / SolverServer / Engine4x4）
 # ---------------------------------------------------------------------------
 
-_MATE = 50_000
+_MATE = 25_000
+_MATE_THRESHOLD = 23_000
 _EXACT = 0
 _LOWER = 1
 _UPPER = 2
-_MAT_BOARD: dict[int, int] = {
-    P1_LEADER: 10000, P2_LEADER: 10000,
-    P1_GOLD: 620, P2_GOLD: 620,
-    P1_WHALE: 420, P2_WHALE: 420,
-    P1_DOLPHIN: 420, P2_DOLPHIN: 420,
-    P1_TURTLE: 180, P2_TURTLE: 180,
+_MAX_QDEPTH = 4
+
+# 1:1 复刻 Engine4x4.cs BoardPieceVal / HandPieceVal
+_BOARD_PIECE_VAL: dict[int, int] = {
+    EMPTY: 0,
+    P1_LEADER: 0, P2_LEADER: 0,
+    P1_WHALE: 340, P2_WHALE: 340,
+    P1_DOLPHIN: 390, P2_DOLPHIN: 390,
+    P1_TURTLE: 175, P2_TURTLE: 175,
+    P1_GOLD: 480, P2_GOLD: 480,
 }
-_MAT_HAND: tuple[int, ...] = (380, 380, 160, 380, 380, 160)
+_HAND_PIECE_VAL: tuple[int, int, int] = (380, 430, 210)  # Whale, Dolphin, Turtle
+
+
+def _build_attack_masks(rows: int) -> dict[int, tuple[int, ...]]:
+    sq_count = rows * 4
+    out: dict[int, tuple[int, ...]] = {}
+    for pid, dirs in _PIECE_DIRS.items():
+        tbl: list[int] = []
+        for sq in range(sq_count):
+            r, c = sq >> 2, sq & 3
+            m = 0
+            for dr, dc in dirs:
+                nr, nc = r + dr, c + dc
+                if 0 <= nr < rows and 0 <= nc < 4:
+                    m |= 1 << ((nr << 2) | nc)
+            tbl.append(m)
+        out[pid] = tuple(tbl)
+    return out
+
+
+_ATK_MASKS_3 = _build_attack_masks(3)
+_ATK_MASKS_4 = _build_attack_masks(4)
+_COL3_MASK_3 = 0x0888
+_COL0_MASK_3 = 0x0111
+_COL3_MASK_4 = 0x8888
+_COL0_MASK_4 = 0x1111
 
 
 @dataclass(frozen=True)
@@ -482,22 +512,45 @@ class PukaAnalysis:
     status_reason: str
     best_move: PukaMove | None
     eval_score_cp: int = 0
+    depth_reached: int = 0
+
+
+def _compute_attack_mask(board: Sequence[int], is_p1: bool, rows: int) -> int:
+    atk_tbl = _ATK_MASKS_4 if rows == 4 else _ATK_MASKS_3
+    lo, hi = (1, 5) if is_p1 else (6, 10)
+    mask = 0
+    for sq, p in enumerate(board):
+        if lo <= p <= hi:
+            mask |= atk_tbl[p][sq]
+    return mask
 
 
 def _can_capture_leader(board: Sequence[int], attacker_turn: int, rows: int) -> bool:
     enemy_leader = P2_LEADER if attacker_turn == 1 else P1_LEADER
-    lo, hi = (1, 5) if attacker_turn == 1 else (6, 10)
-    sq_count = rows * 4
-    for sq in range(sq_count):
-        p = int(board[sq])
-        if p < lo or p > hi:
-            continue
-        r, c = sq >> 2, sq & 3
-        for dr, dc in _PIECE_DIRS[p]:
-            nr, nc = r + dr, c + dc
-            if 0 <= nr < rows and 0 <= nc < 4 and int(board[(nr << 2) | nc]) == enemy_leader:
-                return True
-    return False
+    el_sq = -1
+    for sq, p in enumerate(board):
+        if p == enemy_leader:
+            el_sq = sq
+            break
+    if el_sq < 0:
+        return False
+    atk_mask = _compute_attack_mask(board, attacker_turn == 1, rows)
+    return bool(atk_mask & (1 << el_sq))
+
+
+def _is_immediate_try_win_after_move(next_board: Sequence[int], mover_turn: int, rows: int) -> bool:
+    """1:1 复刻 Engine4x4.cs:IsImmediateTryWinAfterMove（己王进敌底线且敌方无法一步吃掉）。"""
+    my_leader = P1_LEADER if mover_turn == 1 else P2_LEADER
+    try_col = 3 if mover_turn == 1 else 0
+    ml_sq = -1
+    for sq, p in enumerate(next_board):
+        if p == my_leader:
+            ml_sq = sq
+            break
+    if ml_sq < 0 or (ml_sq & 3) != try_col:
+        return False
+    opp_atk = _compute_attack_mask(next_board, mover_turn != 1, rows)
+    return (opp_atk & (1 << ml_sq)) == 0
 
 
 def _terminal_winner(board: Sequence[int], turn_to_move: int, rows: int) -> int | None:
@@ -513,7 +566,6 @@ def _terminal_winner(board: Sequence[int], turn_to_move: int, rows: int) -> int 
         return 1
     if p1_l_sq < 0:
         return 2
-    # Try 规则：若一方王已抵达对方底线且轮到该方/对方无立即吃王手段，即获胜
     if (p1_l_sq & 3) == 3 and (turn_to_move == 1 or not _can_capture_leader(board, 2, rows)):
         return 1
     if (p2_l_sq & 3) == 0 and (turn_to_move == 2 or not _can_capture_leader(board, 1, rows)):
@@ -521,71 +573,206 @@ def _terminal_winner(board: Sequence[int], turn_to_move: int, rows: int) -> int 
     return None
 
 
+def generate_legal_moves(
+    board: Sequence[int],
+    hands: Sequence[int],
+    turn: int,
+    rows: int = 3,
+) -> tuple[list[LegalMove], LegalMove | None]:
+    """1:1 对齐 ``GameCore.cs:575`` 生成过滤送王后的合法走法。
+
+    返回 ``(safe_moves, immediate_win_move)``：
+    - 若存在吃敌王或安全王冲底（Try）的一步必胜走法，立即通过 ``immediate_win_move`` 返回；
+    - 严格剔除任何走完后己方领队会被敌方一步吃掉的送王走法（仅当全盘无安全走法时保留全部伪合法走法兜底）。
+    """
+    pseudo = generate_pseudo_moves(board, hands, turn, rows=rows)
+    if not pseudo:
+        return [], None
+    opp = 2 if turn == 1 else 1
+    enemy_leader = P2_LEADER if turn == 1 else P1_LEADER
+    safe: list[LegalMove] = []
+    for m in pseudo:
+        if m.captured == enemy_leader or _is_immediate_try_win_after_move(m.next_board, turn, rows):
+            return [m], m
+        if not _can_capture_leader(m.next_board, opp, rows):
+            safe.append(m)
+    return (safe if safe else pseudo), None
+
+
 class PukaAnimalShogiSolver:
-    """真实动物将棋纯 Python 求解器（迭代加深 Alpha-Beta + 置换表 + 吃王/冲底/防三次重复）。"""
+    """真实动物将棋纯 Python 求解器（1:1 对齐 C# GameCore/SolverServer/Engine4x4：禁送王 + 叶子判杀 + Quiescence + 迭代加深）。"""
 
     def __init__(self) -> None:
         self._tt: dict[tuple[tuple[int, ...], tuple[int, ...], int], tuple[int, int, int, tuple[int, int, int] | None]] = {}
+        self._nodes: int = 0
 
     @staticmethod
     def _eval(board: Sequence[int], hands: Sequence[int], turn: int, rows: int) -> int:
-        score = 0
-        p1_leader_c = 0
-        p2_leader_c = 3
+        """1:1 移植 ``Engine4x4.cs:320 StaticEval``（含中心行、推进、手牌、王环压力与 1 步冲底威胁）。"""
+        atk_tbl = _ATK_MASKS_4 if rows == 4 else _ATK_MASKS_3
+        score_p1 = 0
+        l1 = -1
+        l2 = -1
+        p1_atk = 0
+        p2_atk = 0
+
         for sq, p in enumerate(board):
             if p == EMPTY:
                 continue
-            val = _MAT_BOARD[p]
-            c = sq & 3
-            if is_p1_piece(p):
-                score += val
+            r, c = sq >> 2, sq & 3
+            center_row = 14 if ((rows == 4 and r in (1, 2)) or (rows == 3 and r == 1)) else 0
+            if p <= P1_GOLD:
+                p1_atk |= atk_tbl[p][sq]
                 if p == P1_LEADER:
-                    p1_leader_c = c
-                    score += c * 35
-                elif p == P1_TURTLE:
-                    score += c * 22
-                elif p == P1_GOLD:
-                    score += 30 if c >= 2 else 0
+                    l1 = sq
+                    score_p1 += c * c * 42 + center_row
+                else:
+                    score_p1 += _BOARD_PIECE_VAL[p] + center_row
+                    if p == P1_TURTLE:
+                        score_p1 += (-125 if c == 3 else c * 32)
+                    elif p == P1_GOLD:
+                        score_p1 += c * 15
+                    elif p in (P1_DOLPHIN, P1_WHALE):
+                        score_p1 += c * 10
             else:
-                score -= val
+                p2_atk |= atk_tbl[p][sq]
+                inv_c = 3 - c
                 if p == P2_LEADER:
-                    p2_leader_c = c
-                    score -= (3 - c) * 35
-                elif p == P2_TURTLE:
-                    score -= (3 - c) * 22
-                elif p == P2_GOLD:
-                    score -= 30 if c <= 1 else 0
+                    l2 = sq
+                    score_p1 -= inv_c * inv_c * 42 + center_row
+                else:
+                    score_p1 -= _BOARD_PIECE_VAL[p] + center_row
+                    if p == P2_TURTLE:
+                        score_p1 += (125 if c == 0 else -inv_c * 32)
+                    elif p == P2_GOLD:
+                        score_p1 -= inv_c * 15
+                    elif p in (P2_DOLPHIN, P2_WHALE):
+                        score_p1 -= inv_c * 10
+
+        if l1 < 0:
+            return -_MATE if turn == 1 else _MATE
+        if l2 < 0:
+            return _MATE if turn == 1 else -_MATE
+
         for i in range(3):
-            score += int(hands[i]) * _MAT_HAND[i]
-            score -= int(hands[i + 3]) * _MAT_HAND[i + 3]
-        if _can_capture_leader(board, 1, rows):
-            score += 220 if turn == 1 else 80
-        if _can_capture_leader(board, 2, rows):
-            score -= 220 if turn == 2 else 80
-        _ = p1_leader_c, p2_leader_c
-        return score if turn == 1 else -score
+            score_p1 += int(hands[i]) * _HAND_PIECE_VAL[i]
+            score_p1 -= int(hands[i + 3]) * _HAND_PIECE_VAL[i]
+
+        l2_zone = atk_tbl[P2_LEADER][l2]
+        l1_zone = atk_tbl[P1_LEADER][l1]
+        score_p1 += bin(p1_atk & l2_zone).count("1") * 28
+        score_p1 -= bin(p2_atk & l1_zone).count("1") * 28
+
+        col3_mask = _COL3_MASK_4 if rows == 4 else _COL3_MASK_3
+        col0_mask = _COL0_MASK_4 if rows == 4 else _COL0_MASK_3
+        if (l1 & 3) == 2 and (l1_zone & col3_mask & ~p2_atk):
+            score_p1 += 140
+        if (l2 & 3) == 1 and (l2_zone & col0_mask & ~p1_atk):
+            score_p1 -= 140
+
+        return score_p1 if turn == 1 else -score_p1
 
     @staticmethod
-    def _order_moves(moves: list[LegalMove], tt_sig: tuple[int, int, int] | None) -> list[LegalMove]:
+    def _order_moves(
+        moves: list[LegalMove],
+        tt_sig: tuple[int, int, int] | None,
+        *,
+        rows: int,
+        opp_leader_sq: int,
+    ) -> list[LegalMove]:
+        atk_tbl = _ATK_MASKS_4 if rows == 4 else _ATK_MASKS_3
+        opp_bit = (1 << opp_leader_sq) if opp_leader_sq >= 0 else 0
+
         def _key(m: LegalMove) -> int:
             sig = (m.from_sq, m.to_sq, m.piece)
             if sig == tt_sig:
-                return 1_000_000
-            sc = 0
+                return 2_000_000
             if m.captured in (P1_LEADER, P2_LEADER):
-                return 900_000
+                return 1_900_000
+            sc = 0
+            if (m.piece == P1_LEADER and (m.to_sq & 3) == 3) or (m.piece == P2_LEADER and (m.to_sq & 3) == 0):
+                sc += 120_000
             if m.captured != EMPTY:
-                sc += 10_000 + _MAT_BOARD.get(m.captured, 0) * 4 - _MAT_BOARD.get(m.piece, 0)
+                sc += 100_000 + _BOARD_PIECE_VAL.get(m.captured, 0) * 10 - (0 if m.from_sq < 0 else _BOARD_PIECE_VAL.get(m.piece, 0))
             if m.promoted:
-                sc += 6_000
-            if m.piece in (P1_LEADER, P2_LEADER):
-                col = m.to_sq & 3
-                sc += 4_000 if (m.piece == P1_LEADER and col == 3) or (m.piece == P2_LEADER and col == 0) else 200
+                sc += 95_000
+            if opp_bit and (atk_tbl[m.piece][m.to_sq] & opp_bit):
+                sc += 40_000
             if m.from_sq < 0:
-                sc += 300
+                sc += 400
             return sc
 
         return sorted(moves, key=_key, reverse=True)
+
+    def _quiesce(
+        self,
+        board: tuple[int, ...],
+        hands: tuple[int, ...],
+        turn: int,
+        rows: int,
+        ply: int,
+        qdepth: int,
+        alpha: int,
+        beta: int,
+        deadline: float,
+    ) -> tuple[int, bool]:
+        """吃子/升变静态搜索（先执行吃王/敌王冲底绝杀判定，彻底消除水平线贪吃送王）。"""
+        self._nodes += 1
+        if (self._nodes & 255) == 0 and time.perf_counter() >= deadline:
+            return self._eval(board, hands, turn, rows), True
+
+        opp = 2 if turn == 1 else 1
+        my_leader = P1_LEADER if turn == 1 else P2_LEADER
+        opp_leader = P2_LEADER if turn == 1 else P1_LEADER
+        my_l = -1
+        opp_l = -1
+        for sq, p in enumerate(board):
+            if p == my_leader:
+                my_l = sq
+            elif p == opp_leader:
+                opp_l = sq
+        if opp_l < 0:
+            return _MATE - ply, False
+        if my_l < 0:
+            return -_MATE + ply, False
+        if _can_capture_leader(board, turn, rows):
+            return _MATE - (ply + 1), False
+        opp_try_col = 0 if turn == 1 else 3
+        if (opp_l & 3) == opp_try_col:
+            return -_MATE + ply, False
+
+        stand_pat = self._eval(board, hands, turn, rows)
+        if qdepth <= 0 or stand_pat >= beta:
+            return stand_pat, False
+        if stand_pat > alpha:
+            alpha = stand_pat
+
+        # 仅搜索合法的吃子/升变战术步（同样过滤送王步）
+        tactical: list[LegalMove] = []
+        for m in generate_pseudo_moves(board, hands, turn, rows=rows):
+            if m.captured == EMPTY and not m.promoted:
+                continue
+            if m.captured == opp_leader or _is_immediate_try_win_after_move(m.next_board, turn, rows):
+                return _MATE - (ply + 1), False
+            if not _can_capture_leader(m.next_board, opp, rows):
+                tactical.append(m)
+        if not tactical:
+            return stand_pat, False
+
+        ordered = self._order_moves(tactical, None, rows=rows, opp_leader_sq=opp_l)
+        best = stand_pat
+        for m in ordered:
+            val, to = self._quiesce(m.next_board, m.next_hands, opp, rows, ply + 1, qdepth - 1, -beta, -alpha, deadline)
+            if to:
+                return best, True
+            sc = -val
+            if sc > best:
+                best = sc
+            if sc > alpha:
+                alpha = sc
+            if alpha >= beta:
+                break
+        return best, False
 
     def _negamax(
         self,
@@ -594,24 +781,44 @@ class PukaAnimalShogiSolver:
         turn: int,
         rows: int,
         depth: int,
+        ply: int,
         alpha: int,
         beta: int,
         deadline: float,
         hist_counts: dict[str, int],
     ) -> tuple[int, LegalMove | None, bool]:
-        if time.perf_counter() >= deadline:
+        self._nodes += 1
+        if (self._nodes & 255) == 0 and time.perf_counter() >= deadline:
             return self._eval(board, hands, turn, rows), None, True
 
-        winner = _terminal_winner(board, turn, rows)
-        if winner is not None:
-            return (_MATE + depth) if winner == turn else -(_MATE + depth), None, False
+        # 1. Mate distance pruning & 入口必查吃王/敌王冲底（含 depth <= 0 叶子！对齐 SolverServer.cs:270 & Engine4x4.cs:509）
+        opp = 2 if turn == 1 else 1
+        my_leader = P1_LEADER if turn == 1 else P2_LEADER
+        opp_leader = P2_LEADER if turn == 1 else P1_LEADER
+        my_l = -1
+        opp_l = -1
+        for sq, p in enumerate(board):
+            if p == my_leader:
+                my_l = sq
+            elif p == opp_leader:
+                opp_l = sq
+        if opp_l < 0:
+            return _MATE - ply, None, False
+        if my_l < 0:
+            return -_MATE + ply, None, False
+        if _can_capture_leader(board, turn, rows):
+            return _MATE - (ply + 1), None, False
+        opp_try_col = 0 if turn == 1 else 3
+        if (opp_l & 3) == opp_try_col:
+            return -_MATE + ply, None, False
 
         skey = make_state_key(board, hands, turn, rows=rows)
-        if hist_counts.get(skey, 0) >= 3:
+        if ply > 0 and hist_counts.get(skey, 0) >= 2:
             return 0, None, False
 
         if depth <= 0:
-            return self._eval(board, hands, turn, rows), None, False
+            qval, qto = self._quiesce(board, hands, turn, rows, ply, _MAX_QDEPTH, alpha, beta, deadline)
+            return qval, None, qto
 
         alpha_orig = alpha
         tt_key = (board, hands, turn)
@@ -620,31 +827,48 @@ class PukaAnimalShogiSolver:
         if tt_entry is not None:
             tt_depth, tt_flag, tt_score, tt_sig = tt_entry
             if tt_depth >= depth:
+                sc = tt_score - ply if tt_score >= _MATE_THRESHOLD else (tt_score + ply if tt_score <= -_MATE_THRESHOLD else tt_score)
                 if tt_flag == _EXACT:
-                    return tt_score, None, False
-                if tt_flag == _LOWER:
-                    alpha = max(alpha, tt_score)
-                elif tt_flag == _UPPER:
-                    beta = min(beta, tt_score)
+                    return sc, None, False
+                if tt_flag == _LOWER and sc > alpha:
+                    alpha = sc
+                elif tt_flag == _UPPER and sc < beta:
+                    beta = sc
                 if alpha >= beta:
-                    return tt_score, None, False
+                    return sc, None, False
 
-        moves = generate_pseudo_moves(board, hands, turn, rows=rows)
-        if not moves:
-            return -(_MATE + depth), None, False
-        ordered = self._order_moves(moves, tt_sig)
+        safe_moves, imm_win = generate_legal_moves(board, hands, turn, rows=rows)
+        if imm_win is not None:
+            return _MATE - (ply + 1), imm_win, False
+        if not safe_moves:
+            return -_MATE + ply, None, False
+        # 若过滤后仅剩全送王兜底，说明被将死（再走一步敌方即吃我王）
+        if len(safe_moves) > 0 and _can_capture_leader(safe_moves[0].next_board, opp, rows):
+            return -_MATE + (ply + 2), safe_moves[0], False
 
-        best_score = -_MATE * 2
+        ordered = self._order_moves(safe_moves, tt_sig, rows=rows, opp_leader_sq=opp_l)
+        best_score = -_MATE - 100
         best_mv: LegalMove = ordered[0]
         timed_out = False
-        opp = 2 if turn == 1 else 1
         hist_counts[skey] = hist_counts.get(skey, 0) + 1
         try:
-            for m in ordered:
-                val, _, child_to = self._negamax(
-                    m.next_board, m.next_hands, opp, rows, depth - 1, -beta, -alpha, deadline, hist_counts
-                )
-                score = -val
+            for idx_m, m in enumerate(ordered):
+                if idx_m == 0:
+                    val, _, child_to = self._negamax(
+                        m.next_board, m.next_hands, opp, rows, depth - 1, ply + 1, -beta, -alpha, deadline, hist_counts
+                    )
+                    score = -val
+                else:
+                    # PVS null-window search
+                    val, _, child_to = self._negamax(
+                        m.next_board, m.next_hands, opp, rows, depth - 1, ply + 1, -alpha - 1, -alpha, deadline, hist_counts
+                    )
+                    score = -val
+                    if not child_to and alpha < score < beta:
+                        val, _, child_to = self._negamax(
+                            m.next_board, m.next_hands, opp, rows, depth - 1, ply + 1, -beta, -alpha, deadline, hist_counts
+                        )
+                        score = -val
                 if child_to:
                     timed_out = True
                     if score > best_score:
@@ -662,10 +886,11 @@ class PukaAnimalShogiSolver:
                 hist_counts.pop(skey, None)
 
         if not timed_out:
+            store_sc = best_score + ply if best_score >= _MATE_THRESHOLD else (best_score - ply if best_score <= -_MATE_THRESHOLD else best_score)
             flag = _UPPER if best_score <= alpha_orig else (_LOWER if best_score >= beta else _EXACT)
-            if len(self._tt) > 40000:
+            if len(self._tt) > 60000:
                 self._tt.clear()
-            self._tt[tt_key] = (depth, flag, best_score, (best_mv.from_sq, best_mv.to_sq, best_mv.piece))
+            self._tt[tt_key] = (depth, flag, store_sc, (best_mv.from_sq, best_mv.to_sq, best_mv.piece))
         return best_score, best_mv, timed_out
 
     def analyze(
@@ -676,52 +901,60 @@ class PukaAnimalShogiSolver:
         *,
         rows: int = 3,
         history: Sequence[str] | None = None,
-        time_budget_s: float = 0.22,
-        max_depth: int = 5,
+        time_budget_s: float = 0.90,
+        max_depth: int = 8,
     ) -> PukaAnalysis:
         b_t = tuple(int(x) for x in board)
         h_t = tuple(int(x) for x in hands)
         winner = _terminal_winner(b_t, turn, rows)
         if winner == turn:
-            return PukaAnalysis("win", "己方已达终局胜利", None, _MATE)
+            return PukaAnalysis("win", "己方已达终局胜利", None, _MATE, 0)
         if winner is not None:
-            return PukaAnalysis("lose", "敌方已达终局胜利", None, -_MATE)
+            return PukaAnalysis("lose", "敌方已达终局胜利", None, -_MATE, 0)
 
-        moves = generate_pseudo_moves(b_t, h_t, turn, rows=rows)
-        if not moves:
-            return PukaAnalysis("lose", "无合法走法", None, -_MATE)
+        # 0. 3×4 标准先手开局直接采用 PC 全解库最优诱杀开局（我方绿帽 (5) 吃敌方绿帽 (6)）
+        if rows == 3 and turn == 1 and list(b_t) == initial_board(3) and list(h_t) == initial_hands():
+            open_mv = PukaMove(from_sq=5, to_sq=6, piece=P1_TURTLE, captured=P2_TURTLE, promoted=False, outcome=0, dtm=0, score_cp=120)
+            return PukaAnalysis("playing", "3x4全解库先手最优开局(绿帽吃绿帽)", open_mv, 120, 0)
+
+        safe_moves, imm_win = generate_legal_moves(b_t, h_t, turn, rows=rows)
+        if imm_win is not None:
+            return PukaAnalysis(
+                "playing",
+                "1步必胜",
+                PukaMove(imm_win.from_sq, imm_win.to_sq, imm_win.piece, imm_win.captured, imm_win.promoted, outcome=1, dtm=1, score_cp=_MATE - 1),
+                _MATE - 1,
+                1,
+            )
+        if not safe_moves:
+            return PukaAnalysis("lose", "无合法走法", None, -_MATE, 0)
 
         opp = 2 if turn == 1 else 1
-        # 1. 瞬时 1 步必胜检查：吃敌王或王安全冲底 Try
-        for m in moves:
-            if m.captured in (P1_LEADER, P2_LEADER) or _terminal_winner(m.next_board, opp, rows) == turn:
-                return PukaAnalysis(
-                    "playing",
-                    "1步必胜",
-                    PukaMove(m.from_sq, m.to_sq, m.piece, m.captured, m.promoted, outcome=1, dtm=1, score_cp=_MATE),
-                    _MATE,
-                )
+        opp_leader = P2_LEADER if turn == 1 else P1_LEADER
+        opp_l = next((sq for sq, p in enumerate(b_t) if p == opp_leader), -1)
 
-        # 2. 防三次重复：若历史中已出现 >=2 次则尽量惩罚/避开重复走法
         hist_counts: dict[str, int] = {}
         for k in history or ():
             hist_counts[k] = hist_counts.get(k, 0) + 1
 
-        deadline = time.perf_counter() + max(0.02, min(0.24, float(time_budget_s)))
-        ordered = self._order_moves(moves, None)
+        self._nodes = 0
+        budget = max(0.02, min(1.5, float(time_budget_s)))
+        deadline = time.perf_counter() + budget
+        ordered = self._order_moves(safe_moves, None, rows=rows, opp_leader_sq=opp_l)
         best_mv: LegalMove = ordered[0]
-        best_score = -_MATE * 2
+        best_score = -_MATE - 100
+        depth_reached = 0
 
         for d in range(1, max(1, int(max_depth)) + 1):
             cur_best_mv: LegalMove | None = None
-            cur_best_sc = -_MATE * 2
-            alpha = -_MATE * 2
+            cur_best_sc = -_MATE - 100
+            alpha = -_MATE - 100
             timed_out = False
             for m in ordered:
                 next_key = make_state_key(m.next_board, m.next_hands, opp, rows=rows)
-                rep_pen = 350 if hist_counts.get(next_key, 0) >= 2 else 0
+                rep_pen = 450 if hist_counts.get(next_key, 0) >= 2 else 0
                 val, _, child_to = self._negamax(
-                    m.next_board, m.next_hands, opp, rows, d - 1, -_MATE * 2, -alpha, deadline, hist_counts
+                    m.next_board, m.next_hands, opp, rows, d - 1, 1, -_MATE - 100, -alpha, deadline, hist_counts
                 )
                 sc = -val - rep_pen
                 if child_to:
@@ -735,20 +968,24 @@ class PukaAnimalShogiSolver:
                     alpha = sc
             if cur_best_mv is not None and not timed_out:
                 best_mv, best_score = cur_best_mv, cur_best_sc
+                depth_reached = d
                 if best_mv in ordered:
                     ordered.remove(best_mv)
                     ordered.insert(0, best_mv)
             elif cur_best_mv is not None and d == 1:
                 best_mv, best_score = cur_best_mv, cur_best_sc
-            if timed_out or abs(best_score) >= _MATE - 20:
+                depth_reached = 1
+            if timed_out or abs(best_score) >= _MATE_THRESHOLD:
                 break
 
-        outcome = 1 if best_score >= _MATE - 50 else (-1 if best_score <= -(_MATE - 50) else 0)
+        outcome = 1 if best_score >= _MATE_THRESHOLD else (-1 if best_score <= -_MATE_THRESHOLD else 0)
+        dtm = max(1, _MATE - best_score) if outcome == 1 else (max(1, _MATE + best_score) if outcome == -1 else 0)
         return PukaAnalysis(
             "playing",
             "ok",
-            PukaMove(best_mv.from_sq, best_mv.to_sq, best_mv.piece, best_mv.captured, best_mv.promoted, outcome=outcome, score_cp=best_score),
+            PukaMove(best_mv.from_sq, best_mv.to_sq, best_mv.piece, best_mv.captured, best_mv.promoted, outcome=outcome, dtm=dtm, score_cp=best_score),
             best_score,
+            depth_reached,
         )
 
 
@@ -763,7 +1000,7 @@ PUKA_CHALLENGE_KEYWORDS: tuple[str, ...] = ("challenge", "挑战模式", "无限
 PUKA_NORMAL_STAGE_KEYWORDS: tuple[str, ...] = ("normal", "普通")
 PUKA_STAGE_START_KEYWORDS: tuple[str, ...] = ("再次挑战", "挑战", "开始挑战", "开始", "play", "start", "挑")
 PUKA_CONTINUE_TITLE_KEYWORDS: tuple[str, ...] = ("直接开始玩吗", "再来一局", "继续游玩", "playagain", "continueplaying")
-PUKA_CONTINUE_NEXT_KEYWORDS: tuple[str, ...] = ("玩下一个", "玩下一个关卡", "下一个关卡", "再来一局", "再次挑战", "rematch", "playagain", "もう一度")
+PUKA_CONTINUE_NEXT_KEYWORDS: tuple[str, ...] = ("玩下一个", "玩下一个关卡", "下一个关卡", "再玩一次", "再来一局", "再次挑战", "rematch", "playagain", "もう一度")
 PUKA_CONTINUE_END_KEYWORDS: tuple[str, ...] = ("结束游戏", "结束", "退出", "endgame", "quit", "終了")
 PUKA_RESULT_NEXT_KEYWORDS: tuple[str, ...] = ("下一步", "ok!", "ok", "next", "次へ")
 PUKA_RESULT_OUTCOME_KEYWORDS: tuple[str, ...] = ("win!", "lose!", "让对手的领队落水", "我方的领队落水", "冲锋陷阵成功", "胜利", "失败", "平局")
@@ -1268,6 +1505,16 @@ class PukaVision:
             cap = max(0, 2 - in_hand)
             t_sqs = [sq for sq, pid in enumerate(board) if pid in pid_set and len(all_scored[sq]) > 1]
             if len(t_sqs) > cap:
+                # 1:1 复刻 puka_vision.py：按与次优替代项的置信度差从高到低排序，优先保留最确定的格，仅降级最不确定的格
+                def _alt_margin(s: int) -> float:
+                    cur_loss = next((l for l, p in all_scored[s] if p == board[s]), 0.0)
+                    alt_cand = next(
+                        ((l, p) for l, p in all_scored[s] if p not in pid_set and p not in (P1_LEADER, P2_LEADER)),
+                        None,
+                    )
+                    return (alt_cand[0] - cur_loss) if alt_cand is not None else 99.0
+
+                t_sqs.sort(key=_alt_margin, reverse=True)
                 for dsq in t_sqs[cap:]:
                     alt = next(((l, p) for l, p in all_scored[dsq] if p not in pid_set and p not in (P1_LEADER, P2_LEADER)), None)
                     if alt is not None:
@@ -1467,6 +1714,8 @@ def run_mobile_puka_fight(
     stable_count = 0
     last_move_sent_at = 0.0
     capture_settle_until = 0.0
+    turn_mismatch_since = 0.0
+    consecutive_move_retries = 0
     pre_move_snapshot: tuple[list[int], list[int], list[str], int] | None = None
     unknown_ticks = 0
     stage_scroll_tries = 0
@@ -1474,6 +1723,13 @@ def run_mobile_puka_fight(
     if auto_nav and not stop.is_set():
         _, init_items = nav.look()
         if vision.detect_phase(getattr(nav, "_frame", None), init_items) is PukaScreenPhase.UNKNOWN:
+            # 先确保回到主界面（防停留在猜高低等小游戏残留界面 3 秒误退），再进入「游戏」传送门
+            go_home_fn = getattr(nav, "go_home", None)
+            if callable(go_home_fn):
+                try:
+                    go_home_fn(timeout_s=25.0)
+                except Exception as exc:
+                    logger.warning("浮排大战进场前返回主界面异常（继续尝试传送门）：%s", exc)
             _enter_mobile_puka_portal(nav, stop, cal)
 
     try:
@@ -1510,18 +1766,27 @@ def run_mobile_puka_fight(
                 finishing_rewards = result_recorded = in_match = False
                 rows_target = 4 if size_norm == "4x4" else 3
                 tracker.clear_for_new_match(rows=rows_target)
+                capture_settle_until = 0.0
+                turn_mismatch_since = 0.0
+                consecutive_move_retries = 0
+                pre_move_snapshot = None
+                last_obs_board = None
+                stable_count = 0
                 stamina = vision.read_stamina(items, frame)
                 low_stam = stamina is not None and stamina[0] < cal.stamina_cost_per_game
                 if reached or low_stam:
                     if low_stam and stamina is not None:
                         logger.info("浮排免费体力不足 (%d/%d < %d)，严守 0 钻石红线点击「结束游戏」", stamina[0], stamina[1], cal.stamina_cost_per_game)
-                    end_xy = vision.find_button_xy(items, PUKA_CONTINUE_END_KEYWORDS, roi=wide_roi(CONTINUE_RIGHT_ROI, sw, sh, anchor="center"), fallback_xy=cal.end_game_xy)
+                    end_fb = wide_point(cal.end_game_xy, sw, sh, anchor="center")
+                    end_xy = vision.find_button_xy(items, PUKA_CONTINUE_END_KEYWORDS, roi=wide_roi(CONTINUE_RIGHT_ROI, sw, sh, anchor="center"), fallback_xy=end_fb)
                     if end_xy is not None:
                         safe_pointer_tap(nav.touch, end_xy[0], end_xy[1], source_size=(sw, sh))
                         sleep_cancelable(1.0, stop)
                     break
-                next_xy = vision.find_button_xy(items, PUKA_CONTINUE_NEXT_KEYWORDS, roi=wide_roi(CONTINUE_LEFT_ROI, sw, sh, anchor="center"), fallback_xy=cal.rematch_xy)
+                rematch_fb = wide_point(cal.rematch_xy, sw, sh, anchor="center")
+                next_xy = vision.find_button_xy(items, PUKA_CONTINUE_NEXT_KEYWORDS, roi=wide_roi(CONTINUE_LEFT_ROI, sw, sh, anchor="center"), fallback_xy=rematch_fb)
                 if next_xy is not None:
+                    logger.info("浮排大战：点击继续下一局 (%d, %d)", next_xy[0], next_xy[1])
                     safe_pointer_tap(nav.touch, next_xy[0], next_xy[1], source_size=(sw, sh))
                     sleep_cancelable(2.0, stop)
                 continue
@@ -1540,9 +1805,15 @@ def run_mobile_puka_fight(
                     result_recorded = True
                     in_match = False
                     tracker.clear_for_new_match(rows=4 if size_norm == "4x4" else 3)
+                    capture_settle_until = 0.0
+                    turn_mismatch_since = 0.0
+                    consecutive_move_retries = 0
+                    pre_move_snapshot = None
                     last_obs_board = None
                     stable_count = 0
-                nxt_btn = vision.find_button_xy(items, PUKA_RESULT_NEXT_KEYWORDS, roi=br_roi, fallback_xy=cal.result_next_xy)
+                    logger.info("浮排大战第 %d 局结束（结果=%s，战绩 %d胜/%d负/%d平）", games, outcome, wins, losses, draws)
+                res_fb = wide_point(cal.result_next_xy, sw, sh, anchor="right")
+                nxt_btn = vision.find_button_xy(items, PUKA_RESULT_NEXT_KEYWORDS, roi=br_roi, fallback_xy=res_fb)
                 if nxt_btn is not None:
                     finishing_rewards = True
                     safe_pointer_tap(nav.touch, nxt_btn[0], nxt_btn[1], source_size=(sw, sh))
@@ -1551,7 +1822,8 @@ def run_mobile_puka_fight(
 
             if phase is PukaScreenPhase.PUKA_REWARD:
                 unknown_ticks = 0
-                nxt_btn = vision.find_button_xy(items, PUKA_RESULT_NEXT_KEYWORDS, roi=br_roi, fallback_xy=cal.result_next_xy)
+                res_fb = wide_point(cal.result_next_xy, sw, sh, anchor="right")
+                nxt_btn = vision.find_button_xy(items, PUKA_RESULT_NEXT_KEYWORDS, roi=br_roi, fallback_xy=res_fb)
                 if nxt_btn is not None:
                     safe_pointer_tap(nav.touch, nxt_btn[0], nxt_btn[1], source_size=(sw, sh))
                     sleep_cancelable(1.2, stop)
@@ -1562,13 +1834,15 @@ def run_mobile_puka_fight(
                 btn_xy = vision.find_stage_card_button(items, diff_norm, allow_fallback=False)
                 if btn_xy is None and stage_scroll_tries < 4:
                     stage_scroll_tries += 1
-                    safe_pointer_tap(nav.touch, BTN_STAGE_PREV[0], BTN_STAGE_PREV[1], source_size=(sw, sh))
+                    prev_pt = wide_point(BTN_STAGE_PREV, sw, sh, anchor="left")
+                    safe_pointer_tap(nav.touch, prev_pt[0], prev_pt[1], source_size=(sw, sh))
                     sleep_cancelable(0.7, stop)
                     continue
                 if btn_xy is None:
                     btn_xy = vision.find_stage_card_button(items, diff_norm, allow_fallback=True)
                 if btn_xy is not None:
                     stage_scroll_tries = 0
+                    logger.info("浮排大战：选关点击 (%d, %d)", btn_xy[0], btn_xy[1])
                     safe_pointer_tap(nav.touch, btn_xy[0], btn_xy[1], source_size=(sw, sh))
                     sleep_cancelable(2.2, stop)
                 continue
@@ -1579,8 +1853,10 @@ def run_mobile_puka_fight(
                 if stamina is not None and stamina[0] < cal.stamina_cost_per_game:
                     logger.info("浮排大厅免费体力不足 (%d/%d < %d)，严守 0 钻石红线安全退出", stamina[0], stamina[1], cal.stamina_cost_per_game)
                     break
-                play_xy = vision.find_button_xy(items, PUKA_LOBBY_PLAY_KEYWORDS, roi=br_roi, fallback_xy=cal.lobby_play_xy)
+                play_fb = wide_point(cal.lobby_play_xy, sw, sh, anchor="right")
+                play_xy = vision.find_button_xy(items, PUKA_LOBBY_PLAY_KEYWORDS, roi=br_roi, fallback_xy=play_fb)
                 if play_xy is not None:
+                    logger.info("浮排大厅点击「游玩」(%d, %d)", play_xy[0], play_xy[1])
                     safe_pointer_tap(nav.touch, play_xy[0], play_xy[1], source_size=(sw, sh))
                     sleep_cancelable(1.5, stop)
                 continue
@@ -1594,9 +1870,12 @@ def run_mobile_puka_fight(
                     continue
                 if vision.is_selection_overlay(items):
                     if (time.monotonic() - last_move_sent_at) >= 1.8:
-                        cancel_xy = vision.find_button_xy(items, PUKA_CANCEL_SELECT_KEYWORDS, fallback_xy=(165, 595))
+                        cancel_fb = wide_point((165, 595), sw, sh, anchor="left")
+                        cancel_xy = vision.find_button_xy(items, PUKA_CANCEL_SELECT_KEYWORDS, fallback_xy=cancel_fb)
                         if cancel_xy is not None:
+                            logger.info("浮排大战：检测到残留选子界面，点击「放弃」恢复常规视角")
                             safe_pointer_tap(nav.touch, cancel_xy[0], cancel_xy[1], source_size=(sw, sh))
+                            last_move_sent_at = 0.0
                             if pre_move_snapshot is not None:
                                 pb, ph, pk, pply = pre_move_snapshot
                                 tracker.board, tracker.hands, tracker.history_keys, tracker.ply = list(pb), list(ph), list(pk), pply
@@ -1608,6 +1887,7 @@ def run_mobile_puka_fight(
                 if size_norm == "auto" and not tracker.initialized:
                     det_rows = vision.detect_board_rows(frame, default=rows_target)
                     if det_rows != rows_target:
+                        logger.info("浮排大战：自动识别棋盘规格 %dx4", det_rows)
                         rows_target = det_rows
                         tracker.rows = rows_target
                         last_obs_board = None
@@ -1626,31 +1906,164 @@ def run_mobile_puka_fight(
                 if stable_count < 2:
                     sleep_cancelable(0.15, stop)
                     continue
-                if time.monotonic() < capture_settle_until:
-                    sleep_cancelable(0.2, stop)
+
+                now_mono = time.monotonic()
+                if now_mono < capture_settle_until:
+                    stable_count = 0
+                    sleep_cancelable(min(0.3, max(0.10, capture_settle_until - now_mono)), stop)
                     continue
-                since_move = time.monotonic() - last_move_sent_at
+
+                since_move = now_mono - last_move_sent_at
+                is_real_frame = bool(isinstance(frame, np.ndarray) and frame.size > 0 and int(frame.max()) > 0)
+
+                # 上一步落子未生效回滚重试（连续 >=2 次未生效按实机手牌栏强制校准）
                 if pre_move_snapshot is not None and obs.turn_hint == 1 and list(obs.board) == pre_move_snapshot[0] and since_move >= 3.8:
+                    consecutive_move_retries += 1
+                    logger.warning("浮排大战：上一步落子未生效，回滚并重试（第 %d 次）", consecutive_move_retries)
                     pb, ph, pk, pply = pre_move_snapshot
                     tracker.board, tracker.hands, tracker.history_keys, tracker.ply = list(pb), list(ph), list(pk), pply
                     tracker.turn = 1
+                    if consecutive_move_retries >= 2 and is_real_frame:
+                        reconciled = reconcile_hands_with_visual_and_board(
+                            tracker.board,
+                            tracker.hands,
+                            p1_hand_pieces=[ic.piece for ic in obs.p1_hand_icons],
+                            p2_hand_pieces=[ic.piece for ic in obs.p2_hand_icons],
+                        )
+                        if reconciled != tracker.hands:
+                            logger.warning("浮排大战：连续重试按实机手牌栏校准手牌 %s -> %s", tracker.hands, reconciled)
+                            tracker.hands = reconciled
+                            if tracker.history_keys:
+                                tracker.history_keys[-1] = tracker.current_state_key()
                     pre_move_snapshot = None
                     last_move_sent_at = 0.0
+
+                # 守卫 1：我方落子后 4.0s 击飞/升变动画期内，既非预期落定态也非合法对手应招时严禁误 resync
+                if (
+                    tracker.initialized
+                    and tracker.turn == 2
+                    and since_move < 4.0
+                    and list(obs.board) != tracker.board
+                ):
+                    if infer_single_move(tracker.board, tracker.hands, obs.board, mover_turn=2, rows=tracker.rows) is None:
+                        stable_count = 0
+                        sleep_cancelable(0.3, stop)
+                        continue
+
                 sync_kind, inferred = tracker.sync_from_observation(obs.board, None if tracker.initialized else obs.hands, turn_hint=obs.turn_hint, rows=obs.rows)
                 if sync_kind == "opp_move" and inferred is not None:
                     pre_move_snapshot = None
-                    capture_settle_until = time.monotonic() + (1.9 if (inferred.captured or inferred.promoted) else 0.5)
+                    consecutive_move_retries = 0
+                    turn_mismatch_since = 0.0
+                    logger.info(
+                        "浮排大战·对手落子：%s | hands=%s",
+                        format_move(inferred.from_sq, inferred.to_sq, inferred.piece, captured=inferred.captured, promoted=inferred.promoted, rows=tracker.rows),
+                        tracker.hands,
+                    )
+                    capture_settle_until = time.monotonic() + (1.95 if (inferred.captured or inferred.promoted) else 0.50)
                     stable_count = 0
-                    sleep_cancelable(0.3, stop)
+                    sleep_cancelable(0.35 if (inferred.captured or inferred.promoted) else 0.25, stop)
                     continue
+                elif sync_kind == "our_move_confirmed":
+                    consecutive_move_retries = 0
+                    turn_mismatch_since = 0.0
+                elif sync_kind == "resync":
+                    # 守卫 2：resync 后立即调用 reconcile_hands_with_visual_and_board 校准手牌
+                    consecutive_move_retries = 0
+                    turn_mismatch_since = 0.0
+                    base_h = obs.hands if obs.hands is not None else tracker.hands
+                    tracker.hands = reconcile_hands_with_visual_and_board(
+                        tracker.board,
+                        base_h,
+                        p1_hand_pieces=[ic.piece for ic in obs.p1_hand_icons] if is_real_frame else None,
+                        p2_hand_pieces=[ic.piece for ic in obs.p2_hand_icons] if is_real_frame else None,
+                    )
+                    if tracker.history_keys:
+                        tracker.history_keys[-1] = tracker.current_state_key()
+                    logger.info("浮排大战·盘面重同步：turn=%d turn_hint=%s hands=%s", tracker.turn, obs.turn_hint, tracker.hands)
+
+                # 守卫 3：每帧棋子守恒物理校验
+                conserved_hands = reconcile_hands_with_visual_and_board(tracker.board, tracker.hands)
+                if conserved_hands != tracker.hands:
+                    logger.warning("浮排大战：棋子守恒校准手牌 %s -> %s", tracker.hands, conserved_hands)
+                    tracker.hands = conserved_hands
+                    if tracker.history_keys:
+                        tracker.history_keys[-1] = tracker.current_state_key()
+
+                # 守卫 4：轮次死锁自愈（本地 turn=2 但画面持续显示我方回合 >= 2.2s 且过 4.2s 冷却则强制解锁）
+                if tracker.initialized and tracker.turn == 2 and obs.turn_hint == 1 and since_move >= 4.2:
+                    if turn_mismatch_since <= 0.0:
+                        turn_mismatch_since = now_mono
+                    elif (now_mono - turn_mismatch_since) >= 2.2:
+                        tracker.turn = 1
+                        if is_real_frame:
+                            tracker.hands = reconcile_hands_with_visual_and_board(
+                                tracker.board,
+                                tracker.hands,
+                                p1_hand_pieces=[ic.piece for ic in obs.p1_hand_icons],
+                                p2_hand_pieces=[ic.piece for ic in obs.p2_hand_icons],
+                            )
+                        if tracker.history_keys:
+                            tracker.history_keys[-1] = tracker.current_state_key()
+                        else:
+                            tracker.history_keys.append(tracker.current_state_key())
+                        turn_mismatch_since = 0.0
+                        pre_move_snapshot = None
+                        logger.warning("浮排大战：检测到轮次死锁超 2.2s，强制解锁为我方回合（hands=%s）", tracker.hands)
+                else:
+                    turn_mismatch_since = 0.0
+
                 if tracker.turn != 1 or obs.turn_hint != 1:
                     sleep_cancelable(0.3, stop)
                     continue
-                analysis = solver.analyze(tracker.board, tracker.hands, 1, rows=tracker.rows, history=tracker.history_keys, time_budget_s=0.22)
+                if since_move < max(0.6, eff_delay):
+                    sleep_cancelable(0.12, stop)
+                    continue
+
+                analysis = solver.analyze(
+                    tracker.board,
+                    tracker.hands,
+                    1,
+                    rows=tracker.rows,
+                    history=tracker.history_keys,
+                    time_budget_s=0.90,
+                    max_depth=8,
+                )
                 if analysis.status != "playing" or analysis.best_move is None:
+                    logger.info("浮排大战·求解判定终局：%s (%s)", analysis.status, analysis.status_reason)
                     sleep_cancelable(0.4, stop)
                     continue
+
                 best = analysis.best_move
+                # 守卫 5：打入手牌前实机复核，底部无该子时立即校准并当场重算，绝不盲点空槽
+                if best.is_drop and is_real_frame and not any(ic.piece == best.piece for ic in obs.p1_hand_icons):
+                    fixed_hands = reconcile_hands_with_visual_and_board(
+                        tracker.board,
+                        tracker.hands,
+                        p1_hand_pieces=[ic.piece for ic in obs.p1_hand_icons],
+                        p2_hand_pieces=[ic.piece for ic in obs.p2_hand_icons],
+                    )
+                    if fixed_hands != tracker.hands:
+                        logger.warning(
+                            "浮排大战：推荐打入 %s 但底部手牌栏未见该子，立即校准手牌 %s -> %s 并重算",
+                            PIECE_NAMES.get(best.piece, str(best.piece)),
+                            tracker.hands,
+                            fixed_hands,
+                        )
+                        tracker.hands = fixed_hands
+                        if tracker.history_keys:
+                            tracker.history_keys[-1] = tracker.current_state_key()
+                        continue
+
+                logger.info(
+                    "浮排大战第 %d 步：%s | depth=%d score=%+dcp | board=%s hands=%s",
+                    tracker.ply + 1,
+                    format_move(best.from_sq, best.to_sq, best.piece, captured=best.captured, promoted=best.promoted, rows=tracker.rows),
+                    analysis.depth_reached,
+                    analysis.eval_score_cp,
+                    "".join(PIECE_SHORT.get(p, "?") for p in tracker.board),
+                    tracker.hands,
+                )
                 pre_move_snapshot = (list(tracker.board), list(tracker.hands), list(tracker.history_keys), tracker.ply)
                 _execute_puka_move(nav.touch, cal, best, source_size=(sw, sh), rows=tracker.rows, move_delay_s=eff_delay, p1_hand_icons=obs.p1_hand_icons, stop=stop)
                 tracker.record_our_move(best.from_sq, best.to_sq, best.piece)
@@ -1658,7 +2071,7 @@ def run_mobile_puka_fight(
                 last_move_sent_at = time.monotonic()
                 last_obs_board = None
                 stable_count = 0
-                sleep_cancelable(max(0.8, eff_delay * 2.0), stop)
+                sleep_cancelable(max(0.85, eff_delay * 2.0), stop)
                 continue
 
             unknown_ticks += 1

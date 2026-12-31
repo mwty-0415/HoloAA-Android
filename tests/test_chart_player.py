@@ -4283,10 +4283,12 @@ class TestChartIntegration(unittest.TestCase):
                         self.assertAlmostEqual(dd, du, places=9)
 
                         is_shifted = abs(dd) > 1e-9
+                        if od.reason == "flick" or ou.reason in ("flick", "flick_up"):
+                            self.assertAlmostEqual(dd, 0.0, places=9, msg=f"{label}: flick 上滑键严禁施加拟人化偏移")
                         if is_shifted:
-                            # 仅允许安全孤立 tap/flick 且避开开局首拍，幅度严格落在 [28, 42]ms
-                            self.assertIn(od.reason, ("tap", "flick"))
-                            self.assertIn(ou.reason, ("tap_up", "flick_up", "tap", "flick"))
+                            # 仅允许安全孤立普通 tap 且避开开局首拍，幅度严格落在 [28, 42]ms
+                            self.assertEqual(od.reason, "tap")
+                            self.assertIn(ou.reason, ("tap_up", "tap"))
                             self.assertFalse(ou.is_flick_end)
                             self.assertGreater(od.note_time_s, first_nt + 0.5)
                             self.assertGreaterEqual(abs(dd) * 1000.0, 28.0 - 1e-6)

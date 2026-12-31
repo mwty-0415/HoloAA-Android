@@ -9,11 +9,14 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import math
+import os
 import re
 import time
 from dataclasses import dataclass
+from datetime import datetime, timedelta
 from itertools import combinations
 from pathlib import Path
 from typing import Any, Sequence
@@ -72,11 +75,10 @@ HIGH_LOW_SEARCH_ZONE: tuple[int, int, int, int] = (42, 358, 1256, 451)
 REWARD_ZONE: tuple[int, int, int, int] = (606, 389, 870, 253)
 RESULT_REWARD_ZONE: tuple[int, int, int, int] = (990, 290, 600, 150)
 
-# 多语言 OCR 状态提示词（替代原版 378KB 语言整图横幅）
+# 多语言 OCR 状态提示词（仅作模板未命中时的兜底；永久移除「两对以上可获得加倍/翻倍」等说明文防误判）
 _FULL_WORDS: tuple[str, ...] = ("已达上限", "达到上限", "上限に達", "limitreached", "dailylimit", "maxlimit", "今天已达", "本日の上限")
 _FAIL_WORDS: tuple[str, ...] = ("toobad", "遗憾", "残念", "失败", "挑战失败", "失敗", "lose", "failed", "tryagain", "下次加油", "惜しい")
 _RESULT_WORDS: tuple[str, ...] = ("获得奖励", "获得代币", "獲得コイン", "result", "reward", "恭喜获得", "结算", "earned", "coinsacquired", "코인획득")
-_ASK_SUCCESS_WORDS: tuple[str, ...] = ("挑战成功", "成功", "success", "成功！", "succeeded", "성공")
 _ASK_CHANCE_WORDS: tuple[str, ...] = (
     "doubleup",
     "加倍挑战",
@@ -87,15 +89,88 @@ _ASK_CHANCE_WORDS: tuple[str, ...] = (
     "ダブルアップ",
     "チャレンジ",
     "挑战机会",
-    "翻倍",
-    "両对以上可获得加倍",
-    "两对以上可获得加倍",
     "見好就收",
     "见好就收",
     "collect",
 )
 _PROCEED_WORDS: tuple[str, ...] = ("taptocontinue", "点击继续", "点击屏幕", "画面をタップ", "taptoskip", "taptoproceed", "点击任意", "タップして")
-_START_WORDS: tuple[str, ...] = ("押注并开始", "betandstart", "bet&start", "ベットして開始", "下注并开始", "开始游戏", "押注", "bet", "start")
+_START_WORDS: tuple[str, ...] = ("押注并开始游戏", "押注并开始", "betandstart", "bet&start", "ベットして開始", "下注并开始", "开始游戏", "押注", "bet", "start")
+_HOLD_REPLACE_WORDS: tuple[str, ...] = ("替换", "换牌", "replace", "交換", "교체")
+
+ENTRY_COST = 50
+DAY_START_HOUR = 4
+
+
+def record_day(now: datetime | None = None) -> str:
+    """1:1 复刻 ``daily_accounting.py:record_day``（每日 04:00 切日）。"""
+    cur = datetime.now() if now is None else now
+    return (cur - timedelta(hours=DAY_START_HOUR)).date().isoformat()
+
+
+def empty_daily_record(day: str | None = None) -> dict[str, Any]:
+    return {
+        "date": record_day() if day is None else day,
+        "day_start_hour": DAY_START_HOUR,
+        "coins": 0,
+        "fails": 0,
+        "wins": 0,
+        "wins_complete": True,
+        "phased_stage": 0,
+    }
+
+
+def read_daily_record(path: Path, today: str | None = None, now: datetime | None = None) -> dict[str, Any]:
+    """1:1 复刻 ``daily_accounting.py:read_record``（跨日自动归零，兼容凌晨 00:00..04:00）。"""
+    cur = datetime.now() if now is None else now
+    day = record_day(cur) if today is None else today
+    if not path.exists():
+        return empty_daily_record(day)
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        logger.warning("猜高低当日记录读取异常，重置为空白记录：%s", exc)
+        return empty_daily_record(day)
+    if not isinstance(data, dict):
+        return empty_daily_record(day)
+    saved_day = data.get("date")
+    if (
+        data.get("day_start_hour") != DAY_START_HOUR
+        and cur.hour < DAY_START_HOUR
+        and saved_day == cur.date().isoformat()
+    ):
+        saved_day = record_day(cur)
+    if saved_day != day:
+        return empty_daily_record(day)
+    out = empty_daily_record(day)
+    out.update(data)
+    out["date"] = day
+    out["day_start_hour"] = DAY_START_HOUR
+    return out
+
+
+def write_daily_record(path: Path, data: dict[str, Any]) -> None:
+    """1:1 复刻 ``daily_accounting.py:write_record``（原子替换写盘）。"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f"{path.name}.tmp.{os.getpid()}")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def calculate_net_profit(coins: int, fails: int, wins: int, complete: bool = True) -> int | None:
+    return coins - ENTRY_COST * (fails + wins) if complete else None
+
+
+def _resolve_daily_record_path(nav: Any, record_path: str | Path | None = None) -> Path:
+    if record_path is not None:
+        return Path(record_path)
+    store = getattr(nav, "store", None)
+    store_path = getattr(store, "path", None)
+    if store_path is not None:
+        return Path(store_path).parent / "high_low_daily_coins.json"
+    env_dir = os.environ.get("HOLOAA_DATA_DIR", "").strip()
+    if env_dir:
+        return Path(env_dir) / "high_low_daily_coins.json"
+    return Path("data") / "high_low_daily_coins.json"
 
 
 # ---------------------------------------------------------------------------
@@ -492,6 +567,12 @@ class CardRecognizer:
             img = read_image_unicode(icon_path, cv2.IMREAD_GRAYSCALE)
             if img is not None:
                 self.icons[key] = img
+        self.zh_icons: dict[str, np.ndarray] = {}
+        for key in ("start", "proceed", "result", "fail", "toobad", "chance", "success", "full"):
+            zh_path = tdir / "icons" / "zh" / f"{key}_zh.png"
+            img = read_image_unicode(zh_path, cv2.IMREAD_GRAYSCALE)
+            if img is not None:
+                self.zh_icons[key] = img
         if not self.rank_templates or len(self.suit_templates) != 4 or self.joker_card is None:
             raise RuntimeError(f"猜高低通用模板文件不完整：{tdir}")
 
@@ -1095,44 +1176,85 @@ def _read_zone_digits(ocr: Any, img_1080: np.ndarray, zone: tuple[int, int, int,
 # ---------------------------------------------------------------------------
 
 
+def _match_tpl_score(frame: np.ndarray, tpl: np.ndarray | None, *, ref_h: int = REF_H) -> float:
+    hit = match_template_height_scaled(frame, tpl, ref_h=ref_h, threshold=0.0)
+    return float(hit[2]) if hit is not None else -1.0
+
+
+def is_success_prompt(frame: np.ndarray, recognizer: CardRecognizer) -> bool:
+    """1:1 复刻 PC ``auto_bot.py:is_success_prompt``（比较 ``success_zh.png`` 与 ``chance_zh.png`` 模板分）。
+
+    严禁用 ``"成功" in all_txt``，避免把首轮提示「挑战加倍成功的话」误判为已翻倍成功态。
+    """
+    if not isinstance(frame, np.ndarray) or frame.size == 0:
+        return False
+    succ_score = _match_tpl_score(frame, recognizer.zh_icons.get("success"), ref_h=REF_H)
+    chance_score = _match_tpl_score(frame, recognizer.zh_icons.get("chance"), ref_h=REF_H)
+    return succ_score >= 0.80 and succ_score >= chance_score
+
+
 def detect_high_low_state(
     frame: np.ndarray,
     items: list[Any],
     recognizer: CardRecognizer,
 ) -> str:
-    """结合 5 张通用按钮模板（高度等比缩放）与离线 PP-OCRv6 多语言文案识别真实 7 状态。"""
+    """模板优先（8 张 ``zh/*.png`` + 5 张通用图标，高度等比缩放适配 16:9/20:9），OCR 仅作兜底。"""
     if is_loading_or_tips_screen(items):
         return "UNKNOWN"
-    all_txt = "".join(_compact(getattr(it, "text", "")).lower() for it in items) if items else ""
-    if any(w in all_txt for w in _FULL_WORDS):
-        return "FULL"
-    if any(w in all_txt for w in _FAIL_WORDS):
-        return "FAIL"
 
-    # 通用图标高度等比模板匹配（自动适应 16:9 / 20:9）
-    has_replace = match_template_height_scaled(frame, recognizer.icons.get("replace"), ref_h=REF_H, threshold=0.78) is not None
-    has_high = match_template_height_scaled(frame, recognizer.icons.get("high"), ref_h=REF_H, threshold=0.78) is not None
-    has_low = match_template_height_scaled(frame, recognizer.icons.get("low"), ref_h=REF_H, threshold=0.78) is not None
+    # 1. 模板优先匹配（1:1 对照 PC auto_bot.py:detect_game_state）
+    if isinstance(frame, np.ndarray) and frame.size > 0:
+        tpl_th = 0.80
+        if match_template_height_scaled(frame, recognizer.zh_icons.get("full"), ref_h=REF_H, threshold=tpl_th) is not None:
+            return "FULL"
+        if match_template_height_scaled(frame, recognizer.zh_icons.get("start"), ref_h=REF_H, threshold=tpl_th) is not None:
+            return "START_BET"
+        if match_template_height_scaled(frame, recognizer.icons.get("replace"), ref_h=REF_H, threshold=0.78) is not None:
+            return "HOLD_CARDS"
+        if match_template_height_scaled(frame, recognizer.zh_icons.get("proceed"), ref_h=REF_H, threshold=tpl_th) is not None:
+            return "TAP_TO_PROCEED"
+        if match_template_height_scaled(frame, recognizer.icons.get("high"), ref_h=REF_H, threshold=0.78) is not None:
+            return "HIGH_LOW"
+        if match_template_height_scaled(frame, recognizer.zh_icons.get("result"), ref_h=REF_H, threshold=tpl_th) is not None:
+            return "RESULT"
+        if (
+            match_template_height_scaled(frame, recognizer.zh_icons.get("fail"), ref_h=REF_H, threshold=tpl_th) is not None
+            or match_template_height_scaled(frame, recognizer.zh_icons.get("toobad"), ref_h=REF_H, threshold=tpl_th) is not None
+        ):
+            return "FAIL"
+        if (
+            match_template_height_scaled(frame, recognizer.zh_icons.get("chance"), ref_h=REF_H, threshold=tpl_th) is not None
+            or match_template_height_scaled(frame, recognizer.zh_icons.get("success"), ref_h=REF_H, threshold=tpl_th) is not None
+        ):
+            return "ASK_CHALLENGE"
 
-    if any(w in all_txt for w in _RESULT_WORDS) and not (has_high or has_low or has_replace):
-        return "RESULT"
-    if any(w in all_txt for w in (*_ASK_CHANCE_WORDS, *_ASK_SUCCESS_WORDS)) and not (has_high or has_low):
-        return "ASK_CHALLENGE"
-    if has_high or (has_low and find_any_ci(items, ("HIGH", "高")) is not None):
-        return "HIGH_LOW"
-    if find_any_ci(items, ("HIGH",)) is not None and find_any_ci(items, ("LOW",)) is not None:
-        return "HIGH_LOW"
-    if has_replace:
-        return "HOLD_CARDS"
+    # 2. 视觉留牌页兜底（5 张正面牌 + 紫底白边按钮）
     if isinstance(frame, np.ndarray) and frame.size > 0:
         img_1080, _, _, _ = normalize_center_16_9_to_1080p(frame)
         sel_ok, _, _ = recognizer.selection_phase_score(img_1080)
         if sel_ok and recognizer.hold_screen_score(img_1080)[0]:
             return "HOLD_CARDS"
-    if any(w in all_txt for w in _PROCEED_WORDS):
-        return "TAP_TO_PROCEED"
+
+    # 3. OCR 兜底：START_BET / HOLD_CARDS 严格置于 ASK_CHALLENGE 之前
+    all_txt = "".join(_compact(getattr(it, "text", "")).lower() for it in items) if items else ""
+    if not all_txt:
+        return "UNKNOWN"
+    if any(w in all_txt for w in _FULL_WORDS):
+        return "FULL"
+    if any(w in all_txt for w in _FAIL_WORDS):
+        return "FAIL"
+    if find_any_ci(items, ("HIGH",)) is not None and find_any_ci(items, ("LOW",)) is not None:
+        return "HIGH_LOW"
     if any(w in all_txt for w in _START_WORDS):
         return "START_BET"
+    if any(w in all_txt for w in _HOLD_REPLACE_WORDS):
+        return "HOLD_CARDS"
+    if any(w in all_txt for w in _RESULT_WORDS):
+        return "RESULT"
+    if any(w in all_txt for w in _ASK_CHANCE_WORDS):
+        return "ASK_CHALLENGE"
+    if any(w in all_txt for w in _PROCEED_WORDS):
+        return "TAP_TO_PROCEED"
     return "UNKNOWN"
 
 
@@ -1190,11 +1312,18 @@ def _click_icon_or_text(
     *,
     threshold: float = 0.72,
     fallback_pt_16: tuple[int, int] | None = None,
+    zh_icon_key: str | None = None,
 ) -> bool:
-    hit = match_template_height_scaled(frame, recognizer.icons.get(icon_key), ref_h=REF_H, threshold=threshold)
-    if hit is not None:
-        nav.tap((hit[0], hit[1]), label)
-        return True
+    if zh_icon_key:
+        zh_hit = match_template_height_scaled(frame, recognizer.zh_icons.get(zh_icon_key), ref_h=REF_H, threshold=threshold)
+        if zh_hit is not None:
+            nav.tap((zh_hit[0], zh_hit[1]), label)
+            return True
+    if icon_key:
+        hit = match_template_height_scaled(frame, recognizer.icons.get(icon_key), ref_h=REF_H, threshold=threshold)
+        if hit is not None:
+            nav.tap((hit[0], hit[1]), label)
+            return True
     it = find_any_ci(items, text_words)
     if it is not None:
         nav.tap(center(it), label)
@@ -1215,6 +1344,7 @@ def run_mobile_high_low(
     max_seconds: float = 0.0,
     auto_nav: bool = True,
     recognizer_override: CardRecognizer | None = None,
+    record_path: str | Path | None = None,
 ) -> dict[str, Any]:
     """移动端 1:1 猜高低（强欲扑克）运行入口（支持 ``legacy``/``phased`` 及 ``balanced``/``aggressive``/``conservative``）。"""
     st_norm = str(strategy or "balanced").strip().lower()
@@ -1250,35 +1380,84 @@ def run_mobile_high_low(
     counter = HighLowCounter()
     reward_reader = ChallengeRewardReader()
     settlement_reader = SettlementReader()
-    phased = PhasedStrategy(0) if mode_kind == "phased" else None
+
+    rec_file = _resolve_daily_record_path(nav, record_path=record_path)
+    session_day = record_day()
+    saved_rec = read_daily_record(rec_file, today=session_day)
+    daily_coins = int(saved_rec.get("coins", 0) or 0)
+    daily_fails = int(saved_rec.get("fails", 0) or 0)
+    daily_wins = int(saved_rec.get("wins", 0) or 0)
+    wins_complete = bool(saved_rec.get("wins_complete", True))
+    saved_stage = int(saved_rec.get("phased_stage", 0) or 0)
+    saved_stage = saved_stage if 0 <= saved_stage <= 3 else 0
+    phased = PhasedStrategy(saved_stage) if mode_kind == "phased" else None
+
+    def _persist_daily() -> None:
+        stage_to_save = phased.stage if phased is not None else saved_stage
+        rec_data = empty_daily_record(session_day)
+        rec_data.update(
+            coins=daily_coins,
+            fails=daily_fails,
+            wins=daily_wins,
+            wins_complete=wins_complete,
+            phased_stage=stage_to_save,
+        )
+        try:
+            write_daily_record(rec_file, rec_data)
+        except Exception as exc:
+            logger.warning("移动猜高低：保存当日账目失败：%s", exc)
+
+    def _refresh_day() -> None:
+        nonlocal session_day, daily_coins, daily_fails, daily_wins, wins_complete, saved_stage
+        cur_day = record_day()
+        if cur_day != session_day:
+            session_day = cur_day
+            daily_coins = daily_fails = daily_wins = saved_stage = 0
+            wins_complete = True
+            if phased is not None:
+                phased.stage = 0
+            _persist_daily()
+            logger.info("移动猜高低：检测到新游戏日 %s，已重置当日代币与三阶段进度", session_day)
 
     t_start = time.monotonic()
-    daily_coins = 0
-    games = 0
-    wins = 0
-    fails = 0
+    session_games = 0
+    session_wins = 0
+    session_fails = 0
+    session_coins = 0
     danger_blocked = False
     has_tallied = False
     has_recorded_fail = False
     expected_cashout: int | None = None
     upcoming_card_val: int | None = None
     unknown_streak = 0
+    last_state = ""
     target_limit = min(TARGET_LIMIT, eff_max_coins - 200) if eff_max_coins >= 2000 else TARGET_LIMIT
+
+    logger.info(
+        "移动猜高低启动：策略=%s | 当日累计代币=%d | 胜=%d / 负=%d | 三阶段=%d/3 | 账本=%s",
+        st_norm,
+        daily_coins,
+        daily_wins,
+        daily_fails,
+        phased.stage if phased is not None else saved_stage,
+        rec_file,
+    )
 
     try:
         while not nav.stop.is_set():
+            _refresh_day()
             now = time.monotonic()
             if eff_max_s > 0.0 and (now - t_start) >= eff_max_s:
                 logger.info("移动猜高低：已达最大时长 %.1fs，自动停止", eff_max_s)
                 break
-            if eff_max_games > 0 and games >= eff_max_games:
-                logger.info("移动猜高低：已达目标局数 %d，自动停止", games)
+            if eff_max_games > 0 and session_games >= eff_max_games:
+                logger.info("移动猜高低：已达目标局数 %d，自动停止", session_games)
                 break
             if eff_max_coins > 0 and daily_coins >= eff_max_coins:
-                logger.info("移动猜高低：累计入账 %d >= 上限 %d，自动停止", daily_coins, eff_max_coins)
+                logger.info("移动猜高低：当日累计入账 %d >= 上限 %d，自动停止", daily_coins, eff_max_coins)
                 break
             if phased is not None and phased.complete:
-                logger.info("移动猜高低[三阶段]：三个阶段已全部入账完成，自动停止")
+                logger.info("移动猜高低[三阶段]：今日三个阶段已全部入账完成，自动停止")
                 break
 
             _, items = nav.look(still_ok=True)
@@ -1293,6 +1472,9 @@ def run_mobile_high_low(
                 break
 
             state = detect_high_low_state(frame, items, card_rec)
+            if state != last_state:
+                logger.info("移动猜高低·状态切换：%s -> %s", last_state or "INIT", state)
+                last_state = state
             if state != "UNKNOWN":
                 unknown_streak = 0
             if state in ("START_BET", "HOLD_CARDS"):
@@ -1315,8 +1497,8 @@ def run_mobile_high_low(
                 counter.reset()
                 upcoming_card_val = None
                 _click_icon_or_text(
-                    nav, frame, items, card_rec, "check", _START_WORDS, "移动猜高低·押注并开始",
-                    fallback_pt_16=(640, 585),
+                    nav, frame, items, card_rec, "", _START_WORDS, "移动猜高低·押注并开始",
+                    threshold=0.78, fallback_pt_16=(640, 585), zh_icon_key="start",
                 )
                 nav._sleep(0.9)
                 continue
@@ -1338,11 +1520,12 @@ def run_mobile_high_low(
                         nav._sleep(0.15)
                     nav._sleep(0.25)
                     _click_icon_or_text(
-                        nav, frame, items, card_rec, "replace", ("换牌", "replace", "交換", "교체"),
+                        nav, frame, items, card_rec, "replace", _HOLD_REPLACE_WORDS,
                         "移动猜高低·换牌", threshold=0.68, fallback_pt_16=(640, 580),
                     )
                     nav._sleep(0.9)
                 else:
+                    logger.info("移动猜高低·留牌：本帧仅识别到 %d/5 张牌，等待下一帧复检", len(cards))
                     nav._sleep(0.35)
                 continue
 
@@ -1353,6 +1536,48 @@ def run_mobile_high_low(
                 continue
 
             if state == "ASK_CHALLENGE":
+                if phased is not None:
+                    is_succ = is_success_prompt(frame, card_rec)
+                    if phased.base_cash is None:
+                        if is_succ:
+                            logger.warning("移动猜高低[三阶段]：当前已在翻倍途中（检测到 success 模板），无法恢复成功次数，安全退出")
+                            break
+                        img_1080, _, _, _ = normalize_center_16_9_to_1080p(frame)
+                        raw_reward = _read_zone_digits(getattr(nav, "ocr", None), img_1080, REWARD_ZONE, is_result=False)
+                        try:
+                            next_reward = reward_reader.observe(raw_reward, time.monotonic())
+                        except RuntimeError as exc:
+                            logger.warning("移动猜高低：%s", exc)
+                            break
+                        if next_reward is None:
+                            nav._sleep(0.25)
+                            continue
+                        phased.start_round(next_reward // 2, daily_coins)
+                    elif is_succ:
+                        phased.confirm_success()
+                    action = phased.decide()
+                    goal = "游戏自动结算" if phased.target_wins is None else f"{phased.target_wins} 次成功"
+                    logger.info(
+                        "移动猜高低[三阶段]：第 %d/3 阶段 | 已成功 %d 次 | 目标=%s | 决策=%s",
+                        phased.stage + 1,
+                        phased.successes,
+                        goal,
+                        "见好就收" if action == "cashout" else "继续翻倍",
+                    )
+                    if action == "cashout":
+                        if _click_icon_or_text(
+                            nav, frame, items, card_rec, "cross", ("见好就收", "收手", "collect", "やめる", "取消"),
+                            "移动猜高低·见好就收", threshold=0.55, fallback_pt_16=(420, 575),
+                        ):
+                            expected_cashout = phased.expected_cash
+                    else:
+                        _click_icon_or_text(
+                            nav, frame, items, card_rec, "check", ("挑战", "继续", "double", "チャレンジ", "确定"),
+                            "移动猜高低·继续翻倍", threshold=0.55, fallback_pt_16=(860, 575),
+                        )
+                    nav._sleep(0.55)
+                    continue
+
                 img_1080, _, _, _ = normalize_center_16_9_to_1080p(frame)
                 raw_reward = _read_zone_digits(getattr(nav, "ocr", None), img_1080, REWARD_ZONE, is_result=False)
                 if raw_reward <= 0:
@@ -1370,35 +1595,22 @@ def run_mobile_high_low(
                     nav._sleep(0.25)
                     continue
                 current_cashout = next_reward // 2
-                if phased is not None:
-                    all_txt = "".join(_compact(getattr(it, "text", "")).lower() for it in items)
-                    is_succ = any(w in all_txt for w in _ASK_SUCCESS_WORDS)
-                    if phased.base_cash is None:
-                        if is_succ:
-                            logger.warning("移动猜高低[三阶段]：检测到中途翻倍成功态，无法恢复计数，安全退出")
-                            break
-                        phased.start_round(current_cashout, daily_coins)
-                    elif is_succ:
-                        phased.confirm_success()
-                    action = phased.decide()
-                    reason = f"三阶段 {phased.stage + 1}/3 成功={phased.successes}"
-                else:
-                    _, wr = counter.get_best_choice_and_rate(upcoming_card_val) if upcoming_card_val is not None else ("high", 1.0)
-                    action, reason = decide_legacy_challenge(
-                        daily_coins,
-                        current_cashout,
-                        next_reward,
-                        wr,
-                        target_limit=target_limit,
-                        min_win_rate=min_win_rate,
-                    )
+                _, wr = counter.get_best_choice_and_rate(upcoming_card_val) if upcoming_card_val is not None else ("high", 1.0)
+                action, reason = decide_legacy_challenge(
+                    daily_coins,
+                    current_cashout,
+                    next_reward,
+                    wr,
+                    target_limit=target_limit,
+                    min_win_rate=min_win_rate,
+                )
                 logger.info("移动猜高低·风控：在手=%d 下轮=%d -> %s（%s）", current_cashout, next_reward, action.upper(), reason)
                 if action == "cashout":
                     if _click_icon_or_text(
                         nav, frame, items, card_rec, "cross", ("见好就收", "收手", "collect", "やめる", "取消"),
                         "移动猜高低·见好就收", threshold=0.55, fallback_pt_16=(420, 575),
                     ):
-                        expected_cashout = phased.expected_cash if phased is not None else current_cashout
+                        expected_cashout = current_cashout
                 else:
                     _click_icon_or_text(
                         nav, frame, items, card_rec, "check", ("挑战", "继续", "double", "チャレンジ", "确定"),
@@ -1408,61 +1620,68 @@ def run_mobile_high_low(
                 continue
 
             if state == "HIGH_LOW":
+                if phased is not None and phased.base_cash is None:
+                    logger.warning("移动猜高低[三阶段]：当前已在翻倍途中，无法恢复本局成功次数，安全退出")
+                    break
                 img_1080, _, _, _ = normalize_center_16_9_to_1080p(frame)
                 rects = find_all_card_rects(img_1080, HIGH_LOW_SEARCH_ZONE)
-                if rects:
-                    cur_rect = rects[-1]
-                    old_right_x = cur_rect[0]
-                    single = card_rec.recognize_card(img_1080, cur_rect)
-                    if single.card_id != JOKER_ID:
-                        cur_val = get_real_card_value(single)
-                        counter.remove_cards([cur_val])
-                        choice, rate = counter.get_best_choice_and_rate(cur_val)
-                        logger.info("移动猜高低：明牌=%s 选=%s (胜率=%.1f%%)", single.rank, choice.upper(), rate * 100.0)
-                        if choice == "high":
-                            guessed = _click_icon_or_text(
-                                nav, frame, items, card_rec, "high", ("HIGH", "高", "大", "ハイ"),
-                                "移动猜高低·HIGH", threshold=0.72, fallback_pt_16=(860, 470),
-                            )
-                        else:
-                            guessed = _click_icon_or_text(
-                                nav, frame, items, card_rec, "low", ("LOW", "低", "小", "ロー"),
-                                "移动猜高低·LOW", threshold=0.72, fallback_pt_16=(860, 575),
-                            )
-                        if phased is not None and guessed:
-                            phased.guess_clicked()
-                        upcoming_card_val = None
-                        src = getattr(nav, "source", None)
-                        if src is not None and hasattr(src, "grab"):
-                            for _ in range(18):
-                                if nav.stop.is_set():
-                                    break
-                                nav._sleep(0.04)
-                                flip_raw, _ = src.grab()
-                                if not isinstance(flip_raw, np.ndarray) or flip_raw.size == 0:
-                                    continue
-                                flip_1080, _, _, _ = normalize_center_16_9_to_1080p(flip_raw)
-                                new_rects = find_all_card_rects(flip_1080, HIGH_LOW_SEARCH_ZONE)
-                                if new_rects and new_rects[-1][0] > old_right_x + 50:
-                                    nc = card_rec.recognize_card(flip_1080, new_rects[-1])
-                                    if nc.card_id != JOKER_ID:
-                                        upcoming_card_val = get_real_card_value(nc)
-                                        logger.info("移动猜高低·预判：下一张明牌=%s", nc.rank)
-                                        break
-                        nav._sleep(0.55)
-                        continue
-                # OCR 兜底（当合成或弱光照帧无纯白块时）
-                if find_any_ci(items, ("HIGH",)) is not None:
-                    _click_icon_or_text(nav, frame, items, card_rec, "high", ("HIGH", "高"), "移动猜高低·HIGH")
-                nav._sleep(0.45)
+                if not rects:
+                    logger.warning("移动猜高低：HIGH_LOW 画面未识别到任何白色明牌，拒绝盲点并等待下一帧重试")
+                    nav._sleep(0.45)
+                    continue
+                cur_rect = rects[-1]
+                old_right_x = cur_rect[0]
+                single = card_rec.recognize_card(img_1080, cur_rect)
+                if single.card_id == JOKER_ID:
+                    nav._sleep(0.45)
+                    continue
+                cur_val = get_real_card_value(single)
+                counter.remove_cards([cur_val])
+                choice, rate = counter.get_best_choice_and_rate(cur_val)
+                logger.info("移动猜高低：明牌=%s 选=%s (胜率=%.1f%%)", single.rank, choice.upper(), rate * 100.0)
+                if choice == "high":
+                    guessed = _click_icon_or_text(
+                        nav, frame, items, card_rec, "high", ("HIGH", "高", "大", "ハイ"),
+                        "移动猜高低·HIGH", threshold=0.72, fallback_pt_16=(860, 470),
+                    )
+                else:
+                    guessed = _click_icon_or_text(
+                        nav, frame, items, card_rec, "low", ("LOW", "低", "小", "ロー"),
+                        "移动猜高低·LOW", threshold=0.72, fallback_pt_16=(860, 575),
+                    )
+                if phased is not None and guessed:
+                    phased.guess_clicked()
+                upcoming_card_val = None
+                src = getattr(nav, "source", None)
+                if src is not None and hasattr(src, "grab"):
+                    for i_f in range(25):
+                        if nav.stop.is_set():
+                            break
+                        nav._sleep(0.04)
+                        flip_raw, _ = src.grab()
+                        if not isinstance(flip_raw, np.ndarray) or flip_raw.size == 0:
+                            continue
+                        flip_1080, _, _, _ = normalize_center_16_9_to_1080p(flip_raw)
+                        new_rects = find_all_card_rects(flip_1080, HIGH_LOW_SEARCH_ZONE)
+                        if new_rects and new_rects[-1][0] > old_right_x + 50:
+                            nc = card_rec.recognize_card(flip_1080, new_rects[-1])
+                            if nc.card_id != JOKER_ID:
+                                upcoming_card_val = get_real_card_value(nc)
+                                logger.info("移动猜高低·预判：第 %d 帧追踪到下一张明牌=%s", i_f + 1, nc.rank)
+                                break
+                nav._sleep(0.55)
                 continue
 
             if state == "FAIL":
                 if not has_recorded_fail:
-                    fails += 1
-                    games += 1
+                    _refresh_day()
+                    daily_fails += 1
+                    session_fails += 1
+                    session_games += 1
                     has_recorded_fail = True
-                    logger.info("移动猜高低：本局失败（累计失败 %d）", fails)
+                    _persist_daily()
+                    np_val = calculate_net_profit(daily_coins, daily_fails, daily_wins, wins_complete)
+                    logger.info("移动猜高低：本局失败（当日累计失败 %d，今日净利润=%s）", daily_fails, np_val)
                 nav._sleep(0.7)
                 _click_icon_or_text(nav, frame, items, card_rec, "check", ("确定", "继续", "ok"), "移动猜高低·失败确认", threshold=0.55, fallback_pt_16=(640, 585))
                 nav._sleep(0.8)
@@ -1470,13 +1689,16 @@ def run_mobile_high_low(
 
             if state == "RESULT":
                 if not has_tallied:
+                    if settlement_reader.started is None:
+                        logger.info("移动猜高低：进入结算界面，等待结算蓝字稳定确认...")
                     if phased is not None:
                         phased.begin_settlement(expected_cashout is not None)
+                        if phased.expected_cash is None:
+                            logger.warning("移动猜高低[三阶段]：缺少本局翻倍记录，无法核对入账，安全退出")
+                            break
                         expected_cashout = phased.expected_cash
                     img_1080, _, _, _ = normalize_center_16_9_to_1080p(frame)
                     amount = _read_zone_digits(getattr(nav, "ocr", None), img_1080, RESULT_REWARD_ZONE, is_result=True)
-                    if amount <= 0 and expected_cashout is not None:
-                        amount = expected_cashout
                     try:
                         earned = settlement_reader.observe(amount, time.monotonic(), expected_cashout)
                     except RuntimeError as exc:
@@ -1485,16 +1707,31 @@ def run_mobile_high_low(
                     if earned is None:
                         nav._sleep(0.2)
                         continue
+                    _refresh_day()
                     daily_coins += earned
-                    wins += 1
-                    games += 1
+                    daily_wins += 1
+                    session_coins += earned
+                    session_wins += 1
+                    session_games += 1
                     has_tallied = True
                     if phased is not None:
                         phased.stage = phased.stage_after_credit(earned)
-                    logger.info("移动猜高低：结算入账 +%d（累计 %d，胜 %d / 负 %d）", earned, daily_coins, wins, fails)
+                    _persist_daily()
+                    np_val = calculate_net_profit(daily_coins, daily_fails, daily_wins, wins_complete)
+                    logger.info(
+                        "移动猜高低：结算真实入账 +%d（当日累计 %d，胜 %d / 负 %d，今日净利润=%s）",
+                        earned,
+                        daily_coins,
+                        daily_wins,
+                        daily_fails,
+                        np_val,
+                    )
                 nav._sleep(0.7)
                 _click_icon_or_text(nav, frame, items, card_rec, "check", ("确定", "继续", "ok"), "移动猜高低·结算确认", threshold=0.55, fallback_pt_16=(640, 585))
                 nav._sleep(0.8)
+                if phased is not None and phased.complete:
+                    logger.info("移动猜高低[三阶段]：三个目标均已成功入账，停止挂机")
+                    break
                 continue
 
             unknown_streak += 1
@@ -1510,10 +1747,14 @@ def run_mobile_high_low(
         safe_release_all(nav)
 
     return {
-        "games": games,
-        "wins": wins,
-        "fails": fails,
-        "coins_collected": daily_coins,
+        "games": session_games,
+        "wins": session_wins,
+        "fails": session_fails,
+        "coins_collected": session_coins,
+        "daily_coins": daily_coins,
+        "daily_wins": daily_wins,
+        "daily_fails": daily_fails,
+        "phased_stage": phased.stage if phased is not None else saved_stage,
         "strategy": st_norm,
         "elapsed_s": round(time.monotonic() - t_start, 2),
         "stopped": bool(nav.stop.is_set()),

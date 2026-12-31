@@ -510,10 +510,10 @@ class TestTouchCompilerAndScheduler(unittest.TestCase):
             TapNote(beat=1.2 + i * 0.06, time_s=0.6 + i * 0.030, lane=2 + (i % 6), width=2)
             for i in range(20)
         ]
-        # 再追加若干远离长条的孤立单键用于拟人化测试
+        # 再追加若干远离长条的孤立单键与上滑键（flick 必须保持 0.0 偏移）用于拟人化测试
         taps.extend(
-            TapNote(beat=7.0 + i * 1.0, time_s=3.5 + i * 0.5, lane=4 + (i % 3), width=2)
-            for i in range(6)
+            TapNote(beat=7.0 + i * 1.0, time_s=3.5 + i * 0.5, lane=4 + (i % 3), width=2, is_flick=(i >= 6))
+            for i in range(9)
         )
         ch = _make_chart(taps, slides)
         plan = compile_chart_to_touch(ch)
@@ -534,10 +534,14 @@ class TestTouchCompilerAndScheduler(unittest.TestCase):
         self.assertIsInstance(h_plan, TouchChartPlan)
         self.assertEqual([e.time_s for e in plan.events], orig_times)
         self.assertEqual(h_info["applied"], 4)
-        # 所有长条事件时刻保持 0 变化
+        # 所有长条事件与 flick 上滑事件时刻保持严格 0.0 变化
         orig_slide_ts = [e.time_s for e in plan.events if e.reason.startswith("slide_")]
         new_slide_ts = [e.time_s for e in h_plan.events if e.reason.startswith("slide_")]
         self.assertEqual(orig_slide_ts, new_slide_ts)
+        orig_flick_ts = [e.time_s for e in plan.events if "flick" in e.reason]
+        new_flick_ts = [e.time_s for e in h_plan.events if "flick" in e.reason]
+        self.assertGreater(len(orig_flick_ts), 0)
+        self.assertEqual(orig_flick_ts, new_flick_ts)
         # 拟人化后依然保持同指 0 重叠与冷却 >= 15ms
         h_inv = audit_touch_invariants(ch, h_plan)
         self.assertEqual(h_inv["same_finger_overlaps"], 0)

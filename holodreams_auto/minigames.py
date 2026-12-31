@@ -1527,9 +1527,7 @@ def run_arcade_capsule_gacha(
                     continue
 
             if valid_pill and pill is not None:
-                px = max(950, round(center(pill)[0]))
-                py = round(center(pill)[1])
-                nav.tap((px, py), f"乐园·{pill.text.strip()}")
+                nav.tap(_park_pill_tap_point(pill, getattr(nav, "_frame", None)), f"乐园·{pill.text.strip()}")
                 interacted = True
                 interacted_at = time.monotonic()
                 interacted_home_streak = 0
@@ -1559,7 +1557,12 @@ def run_arcade_capsule_gacha(
                     interacted_home_streak = 0
                     idle_home = 0
 
-            if not interacted and capsule_nav.step(nav):
+            def _has_valid_capsule_pill() -> bool:
+                cur_items = getattr(nav, "_items", None) or []
+                cand_pill = _find_park_pill(cur_items, _CAPSULE_GACHA_PILLS, getattr(nav, "_frame", None))
+                return cand_pill is not None and "切换" not in _compact(cand_pill.text)
+
+            if not interacted and capsule_nav.step(nav, stop_if=_has_valid_capsule_pill):
                 walk_steps = capsule_nav.total_walk_steps
                 continue
 

@@ -12,6 +12,7 @@ import math
 import re
 import time
 from difflib import SequenceMatcher
+from typing import Any, Callable
 
 import cv2
 import numpy as np
@@ -35,6 +36,17 @@ from .screens import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+class _ClassOrInstanceMethod:
+    """允许方法同时支持类调用 ``DailyMixin.fn(...)``（16:9 兼容）与实例调用 ``self.fn(...)``（20:9 自适应）。"""
+
+    def __init__(self, fn: Callable[..., Any]) -> None:
+        self._fn = fn
+
+    def __get__(self, instance: Any, owner: Any = None) -> Callable[..., Any]:
+        target = instance if instance is not None else owner
+        return lambda *args, **kwargs: self._fn(target, *args, **kwargs)
 
 # 日常项目顺序：先领乐园通知/扭蛋明猩/任务/通行证/活动任务/商店免费礼包，最后领礼物（防止溢出奖励滞留礼物收件箱）
 DAILY_JOBS = {
@@ -510,37 +522,86 @@ class DailyMixin:
     def _is_notify_open(items: list[OcrItem]) -> bool:
         return find(items, "通知", NOTIFY_TITLE_ROI) is not None or find(items, "公告", NOTIFY_TITLE_ROI) is not None
 
+    def _poll_until(
+        self,
+        finder: Callable[[list[OcrItem]], Any],
+        *,
+        timeout_s: float = 2.6,
+        interval_s: float = 0.35,
+        max_polls: int = 6,
+    ) -> Any:
+        """先检当前帧目标按钮（出现即早停），未出现时短暂轮询最多 ``timeout_s`` / ``max_polls`` 轮。"""
+        hit = finder(self._items or [])
+        if hit:
+            return hit
+        if not callable(getattr(self, "look", None)):
+            return None
+        deadline = time.monotonic() + max(0.0, float(timeout_s))
+        for _ in range(max(1, int(max_polls))):
+            if getattr(self, "stop", None) is not None and self.stop.is_set():
+                return None
+            if time.monotonic() >= deadline:
+                break
+            self._sleep(interval_s)
+            screen, items = self.look()
+            hit = finder(items)
+            if hit:
+                return hit
+            if self._dismiss(screen, items):
+                continue
+        return None
+
     def _open_notify(self) -> list[OcrItem] | None:
         if self._is_notify_open(self._items):
             return self._items
         for _ in range(3):
             self.go_home()
             self.tap(BTN_HOME_NOTIFY, "通知")
-            self._sleep(1.2)
-            _, items = self.look()
-            if self._is_notify_open(items):
-                return items
+            found = self._poll_until(
+                lambda its: its if self._is_notify_open(its) else None,
+                timeout_s=2.4,
+                interval_s=0.35,
+                max_polls=5,
+            )
+            if found is not None:
+                return found
         return None
 
     @staticmethod
+    def _is_holowork_notice_text(compact_text: str) -> bool:
+        low = compact_text.lower().replace("0", "o").replace("1", "l")
+        if not ("holowork" in low or ("holo" in low and "work" in low)):
+            return False
+        return (
+            "完成" in compact_text
+            or "可以执行" in compact_text
+            or "可执行" in compact_text
+            or "可以执" in compact_text
+            or "可执" in compact_text
+            or "执行" in compact_text
+            or "complete" in low
+            or "finish" in low
+            or "available" in low
+            or "ready" in low
+        )
+
+    @staticmethod
     def _next_park_notice(items: list[OcrItem], tried: set[str]) -> tuple[str, OcrItem, str] | None:
-        for it in sorted(items, key=lambda i: i.y):
-            if not in_roi(it, NOTIFY_LIST_ROI):
-                continue
+        roi_items = [it for it in sorted(items, key=lambda i: i.y) if in_roi(it, NOTIFY_LIST_ROI)]
+        for idx, it in enumerate(roi_items):
             key = _compact(it.text)
             if not key or key in tried:
                 continue
             low = key.lower()
-            if "holowork" in low and (
-                "完成" in key
-                or "可以执行" in key
-                or "可执行" in key
-                or "complete" in low
-                or "finish" in low
-                or "available" in low
-                or "ready" in low
-            ):
+            if DailyMixin._is_holowork_notice_text(key):
                 return "holowork", it, key
+            # 兼容「有Holowork / 可以执行。」跨行拆框或轻度字符误识
+            if idx + 1 < len(roi_items):
+                nxt_it = roi_items[idx + 1]
+                if abs(nxt_it.y - it.y) <= 42:
+                    merged_key = _compact(it.text + nxt_it.text)
+                    if merged_key and merged_key not in tried and DailyMixin._is_holowork_notice_text(merged_key):
+                        return "holowork", it, merged_key
             if "大转盘" in key or "恰玛" in key or "roulette" in low or "haachama" in low or "chama" in low:
                 return "roulette", it, key
             if "领取礼物" in key or ("gift" in low and "holowork" not in low) or "present" in low:
@@ -659,29 +720,72 @@ class DailyMixin:
     def _dispatch_holowork(self) -> bool:
         """若有空闲日程（统一设置亮起），点入并通过「推荐设置 → 决定」自动派遣。"""
         ev_claim_roi = self._wr(EVENT_CLAIM_ROI, "right")
-        hw_rec_roi = self._wr(HOLOWORK_RECOMMEND_ROI, "center")
-        setup_btn = find(self._items, "统一设置", ev_claim_roi)
+        hw_btn_roi = self._wr(HOLOWORK_BOTTOM_BTN_ROI, "right")
+        hw_rec_roi = self._wr(HOLOWORK_RECOMMEND_ROI, "right")
+        bottom_bar_roi: Rect = (480, 560, 760, 150)
+
+        def _find_setup(its: list[OcrItem]) -> OcrItem | None:
+            return find(its, "统一设置", hw_btn_roi) or find(its, "统一设置", ev_claim_roi)
+
+        def _find_rec(its: list[OcrItem]) -> OcrItem | None:
+            return find(its, "推荐设置", hw_rec_roi) or find(its, "推荐设置", bottom_bar_roi)
+
+        def _find_dec(its: list[OcrItem]) -> OcrItem | None:
+            return (
+                find(its, "决定", hw_btn_roi)
+                or find(its, "决定", ev_claim_roi)
+                or find(its, "确定", hw_btn_roi)
+                or find(its, "确定", ev_claim_roi)
+            )
+
+        # 领奖返回看板后短暂轮询等待「统一设置」出现并亮起（连续见到暗态即早停，避免无空闲日程空等）
+        setup_btn = _find_setup(self._items)
+        dim_seen = 0
+        if setup_btn is None or not self._cyan_btn_lit(setup_btn):
+            if setup_btn is not None:
+                dim_seen = 1
+            deadline = time.monotonic() + 2.5
+            for _ in range(5):
+                if time.monotonic() >= deadline:
+                    break
+                if dim_seen >= 2:
+                    break
+                self._sleep(0.45)
+                _, items = self.look()
+                cand = _find_setup(items)
+                if cand is not None and self._cyan_btn_lit(cand):
+                    setup_btn = cand
+                    break
+                if cand is not None:
+                    dim_seen += 1
+                    setup_btn = cand
         if setup_btn is None or not self._cyan_btn_lit(setup_btn):
             return False
+
         self.tap(center(setup_btn), "Holowork·统一设置")
         rec_btn = None
         deadline = time.monotonic() + 6.0
-        while time.monotonic() < deadline:
-            self._sleep(0.6)
+        for _ in range(12):
+            if time.monotonic() >= deadline:
+                break
+            self._sleep(0.5)
             _, items = self.look()
-            rec_btn = find(items, "推荐设置", hw_rec_roi)
+            rec_btn = _find_rec(items)
             if rec_btn is not None:
                 break
         if rec_btn is None:
-            logger.warning("Holowork：点击统一设置后未出现「推荐设置」，跳过")
+            logger.warning("Holowork：点击统一设置后未出现「推荐设置」，跳过%s", self._debug_snapshot("holowork_no_rec"))
             return False
+
         self.tap(center(rec_btn), "Holowork·推荐设置")
         dec_btn = None
         deadline = time.monotonic() + 6.0
-        while time.monotonic() < deadline:
-            self._sleep(0.5)
+        for _ in range(12):
+            if time.monotonic() >= deadline:
+                break
+            self._sleep(0.45)
             _, items = self.look()
-            cand = find(items, "决定", ev_claim_roi) or find(items, "确定", ev_claim_roi)
+            cand = _find_dec(items)
             if cand is not None and self._cyan_btn_lit(cand):
                 dec_btn = cand
                 break
@@ -691,18 +795,34 @@ class DailyMixin:
             self._sleep(1.0)
             self.look()
             return False
+
         self.tap(center(dec_btn), "Holowork·决定")
         deadline = time.monotonic() + 8.0
-        while time.monotonic() < deadline:
-            self._sleep(0.7)
+        for _ in range(14):
+            if time.monotonic() >= deadline:
+                break
+            self._sleep(0.55)
             screen, items = self.look()
             if self._dismiss(screen, items):
                 continue
-            if find(items, "holowork", TITLE_ROI) is not None and find(items, "推荐设置", hw_rec_roi) is None:
-                logger.info("Holowork：已通过「推荐设置」重新派遣")
+            # 严禁用窄 ROI 判“推荐设置消失”：必须全图确认无「推荐设置」
+            if find(items, "推荐设置") is not None:
+                continue
+            full_low = "".join(_compact(it.text).lower() for it in items)
+            if "workingstart" in full_low:
+                logger.info("Holowork：检测到 WORKING START，已通过「推荐设置」重新派遣")
                 return True
-        logger.warning("Holowork：点击决定后等待返回看板超时")
-        return True
+            if find(items, "holowork", TITLE_ROI) is not None:
+                setup_after = _find_setup(items)
+                has_active = any(tok in full_low for tok in ("活动中", "进行中", "派遣中", "working"))
+                if has_active or setup_after is None or not self._cyan_btn_lit(setup_after):
+                    logger.info("Holowork：已通过「推荐设置」重新派遣")
+                    return True
+        logger.warning(
+            "Holowork：点击「决定」后未能确认派遣生效（仍停留在设置页或统一设置未变暗）%s",
+            self._debug_snapshot("holowork_dispatch_unconfirmed"),
+        )
+        return False
 
     def _walk_step(self, dx: int, dy: int, hold_s: float = 0.4, *, settle_s: float = 0.45) -> None:
         hold_keys = getattr(self.touch, "hold_keys", None)
@@ -789,39 +909,54 @@ class DailyMixin:
                     return it
             return None
 
+        def _short_walk_forward() -> None:
+            try:
+                self._walk_step(0, -75, 0.35, settle_s=0.25)
+            except TypeError:
+                self._walk_step(0, -75, 0.35)
+
         pill: OcrItem | None = None
         if is_holo_home and kind == "gift":
             from .park_mover import walk_holo_home_to_gift
 
             pill = walk_holo_home_to_gift(self, _find_want_pill)
         elif kind == "gift":
-            # 室外其余区域领礼物优先轻量直走 4 步；若同区传送朝向偏移导致 4 步仍未出按钮，自动降级视觉伺服兜底
-            for _ in range(4):
+            # 先原地检测目标按钮，再每次短步 0.35s 后立即检测，出现即早停点击（绝不死板走完 4 步）
+            pill = _find_want_pill(self._items or [])
+            if pill is None:
                 _, items = self.look()
                 pill = _find_want_pill(items)
+            for _ in range(5):
                 if pill is not None:
                     break
-                self._walk_step(0, -75, 0.4)
-            if pill is None:
+                _short_walk_forward()
                 _, items = self.look()
                 pill = _find_want_pill(items)
             if pill is None:
                 from .park_mover import walk_holo_home_to_gift
 
-                logger.info("乐园通知：直走 4 步未见「礼物」按钮，启用视觉伺服寻路兜底")
+                logger.info("乐园通知：短步直走未见「礼物」按钮，启用视觉伺服寻路兜底")
                 pill = walk_holo_home_to_gift(self, _find_want_pill, max_cycles=14)
         else:
-            # 恰玛红心大转盘：直走 5 步找「刮奖券」；若当前电玩城处于游戏区（原地出现切换操纵杆或 5 步未见刮奖券），切回赌场区后交由上层重领一次
+            # 恰玛红心大转盘：先原地检按钮，再每次短步 0.35s 立即复检，出现即早停点击
             saw_lever = False
-            for _ in range(5):
-                _, items = self.look()
-                pill = _find_want_pill(items)
-                if pill is not None:
-                    break
-                if allow_roulette_zone_fix and _find_lever_pill(items) is not None:
-                    saw_lever = True
-                    break
-                self._walk_step(0, -75, 0.4)
+            cur_items = self._items or []
+            pill = _find_want_pill(cur_items)
+            if pill is None:
+                _, cur_items = self.look()
+                pill = _find_want_pill(cur_items)
+            if pill is None and allow_roulette_zone_fix and _find_lever_pill(cur_items) is not None:
+                saw_lever = True
+            if pill is None and not saw_lever:
+                for _ in range(6):
+                    _short_walk_forward()
+                    _, items = self.look()
+                    pill = _find_want_pill(items)
+                    if pill is not None:
+                        break
+                    if allow_roulette_zone_fix and _find_lever_pill(items) is not None:
+                        saw_lever = True
+                        break
             if pill is None and allow_roulette_zone_fix:
                 if saw_lever:
                     logger.info("乐园通知(大转盘)：检测到「切换操纵杆」，当前电玩城疑似处于游戏区，原地切换回赌场区...")
@@ -829,7 +964,7 @@ class DailyMixin:
                         self._roulette_needs_retry = True
                         return False
                 else:
-                    logger.info("乐园通知(大转盘)：直走 5 步未出现「刮奖券」，尝试经地图将电玩城切换回赌场区...")
+                    logger.info("乐园通知(大转盘)：直走短步未出现「刮奖券」，尝试经地图将电玩城切换回赌场区...")
                     if self._try_switch_arcade_to_casino(skip_navigate=False):
                         self._roulette_needs_retry = True
                         return False
@@ -885,14 +1020,25 @@ class DailyMixin:
         """实机主界面顶栏为「任务」（打开任务通行证→任务分页）与「成就」，逐一尝试领取。"""
         if self._open_page("任务通行证"):
             pm_roi, pm_pt = self._pass_missions_roi_and_pt()
-            tab = self._button(self._items, "任务", pm_pt, pm_roi)
-            self.tap(tab, "任务通行证·任务")
-            self._sleep(1.0)
+            tab_it = self._poll_until(
+                lambda its: find(its, "任务", pm_roi, exact=True) or find(its, "任务", pm_roi),
+                timeout_s=2.2,
+                interval_s=0.35,
+                max_polls=4,
+            )
+            self.tap(center(tab_it) if tab_it is not None else pm_pt, "任务通行证·任务")
+            self._sleep(0.7)
             self.look()
             self._claim("任务通行证", "任务·一键领取", max_rounds=4)
             self._leave_page("任务通行证")
         self.go_home()
-        if find(self._items, "成就"):
+        ach_entry = self._poll_until(
+            lambda its: find(its, "成就"),
+            timeout_s=2.4,
+            interval_s=0.35,
+            max_polls=5,
+        )
+        if ach_entry is not None:
             if self._open_page("成就"):
                 self._claim("成就", max_rounds=4)
                 self._leave_page("成就")
@@ -908,13 +1054,24 @@ class DailyMixin:
             label = "任务通行证" if count <= 1 else f"任务通行证（{i + 1}/{count}）"
             if count > 1:
                 self._select_pass(i, count, label)
-            # 先在「通行证」分页领取等级奖励，再切换「任务」分页领取通行证任务
-            self.tap(self._button(self._items, "通行证", pass_tab_pt, pass_tab_roi), "通行证分页")
-            self._sleep(0.8)
+            pass_it = self._poll_until(
+                lambda its: find(its, "通行证", pass_tab_roi, exact=True) or find(its, "通行证", pass_tab_roi),
+                timeout_s=2.0,
+                interval_s=0.35,
+                max_polls=4,
+            )
+            self.tap(center(pass_it) if pass_it is not None else pass_tab_pt, "通行证分页")
+            self._sleep(0.7)
             self.look()
             self._claim("任务通行证", label, max_rounds=4)
-            self.tap(self._button(self._items, "任务", pm_pt, pm_roi), "通行证·任务分页")
-            self._sleep(0.8)
+            tab_it = self._poll_until(
+                lambda its: find(its, "任务", pm_roi, exact=True) or find(its, "任务", pm_roi),
+                timeout_s=2.0,
+                interval_s=0.35,
+                max_polls=4,
+            )
+            self.tap(center(tab_it) if tab_it is not None else pm_pt, "通行证·任务分页")
+            self._sleep(0.7)
             self.look()
             self._claim("任务通行证", label.replace("任务通行证", "通行证任务"), max_rounds=4)
 
@@ -939,10 +1096,16 @@ class DailyMixin:
 
     def _daily_event(self) -> None:
         """进入「活动 → 活动一览 → Event Hub / 任务 Event」，兼容章节、积分、直达任务等多种活动格式并领取奖励。"""
-        if find(self._items, "活动") is None:
+        ev_entry = self._poll_until(
+            lambda its: find(its, "活动"),
+            timeout_s=2.6,
+            interval_s=0.35,
+            max_polls=6,
+        )
+        if ev_entry is None:
             logger.info("活动任务：主界面未显示活动入口，跳过")
             return
-        self.tap(self._button(self._items, "活动", self._wp(HOME_ENTRIES["活动"], "right")), "活动")
+        self.tap(center(ev_entry), "活动")
         if not self._wait_event_screen(
             lambda its: self._is_event_top(its) or self._is_event_hub(its) or self._is_event_missions(its),
             "活动一览",
@@ -1183,11 +1346,17 @@ class DailyMixin:
         return sorted(out)
 
     def _cyan_btn_lit(self, btn: OcrItem) -> bool:
-        """判断青色主按钮是否亮起（排除了灰态禁用与暗青态不可点击按钮）。"""
+        """判断青色主按钮是否亮起（按 wide_x_scale 缩放水平探针，严格区分实机禁用暗青 V≈215 与亮青 V≈255）。"""
         pt = center(btn)
-        for probe in ((pt[0], pt[1] - 22), (pt[0] + EVENT_CLAIM_LIT_DX, pt[1])):
+        dx = round(EVENT_CLAIM_LIT_DX * wide_x_scale(*self._screen_size()))
+        for probe in ((pt[0], pt[1] - 22), (pt[0] + dx, pt[1])):
             patch = self._patch(probe)
-            if patch.size and self._lit(probe) and float(patch[:, :, 0].mean() - patch[:, :, 2].mean()) >= 40:
+            if not patch.size:
+                continue
+            b_mean = float(patch[:, :, 0].mean())
+            r_mean = float(patch[:, :, 2].mean())
+            v_mean = float(patch.max(axis=2).mean())
+            if self._lit(probe) and (b_mean - r_mean) >= 40.0 and v_mean >= 232.0 and float(patch.mean()) >= 150.0:
                 return True
         return False
 
@@ -1341,12 +1510,17 @@ class DailyMixin:
                 return it
         return None
 
-    @classmethod
-    def _is_event_top(cls, items: list[OcrItem]) -> bool:
-        if cls._is_event_missions(items):
+    @_ClassOrInstanceMethod
+    def _is_event_top(owner_or_self: Any, items: list[OcrItem]) -> bool:
+        if owner_or_self._is_event_missions(items):
             return False
+        go_roi = (
+            owner_or_self._wr(EVENT_GO_ROI, "right")
+            if not isinstance(owner_or_self, type) and hasattr(owner_or_self, "_wr")
+            else EVENT_GO_ROI
+        )
         has_exchange = find(items, "兑换所") is not None or find(items, "交换所") is not None
-        has_go = any(in_roi(it, EVENT_GO_ROI) and EVENT_GO_RE.fullmatch(it.text.strip()) for it in items)
+        has_go = any(in_roi(it, go_roi) and EVENT_GO_RE.fullmatch(it.text.strip()) for it in items)
         return (
             find(items, "还可以玩得更尽兴") is not None
             or find(items, "活动一览", TITLE_ROI) is not None
@@ -1355,7 +1529,7 @@ class DailyMixin:
                 and not has_exchange
                 and find(items, "排名") is None
                 and find(items, "任务", (40, 5, 220, 80)) is None
-                and cls._find_event_hub_task_btn(items) is None
+                and owner_or_self._find_event_hub_task_btn(items) is None
             )
             or (has_go and not has_exchange and find(items, "排名") is None)
         )
@@ -1380,13 +1554,19 @@ class DailyMixin:
             has_exchange or has_ranking or find(items, "玩法") is not None or find(items, "正在举办") is not None
         )
 
-    @staticmethod
-    def _is_event_missions(items: list[OcrItem]) -> bool:
+    @_ClassOrInstanceMethod
+    def _is_event_missions(owner_or_self: Any, items: list[OcrItem]) -> bool:
+        if not isinstance(owner_or_self, type) and hasattr(owner_or_self, "_wr"):
+            ch_all_roi = owner_or_self._wr(EVENT_CH_ALL_ROI, "center")
+            top_tab_roi = owner_or_self._wr(EVENT_TOP_TAB_ROI, "center")
+        else:
+            ch_all_roi = EVENT_CH_ALL_ROI
+            top_tab_roi = EVENT_TOP_TAB_ROI
         return find(items, "任务", (40, 5, 220, 80)) is not None and (
             find(items, "Event", (40, 5, 260, 100)) is not None
             or find(items, "活动", (40, 5, 260, 100)) is not None
-            or find(items, "ALL", EVENT_CH_ALL_ROI, exact=True) is not None
-            or any(find(items, t, EVENT_TOP_TAB_ROI) is not None for t in ("每日", "自由", "免费", "フリー", "자유"))
+            or find(items, "ALL", ch_all_roi, exact=True) is not None
+            or any(find(items, t, top_tab_roi) is not None for t in ("每日", "自由", "免费", "フリー", "자유"))
         )
 
     @staticmethod
@@ -1467,10 +1647,15 @@ class DailyMixin:
             return
         wide = self._is_wide()
         packs_roi: Rect = (30, 90, 280, 460) if wide else (0, 0, 1280, 720)
-        tab = find(self._items, "超值套装", packs_roi) or find(self._items, "礼包", packs_roi) or find(self._items, "超值套装")
+        tab = self._poll_until(
+            lambda its: find(its, "超值套装", packs_roi) or find(its, "礼包", packs_roi) or find(its, "超值套装"),
+            timeout_s=2.4,
+            interval_s=0.35,
+            max_polls=5,
+        )
         packs_fb = (186, 235) if wide else BTN_SHOP_PACKS_TAB
         self.tap(center(tab) if tab is not None else packs_fb, "商店·超值套装")
-        self._sleep(1.0)
+        self._sleep(0.8)
         self.look()
         bought = self._claim_free_shop()
         if self.store is not None and page_title(self._items) == "商店" and not free_buys(self._items, frame=self._frame):
@@ -1491,31 +1676,47 @@ class DailyMixin:
         if raw_default is None:
             return False
         wide = self._is_wide()
+        if page_title(self._items or []) == title:
+            return True
         # 实机中「礼物」「商店」收在右上角 ≡ 菜单里，图标中心位于文字标签上方约 30~40px
         if title in MENU_PAGES and find(self._items, title) is None:
             self.tap(self._wp(BTN_HOME_MENU, "right"), "菜单")
-            self._sleep(1.2)
-            self.look()
             if title == "礼物":
-                it = (
-                    find(self._items, "礼物", (20, 220, 260, 220), exact=True)
-                    or find(self._items, "礼物", (20, 220, 260, 220))
-                    or find(self._items, "礼物", exact=True)
+                it = self._poll_until(
+                    lambda its: (
+                        find(its, "礼物", (20, 220, 260, 220), exact=True)
+                        or find(its, "礼物", (20, 220, 260, 220))
+                        or find(its, "礼物", exact=True)
+                    ),
+                    timeout_s=2.4,
+                    interval_s=0.35,
+                    max_polls=5,
                 )
                 if it is not None:
                     point = (round(center(it)[0]), max(40, round(it.y) - 30))
                 else:
                     point = (120, 338) if wide else MENU_PAGES[title]
             else:
-                it = find(self._items, title, exact=True)
+                it = self._poll_until(
+                    lambda its: find(its, title, exact=True) or find(its, title),
+                    timeout_s=2.4,
+                    interval_s=0.35,
+                    max_polls=5,
+                )
                 if it is not None:
                     point = (round(center(it)[0]), max(40, round(it.y) - 40))
                 else:
                     point = self._wp(MENU_PAGES[title], "right")
             self.tap(point, title)
             return self._wait_page(title, timeout_s=18.0, retap=point)
+        entry_it = self._poll_until(
+            lambda its: find(its, title, exact=True) or find(its, title),
+            timeout_s=2.2,
+            interval_s=0.35,
+            max_polls=4,
+        )
         default_pt = self._wp(raw_default, "right")
-        point = self._button(self._items, title, default_pt)
+        point = center(entry_it) if entry_it is not None else default_pt
         self.tap(point, title)
         return self._wait_page(title, retap=point)
 

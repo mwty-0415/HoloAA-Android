@@ -1335,11 +1335,80 @@ def _click_icon_or_text(
     return False
 
 
-HL_TABLE_CLOSE_XY: tuple[int, int] = (1140, 48)
+HL_TABLE_CLOSE_XY: tuple[int, int] = (1102, 48)
+
+
+def detect_high_low_close_button(frame: np.ndarray | None) -> tuple[int, int] | None:
+    """视觉定位猜高低牌桌页右上角紫色圆形白 × 按钮，返回 1280×720 归一化设计坐标（未检出返回 None）。"""
+    if not isinstance(frame, np.ndarray) or frame.size == 0 or frame.ndim != 3:
+        return None
+    fh, fw = frame.shape[:2]
+    if fw <= 0 or fh <= 0:
+        return None
+    x0 = max(0, int(round(fw * 0.72)))
+    y1 = min(fh, max(1, int(round(fh * 0.16))))
+    sub = frame[0:y1, x0:fw]
+    if sub.size == 0:
+        return None
+    hsv = cv2.cvtColor(sub, cv2.COLOR_BGR2HSV)
+    purple = (
+        (hsv[:, :, 0] >= 125)
+        & (hsv[:, :, 0] <= 158)
+        & (hsv[:, :, 1] >= 85)
+        & (hsv[:, :, 2] >= 140)
+    ).astype(np.uint8) * 255
+    scale = fh / float(DESIGN_H)
+    min_dim = max(8.0, 30.0 * scale)
+    max_dim = max(min_dim + 4.0, 90.0 * scale)
+    k = max(3, int(round(3.0 * scale)) | 1)
+    closed = cv2.morphologyEx(purple, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k)))
+    n, _cc, stats, centroids = cv2.connectedComponentsWithStats(closed, 8)
+    white_mask = (hsv[:, :, 1] < 45) & (hsv[:, :, 2] > 210)
+    best_pt: tuple[int, int] | None = None
+    best_score = -1.0
+    for i in range(1, n):
+        bx = int(stats[i, cv2.CC_STAT_LEFT])
+        by = int(stats[i, cv2.CC_STAT_TOP])
+        bw = int(stats[i, cv2.CC_STAT_WIDTH])
+        bh = int(stats[i, cv2.CC_STAT_HEIGHT])
+        area = int(stats[i, cv2.CC_STAT_AREA])
+        if not (min_dim <= bw <= max_dim and min_dim <= bh <= max_dim):
+            continue
+        aspect = bw / float(max(1, bh))
+        if not (0.75 <= aspect <= 1.35):
+            continue
+        sub_white = white_mask[by : by + bh, bx : bx + bw]
+        if sub_white.size == 0:
+            continue
+        yy, xx = np.ogrid[:bh, :bw]
+        cy_l = (bh - 1) * 0.5
+        cx_l = (bw - 1) * 0.5
+        rx = max(1.0, bw * 0.5)
+        ry = max(1.0, bh * 0.5)
+        in_circle = ((xx - cx_l) / rx) ** 2 + ((yy - cy_l) / ry) ** 2 <= 1.0
+        circle_px = int(in_circle.sum())
+        if circle_px <= 0:
+            continue
+        white_ratio = float((sub_white & in_circle).sum()) / float(circle_px)
+        if white_ratio < 0.10:
+            continue
+        fill_ratio = float(area) / float(circle_px)
+        if fill_ratio < 0.35:
+            continue
+        score = fill_ratio + min(0.5, white_ratio) - abs(aspect - 1.0) * 0.5
+        if score > best_score:
+            best_score = score
+            gx = x0 + float(centroids[i][0])
+            gy = float(centroids[i][1])
+            best_pt = (
+                max(0, min(DESIGN_W - 1, int(round(gx * DESIGN_W / float(fw))))),
+                max(0, min(DESIGN_H - 1, int(round(gy * DESIGN_H / float(fh))))),
+            )
+    return best_pt
 
 
 def _exit_high_low_table_if_open(nav: GameNavigator, card_rec: CardRecognizer) -> bool:
-    """任务正常结束前若仍停留在 START_BET 牌桌页，主动点击右上角紫色圆形 × 退出牌桌返回乐园。"""
+    """任务正常结束前若仍停留在 START_BET 牌桌页，优先视觉检出并点击右上角紫色圆形 × 退出牌桌返回乐园。"""
     closed_once = False
     for _ in range(3):
         if nav.stop.is_set():
@@ -1359,7 +1428,8 @@ def _exit_high_low_table_if_open(nav: GameNavigator, card_rec: CardRecognizer) -
         cur_state = detect_high_low_state(frame, items, card_rec)
         if cur_state == "START_BET" and not closed_once:
             sw, sh = nav_size(nav, frame)
-            nav.tap(wide_point(HL_TABLE_CLOSE_XY, sw, sh, anchor="right"), "移动猜高低·退出牌桌")
+            close_pt = detect_high_low_close_button(frame) or wide_point(HL_TABLE_CLOSE_XY, sw, sh, anchor="right")
+            nav.tap(close_pt, "移动猜高低·退出牌桌")
             closed_once = True
             nav._sleep(0.8)
             continue

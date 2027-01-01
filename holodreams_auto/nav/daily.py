@@ -1872,7 +1872,7 @@ class DailyMixin:
             self.tap(top_pt, "关闭当前子界面")
             return True
 
-        # 4.5 猜高低（High&Low）牌桌页专用退出：右上角紫色圆形 × 位于 wide_point((1140, 48), "right")
+        # 4.5 猜高低（High&Low）牌桌页专用退出：优先视觉检出右上角紫色圆形白 ×，未检出回退 wide_point((1102, 48), "right")
         joined = "".join(_compact(it.text).lower() for it in items)
         hl_table_tokens = (
             "high&low",
@@ -1882,7 +1882,10 @@ class DailyMixin:
             "两对以上可获得加倍机会",
         )
         if any(tok in joined for tok in hl_table_tokens):
-            self.tap(self._wp((1140, 48), "right"), "关闭猜高低牌桌")
+            from ..mobile_games.high_low import HL_TABLE_CLOSE_XY, detect_high_low_close_button
+
+            hl_close = detect_high_low_close_button(getattr(self, "_frame", None)) or self._wp(HL_TABLE_CLOSE_XY, "right")
+            self.tap(hl_close, "关闭猜高低牌桌")
             return True
 
         # 5. 已知全屏子界面/手机菜单兜底右上角关闭 + 左上角「返回」按钮

@@ -2715,15 +2715,55 @@ class TestAndroidLocalMilestoneM0(unittest.TestCase):
             r_settled = run_mobile_cooking(_DummyCookNav(), once=True, auto_nav=False, model_override=_DummyCookModel())
             self.assertEqual(r_settled["auto_tickets_earned"], 2)
 
-        # 3A) daily.py _leave_unknown_screen 在 20:9 下识别 High&Low 牌桌页并点击 wide_point((1140, 48), "right")
+        # 3A) 20:9 K60 3200×1440 猜高低紫 × 视觉精准检测（圆心 (2844, 97) ∈ x[2786..2902]）及 (1102,48) 右锚兜底
+        from holodreams_auto.mobile_games.cooking import (
+            DEFAULT_NEXT_BTN_XY,
+            DEFAULT_PLAY_BTN_XY,
+            _prepare_and_enter_round,
+            _settle_after_round,
+        )
+        from holodreams_auto.mobile_games.high_low import HL_TABLE_CLOSE_XY, detect_high_low_close_button
+
+        k60_hl = np.full((1440, 3200, 3), 45, dtype=np.uint8)
+        purple_bgr = _hsv_bgr(142, 180, 210)
+        cv2.circle(k60_hl, (2844, 97), 58, purple_bgr, -1)
+        cv2.line(k60_hl, (2816, 69), (2872, 125), (250, 250, 250), 14)
+        cv2.line(k60_hl, (2872, 69), (2816, 125), (250, 250, 250), 14)
+        det_pt = detect_high_low_close_button(k60_hl)
+        self.assertIsNotNone(det_pt)
+        assert det_pt is not None
+        det_px_x = det_pt[0] * 3200.0 / 1280.0
+        det_px_y = det_pt[1] * 1440.0 / 720.0
+        self.assertTrue(2786.0 <= det_px_x <= 2902.0 and abs(det_px_x - 2844.0) <= 6.0, f"视觉落点偏移：{det_pt} -> ({det_px_x},{det_px_y})")
+        self.assertTrue(39.0 <= det_px_y <= 156.0 and abs(det_px_y - 97.0) <= 6.0, f"视觉 y 偏移：{det_pt} -> ({det_px_x},{det_px_y})")
+
+        # 无紫 × 时返回 None，且兜底 wide_point(HL_TABLE_CLOSE_XY, 3200, 1440, "right") 精准落于 x∈[2786..2902]
+        k60_blank = np.full((1440, 3200, 3), 50, dtype=np.uint8)
+        self.assertIsNone(detect_high_low_close_button(k60_blank))
+        fb_k60 = wide_point(HL_TABLE_CLOSE_XY, 3200, 1440, anchor="right")
+        fb_k60_px_x = fb_k60[0] * 3200.0 / 1280.0
+        self.assertTrue(2786.0 <= fb_k60_px_x <= 2902.0, f"兜底坐标偏出圆外：{fb_k60} -> x={fb_k60_px_x}")
+
+        # 挖孔屏左移场景（如紫 × 移至 (2700, 97)）：视觉检测应动态追踪而非硬编码
+        k60_shifted = np.full((1440, 3200, 3), 45, dtype=np.uint8)
+        cv2.circle(k60_shifted, (2700, 97), 56, purple_bgr, -1)
+        cv2.line(k60_shifted, (2674, 71), (2726, 123), (250, 250, 250), 14)
+        cv2.line(k60_shifted, (2726, 71), (2674, 123), (250, 250, 250), 14)
+        det_shift = detect_high_low_close_button(k60_shifted)
+        self.assertIsNotNone(det_shift)
+        assert det_shift is not None
+        self.assertLess(abs(det_shift[0] * 3200.0 / 1280.0 - 2700.0), 8.0)
+
+        # 3B) daily.py _leave_unknown_screen 在 20:9 下识别 High&Low 牌桌页（含视觉命中与无紫 × 兜底）
         wide_blank = np.full((900, 2000, 3), 50, dtype=np.uint8)
-        exp_close_20_9 = wide_point((1140, 48), 2000, 900, anchor="right")
+        exp_close_20_9 = wide_point(HL_TABLE_CLOSE_XY, 2000, 900, anchor="right")
 
         class _DailyHlNav(GameNavigator):
-            def __init__(self, seq):
+            def __init__(self, seq, frame=None):
                 self._seq = list(seq)
                 self._idx = 0
-                self.size = (2000, 900)
+                self._use_frame = frame if frame is not None else wide_blank
+                self.size = (self._use_frame.shape[1], self._use_frame.shape[0])
                 super().__init__(Config(), source=self, touch=_DummyTouch(), ocr=None)  # type: ignore[arg-type]
                 self.taps: list[tuple[tuple[int, int], str]] = []
 
@@ -2736,7 +2776,7 @@ class TestAndroidLocalMilestoneM0(unittest.TestCase):
             def look(self, still_ok: bool = False):
                 sc, its = self._seq[min(self._idx, len(self._seq) - 1)]
                 self._idx += 1
-                self._frame = wide_blank
+                self._frame = self._use_frame
                 self._items = its
                 return sc, its
 
@@ -2749,7 +2789,18 @@ class TestAndroidLocalMilestoneM0(unittest.TestCase):
         self.assertIn((exp_close_20_9, "关闭猜高低牌桌"), hl_daily_nav.taps)
         self.assertTrue(any(lbl == "退出猜高低房间" for _, lbl in hl_daily_nav.taps))
 
-        # 3B) high_low.py 正常达标退出前若仍停在 START_BET 牌桌，主动点击右上角退出牌桌并返回乐园
+        # K60 实机合成紫 × 时，daily.py 直接命中视觉检测点 det_shift
+        hl_vis_nav = _DailyHlNav(
+            [
+                (Screen.UNKNOWN, [OcrItem(40, 40, 120, 32, "High&Low"), OcrItem(520, 560, 220, 30, "押注并开始游戏")]),
+                (Screen.HOME, []),
+            ],
+            frame=k60_shifted,
+        )
+        hl_vis_nav.go_home(timeout_s=3.0)
+        self.assertIn((det_shift, "关闭猜高低牌桌"), hl_vis_nav.taps)
+
+        # 3C) high_low.py 正常达标退出前若仍停在 START_BET 牌桌，主动点击右上角退出牌桌并返回乐园
         with tempfile.TemporaryDirectory() as td_hl_exit:
             rec_p = Path(td_hl_exit) / "hl_exit.json"
             hl_exit_nav = _DailyHlNav([
@@ -2758,7 +2809,6 @@ class TestAndroidLocalMilestoneM0(unittest.TestCase):
                 (Screen.PARK, []),
             ])
             hl_rec = CardRecognizer()
-            # 先写入当日已满币触发正常达标退出
             from holodreams_auto.mobile_games.high_low import empty_daily_record, record_day, write_daily_record
 
             r_full = empty_daily_record(record_day())
@@ -2775,6 +2825,122 @@ class TestAndroidLocalMilestoneM0(unittest.TestCase):
             self.assertFalse(hl_res["danger_blocked"])
             self.assertIn((exp_close_20_9, "移动猜高低·退出牌桌"), hl_exit_nav.taps)
             self.assertTrue(any(lbl == "移动猜高低·确认退出牌桌" for _, lbl in hl_exit_nav.taps))
+
+        # 4) cooking.py 结算/准备视觉兜底锚点：center_has_next=True 用 anchor="center"，仅 right_has_next 或 in_lobby 用 anchor="right"
+        tapped_pts: list[tuple[int, int]] = []
+
+        def _rec_tap(_touch, x, y, **_kw):
+            tapped_pts.append((int(x), int(y)))
+
+        class _AnchorNav(GameNavigator):
+            def __init__(self, seq):
+                self._seq = list(seq)
+                self._idx = 0
+                self.size = (3200, 1440)
+                super().__init__(Config(), source=self, touch=_DummyTouch(), ocr=None)  # type: ignore[arg-type]
+
+            def look(self, still_ok: bool = False):
+                frm, its = self._seq[min(self._idx, len(self._seq) - 1)]
+                self._idx += 1
+                self._frame = frm
+                self._items = its
+                return Screen.UNKNOWN, its
+
+        # 4A) _settle_after_round：仅 center_has_next=True -> anchor="center" (2505px ∈ [2298..2799])
+        center_frame = np.full((1440, 3200, 3), 20, dtype=np.uint8)
+        # 居中切片 320..2880 (w=2560) 放标记色 200，右切片 640..3200 右缘保持 20
+        center_frame[:, 320:640] = 200
+        anav_c = _AnchorNav([(center_frame, []), (center_frame, [OcrItem(900, 650, 80, 30, "BOOST"), OcrItem(1100, 650, 80, 30, "游玩")])])
+
+        def _has_next_center_only(canon):
+            # 居中切片左侧有 200，右切片左侧为 20
+            return bool(float(canon[:, :100].mean()) > 100.0)
+
+        tapped_pts.clear()
+        with (
+            mock.patch("holodreams_auto.mobile_games.cooking.safe_pointer_tap", side_effect=_rec_tap),
+            mock.patch("holodreams_auto.mobile_games.cooking.sleep_cancelable", return_value=False),
+        ):
+            ok_c, _, _, _ = _settle_after_round(
+                nav=anav_c,
+                touch=anav_c.touch,
+                model=_DummyCookModel(),
+                has_next_button_fn=_has_next_center_only,
+                will_continue=True,
+                stop=threading.Event(),
+                timeout_s=10.0,
+            )
+        self.assertTrue(ok_c)
+        exp_center_pt = wide_point(DEFAULT_NEXT_BTN_XY, 3200, 1440, anchor="center")
+        self.assertEqual(tapped_pts[0], exp_center_pt)
+        px_cx = tapped_pts[0][0] * 3200.0 / 1280.0
+        self.assertTrue(2298.0 <= px_cx <= 2799.0, f"结算居中兜底落点越界：{tapped_pts[0]} -> {px_cx}")
+
+        # 4B) _settle_after_round：center_has_next=False & right_has_next=True -> anchor="right"
+        right_frame = np.full((1440, 3200, 3), 20, dtype=np.uint8)
+        right_frame[:, 2900:3200] = 200
+        anav_r = _AnchorNav([(right_frame, []), (right_frame, [OcrItem(900, 650, 80, 30, "BOOST"), OcrItem(1100, 650, 80, 30, "游玩")])])
+
+        def _has_next_right_only(canon):
+            return bool(float(canon[:, -100:].mean()) > 100.0)
+
+        tapped_pts.clear()
+        with (
+            mock.patch("holodreams_auto.mobile_games.cooking.safe_pointer_tap", side_effect=_rec_tap),
+            mock.patch("holodreams_auto.mobile_games.cooking.sleep_cancelable", return_value=False),
+        ):
+            ok_r, _, _, _ = _settle_after_round(
+                nav=anav_r,
+                touch=anav_r.touch,
+                model=_DummyCookModel(),
+                has_next_button_fn=_has_next_right_only,
+                will_continue=True,
+                stop=threading.Event(),
+                timeout_s=10.0,
+            )
+        self.assertTrue(ok_r)
+        self.assertEqual(tapped_pts[0], wide_point(DEFAULT_NEXT_BTN_XY, 3200, 1440, anchor="right"))
+
+        # 4C) _prepare_and_enter_round：非大厅且 center_has_next=True -> anchor="center"
+        class _EnterPlayingModel:
+            device = "android_ort"
+
+            def __init__(self) -> None:
+                self.calls = 0
+
+            def normalize(self, im):
+                return cv2.resize(im, (1536, 864)), 0, 1.0
+
+            @property
+            def screen_state(self):
+                m = self
+
+                class _SS:
+                    @staticmethod
+                    def classify(_c):
+                        m.calls += 1
+                        return {"phase": "unknown" if m.calls <= 1 else "playing"}
+
+                return _SS
+
+        anav_p = _AnchorNav([(center_frame, []), (center_frame, [])])
+        tapped_pts.clear()
+        with (
+            mock.patch("holodreams_auto.mobile_games.cooking.safe_pointer_tap", side_effect=_rec_tap),
+            mock.patch("holodreams_auto.mobile_games.cooking.sleep_cancelable", return_value=False),
+        ):
+            ok_p, _, _ = _prepare_and_enter_round(
+                nav=anav_p,
+                touch=anav_p.touch,
+                model=_EnterPlayingModel(),
+                has_next_button_fn=_has_next_center_only,
+                zero_stamina=False,
+                boost_verified_state={"zero_verified": True},
+                stop=threading.Event(),
+                timeout_s=10.0,
+            )
+        self.assertTrue(ok_p)
+        self.assertEqual(tapped_pts[0], exp_center_pt)
 
 
 if __name__ == "__main__":

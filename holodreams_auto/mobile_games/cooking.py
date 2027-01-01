@@ -651,15 +651,17 @@ def _prepare_and_enter_round(
                 return False, "用户手动停止", False
             continue
 
+        center_has_next = bool(has_next_button_fn(canonical))
         right_has_next = False
         if is_wide_aspect(sw, sh):
             right_slice, _, _, _ = crop_right_16_9(frame)
             right_canon, _, _ = model.normalize(right_slice)
             right_has_next = bool(has_next_button_fn(right_canon))
-        if has_next_button_fn(canonical) or right_has_next:
-            pt = wide_point(DEFAULT_PLAY_BTN_XY if in_lobby else DEFAULT_NEXT_BTN_XY, sw, sh, anchor="right")
+        if center_has_next or right_has_next:
+            anchor = "right" if (in_lobby or not center_has_next) else "center"
+            pt = wide_point(DEFAULT_PLAY_BTN_XY if in_lobby else DEFAULT_NEXT_BTN_XY, sw, sh, anchor=anchor)
             safe_pointer_tap(touch, pt[0], pt[1], source_size=source_size)
-            logger.info("拼配厨房·点击右下角推进按钮 @ %s", pt)
+            logger.info("拼配厨房·点击右下角推进按钮 @ %s（anchor=%s）", pt, anchor)
             last_tap_ts = time.monotonic()
             if sleep_cancelable(0.9, stop):
                 return False, "用户手动停止", False
@@ -977,15 +979,17 @@ def _settle_after_round(
                 return False, detected_tickets, "用户手动停止", False
             continue
 
+        center_has_next = bool(has_next_button_fn(canonical))
         right_has_next = False
         if is_wide_aspect(sw, sh):
             right_slice, _, _, _ = crop_right_16_9(frame)
             right_canon, _, _ = model.normalize(right_slice)
             right_has_next = bool(has_next_button_fn(right_canon))
-        if has_next_button_fn(canonical) or right_has_next:
-            pt = wide_point(DEFAULT_NEXT_BTN_XY, sw, sh, anchor="right")
+        if center_has_next or right_has_next:
+            anchor = "center" if center_has_next else "right"
+            pt = wide_point(DEFAULT_NEXT_BTN_XY, sw, sh, anchor=anchor)
             safe_pointer_tap(touch, pt[0], pt[1], source_size=source_size)
-            logger.info("拼配厨房结算·点击右下角推进按钮 @ %s", pt)
+            logger.info("拼配厨房结算·点击右下角推进按钮 @ %s（anchor=%s）", pt, anchor)
             last_tap_ts = time.monotonic()
             if sleep_cancelable(0.95, stop):
                 return False, detected_tickets, "用户手动停止", False

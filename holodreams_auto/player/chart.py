@@ -455,11 +455,36 @@ def sync_all_charts(
 
 _CJK_RE = re.compile(r"[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]")
 _PLACEHOLDER_TITLES = frozenset({"未知曲目", "unknown", "none", "null", "n/a", "untitled"})
+_OCR_CONFUSABLE_TRANS = str.maketrans(
+    {
+        "ω": "w",
+        "ϖ": "w",
+        "ώ": "w",
+        "α": "a",
+        "β": "b",
+        "ε": "e",
+        "η": "n",
+        "ι": "i",
+        "κ": "k",
+        "μ": "u",
+        "ν": "v",
+        "ο": "o",
+        "ρ": "p",
+        "τ": "t",
+        "υ": "u",
+        "χ": "x",
+        "\u02bc": "",
+        "\u02bb": "",
+        "\u02b9": "",
+    }
+)
 
 
 def _normalize_song_title(text: str) -> str:
-    """将曲名做 NFKC 全半角归一、小写化并剥离空白与标点，用于抗 OCR 噪声匹配。"""
-    norm = unicodedata.normalize("NFKC", str(text or "")).strip().lower()
+    """将曲名做 NFKC 全半角/希腊形近字归一、小写化并剥离空白与标点，用于抗 OCR 噪声匹配。"""
+    # 注：ϖ (U+03D6) 经 NFKC 会分解为 π，须在 NFKC 前先归一为 w
+    raw = str(text or "").replace("\u03d6", "w")
+    norm = unicodedata.normalize("NFKC", raw).strip().lower().translate(_OCR_CONFUSABLE_TRANS)
     return re.sub(r"[\s\W_]+", "", norm)
 
 
@@ -2922,6 +2947,7 @@ def apply_humanize_to_plan(
     count: int,
     min_ms: float = 28.0,
     max_ms: float = 42.0,
+    skip_opening_s: float = 10.0,
     rng: random.Random | None = None,
 ) -> tuple[Any, dict[str, Any]]:
     """纯函数：从 ``ChartPlan`` / ``TouchChartPlan`` 中随机挑选最多 ``count`` 颗安全孤立普通单键施加 ``±[min_ms, max_ms]`` 偏移。
@@ -2929,7 +2955,7 @@ def apply_humanize_to_plan(
     安全不变量：
     - 绝不原地修改入参 ``plan``，便于 ``--loop`` 连续多局每局独立重新抽签；
     - 仅挑选 ``reason == "tap"`` 且同键紧邻配对 ``down/up`` 的普通单键（排除所有 ``flick`` 上滑、长条/换轨/尾滑/短连按）；
-    - 跳过开局首拍（``note_time_s <= first_note_time_s + 0.5``）；
+    - 跳过开头保护窗（默认首拍后 ``10.0s`` 内的所有音符，即 ``note_time_s <= first_note_time_s + skip_opening_s``）；
     - 跨键滑条保护：``[down.time_s, up.time_s]`` 前后 ``0.15s`` 内，同键或邻键 ``k ± 1`` 存在滑条/长条关键事件则排除；
     - 贪心动态防撞：实时校验已偏移邻居区间，保证同键前后间隔严格 ``>= 18ms`` 且 ``new_down >= 0.0``；
     - 输出 ``actions`` 按 ``(time_s, 0 if op == 'up' else 1, key)`` 重新稳定排序。
@@ -2940,6 +2966,7 @@ def apply_humanize_to_plan(
             count=count,
             min_ms=min_ms,
             max_ms=max_ms,
+            skip_opening_s=skip_opening_s,
             rng=rng,
         )
     try:
@@ -2954,6 +2981,11 @@ def apply_humanize_to_plan(
         hi_ms = float(max_ms)
     except (TypeError, ValueError):
         hi_ms = 0.0
+    try:
+        opening_guard_s = float(skip_opening_s)
+    except (TypeError, ValueError):
+        opening_guard_s = 10.0
+    opening_guard_s = max(0.0, opening_guard_s if math.isfinite(opening_guard_s) else 10.0)
     lo_ms = max(0.0, min(120.0, lo_ms if math.isfinite(lo_ms) else 0.0))
     hi_ms = max(0.0, min(120.0, hi_ms if math.isfinite(hi_ms) else 0.0))
     if lo_ms > hi_ms:
@@ -3019,7 +3051,7 @@ def apply_humanize_to_plan(
                     and not prev_is_retrigger
                     and not act_d.is_flick_end
                     and not act_u.is_flick_end
-                    and act_d.note_time_s > (first_note_time_s + 0.5)
+                    and act_d.note_time_s > (first_note_time_s + opening_guard_s)
                     and not _near_slide_event(k, act_d.time_s - 0.15, act_u.time_s + 0.15)
                 )
                 if is_safe_pair:
@@ -3735,6 +3767,7 @@ def apply_humanize_to_touch_plan(
     count: int,
     min_ms: float = 28.0,
     max_ms: float = 42.0,
+    skip_opening_s: float = 10.0,
     rng: random.Random | None = None,
 ) -> tuple[TouchChartPlan, dict[str, Any]]:
     """纯函数：对 :class:`TouchChartPlan` 中最多 ``count`` 颗安全孤立普通单键施加 ``±[min_ms, max_ms]`` 偏移。
@@ -3742,7 +3775,7 @@ def apply_humanize_to_touch_plan(
     安全不变量：
     - 绝不原地修改入参 ``plan``；
     - 仅偏移归属于孤立普通 ``tap``（事件 ``reason in ("tap", "tap_up")``）的完整 ``note_id`` 事件组，绝不触碰任何 ``flick`` 上滑/长条/尾滑；
-    - 跳过开局首拍（``note_time_s <= first_note_time_s + 0.5``）；
+    - 跳过开头保护窗（默认首拍后 ``10.0s`` 内的所有音符，即 ``note_time_s <= first_note_time_s + skip_opening_s``）；
     - 滑条邻域保护：前后 ``0.15s`` 且横向 ``<= 3.0`` 小格内存在长条事件则跳过；
     - 同指动态防撞：实时校验同指前后事件间隔严格 ``>= 18ms`` 且 ``new_down >= 0.0``。
     """
@@ -3758,6 +3791,11 @@ def apply_humanize_to_touch_plan(
         hi_ms = float(max_ms)
     except (TypeError, ValueError):
         hi_ms = 0.0
+    try:
+        opening_guard_s = float(skip_opening_s)
+    except (TypeError, ValueError):
+        opening_guard_s = 10.0
+    opening_guard_s = max(0.0, opening_guard_s if math.isfinite(opening_guard_s) else 10.0)
     lo_ms = max(0.0, min(120.0, lo_ms if math.isfinite(lo_ms) else 0.0))
     hi_ms = max(0.0, min(120.0, hi_ms if math.isfinite(hi_ms) else 0.0))
     if lo_ms > hi_ms:
@@ -3826,7 +3864,7 @@ def apply_humanize_to_touch_plan(
             if any(e.reason not in ("tap", "tap_up") for e in evs):
                 continue
             down_ev = next((e for e in evs if e.op == "down"), None)
-            if down_ev is None or down_ev.note_time_s <= (first_note_time_s + 0.5):
+            if down_ev is None or down_ev.note_time_s <= (first_note_time_s + opening_guard_s):
                 continue
             if _near_slide(down_ev.sublane, t_min - 0.15, t_max + 0.15):
                 continue

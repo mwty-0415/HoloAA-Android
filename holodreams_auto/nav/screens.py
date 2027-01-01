@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 from dataclasses import dataclass
 from difflib import SequenceMatcher
 try:
@@ -633,18 +634,76 @@ _CYAN_BANNER_BLOCK: tuple[str, ...] = (
     "版本更新",
     "新版本",
     "商店更新",
+    # 业务拒绝 / 上限 / 余额 / 玩法状态提示（绝不劫持为跨日/热更新系统通知）
+    "无法",
+    "不能",
+    "不足",
+    "不够",
+    "上限",
+    "已满",
+    "抽卡",
+    "抽选",
+    "次数",
+    "今天",
+    "今日",
+    "结束",
+    "游戏币",
+    "硬币",
+    "房间",
+    "冷却",
+    "cannot",
+    "limit",
+    "nomore",
+    "insufficient",
+    "足りません",
+    "終了",
+)
+_CYAN_BANNER_SYSTEM_HINTS: tuple[str, ...] = (
+    # 中文
+    "日期",
+    "更新",
+    "数据",
+    "资料",
+    "资源",
+    "标题",
+    "重启",
+    "重登",
+    "登录",
+    "刷新",
+    "变更",
+    "版本",
+    # 日文（"更新" 与中文共享）
+    "日付",
+    "データ",
+    "タイトル",
+    "再起動",
+    "ログイン",
+    # 英文
+    "date",
+    "update",
+    "data",
+    "title",
+    "restart",
+    "relogin",
+    "reload",
+    "refresh",
 )
 
 
 def is_safe_cyan_banner_ok(frame: np.ndarray | None, items: list[OcrItem]) -> bool:
-    """安全兜底判定：识别任何未知译文的同款系统青色波浪单 OK 横幅（严守 0 钻石与双按钮禁点红线）。"""
+    """安全兜底判定：识别未知译文的同款系统青色波浪单 OK 横幅（严守 0 钻石、业务弹窗免劫持与正向系统语义门控）。"""
     if not looks_like_date_change_banner(frame):
         return False
     if classify(items) is not Screen.UNKNOWN:
         return False
-    if find(items, "OK", _CYAN_BANNER_OK_ROI) is None:
+    ok_item = find(items, "OK", _CYAN_BANNER_OK_ROI)
+    if ok_item is None:
         return False
-    if any(find(items, bad) is not None for bad in _CYAN_BANNER_BLOCK):
+    full_txt = "".join(_compact(it.text) for it in items).lower()
+    if any(bad.lower() in full_txt for bad in _CYAN_BANNER_BLOCK):
+        return False
+    body_txt = "".join(_compact(it.text) for it in items if it is not ok_item).lower()
+    if not any(hint in body_txt for hint in _CYAN_BANNER_SYSTEM_HINTS):
         return False
     return True
 
@@ -1504,14 +1563,37 @@ _SONG_IGNORE_EXACT = frozenset(
 )
 _SONG_CLEAN_RE = re.compile(r"[\s♪♫♬!！?？.。・·,，;；:：'\"`’“”\-—_~～/／&＆+＋()（）\[\]【】《》「」『』♡☆★]+")
 _SONG_DOT_NOISE_RE = re.compile(r"^[0oO〇○●\s]+$")
+_SONG_OCR_CONFUSABLE_TRANS = str.maketrans(
+    {
+        "ω": "w",
+        "ϖ": "w",
+        "ώ": "w",
+        "α": "a",
+        "β": "b",
+        "ε": "e",
+        "η": "n",
+        "ι": "i",
+        "κ": "k",
+        "μ": "u",
+        "ν": "v",
+        "ο": "o",
+        "ρ": "p",
+        "τ": "t",
+        "υ": "u",
+        "χ": "x",
+        "\u02bc": "",
+        "\u02bb": "",
+        "\u02b9": "",
+    }
+)
 
 
 def normalize_song_query(text: str) -> str:
-    """归一化曲名用于跨语言模糊/子串匹配（去空白与标点、转小写、繁日汉字转简）。"""
+    """归一化曲名用于跨语言模糊/子串匹配（全半角/希腊形近字归一、去空白与标点、转小写、繁日汉字转简）。"""
     from .lang import to_simplified
 
-    raw = re.sub(r"^[♪♫♬\s]+", "", str(text or "")).strip()
-    simp = to_simplified(raw).lower()
+    raw = re.sub(r"^[♪♫♬\s]+", "", str(text or "")).strip().replace("\u03d6", "w")
+    simp = unicodedata.normalize("NFKC", to_simplified(raw)).lower().translate(_SONG_OCR_CONFUSABLE_TRANS)
     cleaned = _SONG_CLEAN_RE.sub("", simp)
     return cleaned or _compact(simp)
 

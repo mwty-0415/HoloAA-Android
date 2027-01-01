@@ -510,9 +510,16 @@ class TestTouchCompilerAndScheduler(unittest.TestCase):
             TapNote(beat=1.2 + i * 0.06, time_s=0.6 + i * 0.030, lane=2 + (i % 6), width=2)
             for i in range(20)
         ]
-        # 再追加若干远离长条的孤立单键与上滑键（flick 必须保持 0.0 偏移）用于拟人化测试
+        # 开头 10s 保护窗内的孤立单键（5.0s, 9.5s <= first(0.5)+10.0）必须保持 0.0 偏移
         taps.extend(
-            TapNote(beat=7.0 + i * 1.0, time_s=3.5 + i * 0.5, lane=4 + (i % 3), width=2, is_flick=(i >= 6))
+            [
+                TapNote(beat=10.0, time_s=5.0, lane=4, width=2, is_flick=False),
+                TapNote(beat=19.0, time_s=9.5, lane=6, width=2, is_flick=False),
+            ]
+        )
+        # 跳过开头 10s 保护窗后追加若干远离长条的孤立单键与上滑键（flick 必须保持 0.0 偏移）用于拟人化测试
+        taps.extend(
+            TapNote(beat=23.0 + i * 1.0, time_s=11.5 + i * 0.5, lane=4 + (i % 3), width=2, is_flick=(i >= 6))
             for i in range(9)
         )
         ch = _make_chart(taps, slides)
@@ -542,6 +549,10 @@ class TestTouchCompilerAndScheduler(unittest.TestCase):
         new_flick_ts = [e.time_s for e in h_plan.events if "flick" in e.reason]
         self.assertGreater(len(orig_flick_ts), 0)
         self.assertEqual(orig_flick_ts, new_flick_ts)
+        # 开头 10s 保护窗内（note_time_s <= 0.5 + 10.0）所有音符均严格 0.0 偏移
+        orig_early_ts = [e.time_s for e in plan.events if e.note_time_s <= 10.5]
+        new_early_ts = [e.time_s for e in h_plan.events if e.note_time_s <= 10.5]
+        self.assertEqual(orig_early_ts, new_early_ts)
         # 拟人化后依然保持同指 0 重叠与冷却 >= 15ms
         h_inv = audit_touch_invariants(ch, h_plan)
         self.assertEqual(h_inv["same_finger_overlaps"], 0)

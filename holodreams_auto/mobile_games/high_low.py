@@ -1389,13 +1389,15 @@ def detect_high_low_close_button(frame: np.ndarray | None) -> tuple[int, int] | 
         circle_px = int(in_circle.sum())
         if circle_px <= 0:
             continue
-        white_ratio = float((sub_white & in_circle).sum()) / float(circle_px)
+        white_in_circle = int((sub_white & in_circle).sum())
+        white_ratio = float(white_in_circle) / float(circle_px)
         if white_ratio < 0.10:
             continue
         fill_ratio = float(area) / float(circle_px)
-        if fill_ratio < 0.35:
+        combined_ratio = float(area + white_in_circle) / float(circle_px)
+        if fill_ratio < 0.18 or combined_ratio < 0.50:
             continue
-        score = fill_ratio + min(0.5, white_ratio) - abs(aspect - 1.0) * 0.5
+        score = min(1.0, combined_ratio) + min(0.5, fill_ratio) - abs(aspect - 1.0) * 0.5
         if score > best_score:
             best_score = score
             gx = x0 + float(centroids[i][0])

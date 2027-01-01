@@ -2006,6 +2006,15 @@ class GameNavigator(DailyMixin):
             return items
         if settle_s > 0:
             self._sleep(settle_s)
+            # 缓冲等待过场动画结束后立即抓取最新一帧，避免后续难度高亮判定与充能胶囊读数继续沿用滑入前的旧过渡帧
+            grab_fn = getattr(self.source, "grab", None)
+            if callable(grab_fn):
+                try:
+                    f_new, _ = grab_fn()
+                    if isinstance(f_new, np.ndarray) and f_new.size > 0 and float(np.std(f_new)) > 5.0:
+                        self._frame = f_new
+                except Exception:
+                    pass
         active = multi_diff_active_difficulty(self._frame, items)
         if active == diff:
             return items
@@ -2295,7 +2304,7 @@ class GameNavigator(DailyMixin):
         sw, sh = self._screen_size()
         wide = is_wide_aspect(sw, sh)
         wide_solo = (not is_multi) and wide
-        multi_flame = detect_multi_lb_flame_button(self._frame) if (is_multi and wide) else None
+        multi_flame = detect_multi_lb_flame_button(self._frame) if is_multi else None
         multi_anchor = (
             multi_flame
             if multi_flame is not None
@@ -2304,13 +2313,14 @@ class GameNavigator(DailyMixin):
         if is_multi:
             if multi_anchor is not None:
                 fx, fy = multi_anchor
-                sx = wide_x_scale(sw, sh)
+                sx = wide_x_scale(sw, sh) if wide else 1.0
                 text_roi: Rect = (fx - 72.0 * sx, fy - 72.0, 175.0 * sx, 42.0)
-                left_max_x = fx + 22.0 * sx
+                left_max_x = fx + (22.0 * sx if wide else 2.0)
+                zero_max_x = fx + 22.0 * sx
             else:
-                text_roi = (490, 582, 165, 42)
-                left_max_x = 548.0
-            zero_max_x = left_max_x
+                text_roi = (488, 582, 175, 42)
+                left_max_x = 560.0
+                zero_max_x = 582.0
         elif wide_solo:
             text_roi = wide_roi((835, 582, 185, 42), sw, sh, anchor="center")
             left_max_x = wide_x(915.0, sw, sh, anchor="center")
@@ -2340,8 +2350,8 @@ class GameNavigator(DailyMixin):
             if is_multi:
                 if multi_anchor is not None:
                     fx, fy = multi_anchor
-                    sx_f = wide_x_scale(fw, fh)
-                    left_roi: Rect = (fx - 72.0 * sx_f, fy - 72.0, 94.0 * sx_f, 42.0)
+                    sx_f = wide_x_scale(fw, fh) if is_wide_aspect(fw, fh) else 1.0
+                    left_roi: Rect = (fx - 72.0 * sx_f, fy - 72.0, 82.0 * sx_f if not is_wide_aspect(fw, fh) else 94.0 * sx_f, 42.0)
                     full_roi: Rect = (fx - 72.0 * sx_f, fy - 72.0, 175.0 * sx_f, 42.0)
                 elif is_wide_aspect(fw, fh):
                     fx, fy = self._multi_lb_cost_point()
@@ -2349,8 +2359,8 @@ class GameNavigator(DailyMixin):
                     left_roi = (fx - 72.0 * sx_f, fy - 72.0, 94.0 * sx_f, 42.0)
                     full_roi = (fx - 72.0 * sx_f, fy - 72.0, 175.0 * sx_f, 42.0)
                 else:
-                    left_roi = (485, 585, 65, 38)
-                    full_roi = (485, 585, 165, 38)
+                    left_roi = (488, 585, 82, 38)
+                    full_roi = (488, 585, 175, 38)
             elif is_wide_aspect(fw, fh):
                 left_roi = wide_roi((838, 585, 95, 38), fw, fh, anchor="center")
                 full_roi = wide_roi((838, 585, 185, 38), fw, fh, anchor="center")
@@ -2480,17 +2490,44 @@ class GameNavigator(DailyMixin):
                     if held is not None and held < target:
                         effective = held
 
-        # 宽屏刚进入共同演出难度页时底栏可能仍在滑入过渡帧：首帧未检出火焰钮则缓冲 0.4s 重检一次
+        # 刚进入共同演出难度页时底栏可能仍在滑入过渡帧：首帧未检出火焰钮则缓冲 0.4s 重检一次（兼容 16:9 与宽屏）
+        did_slide_in_refresh = False
         if (
             self.last_screen is Screen.MULTI_DIFFICULTY
-            and is_wide_aspect(*self._screen_size())
             and detect_multi_lb_flame_button(self._frame) is None
-            and (self.source is not None or type(self).look is not GameNavigator.look)
+            and (
+                (is_wide_aspect(*self._screen_size()) and (self.source is not None or type(self).look is not GameNavigator.look))
+                or (self.source is not None and isinstance(self._frame, np.ndarray) and float(np.std(self._frame)) > 5.0)
+            )
         ):
             self._sleep(0.4)
             self.look()
+            did_slide_in_refresh = True
 
         disp, red_capped = self._displayed_lb_cost()
+        if (
+            disp is None
+            and not did_slide_in_refresh
+            and self.last_screen in (Screen.MULTI_DIFFICULTY, Screen.UNIT_CONFIRM)
+            and self.source is not None
+            and isinstance(self._frame, np.ndarray)
+            and float(np.std(self._frame)) > 5.0
+        ):
+            # 首帧过渡动画导致充能胶囊暂未读出时，轻等 0.35s 刷新一帧复检，避免白白点开「充能设定」弹窗浪费 5s
+            self._sleep(0.35)
+            grab_fn = getattr(self.source, "grab", None)
+            if callable(grab_fn):
+                try:
+                    f_new, _ = grab_fn()
+                    if isinstance(f_new, np.ndarray) and f_new.size > 0 and float(np.std(f_new)) > 5.0:
+                        self._frame = f_new
+                except Exception:
+                    pass
+            disp, red_capped = self._displayed_lb_cost()
+            if disp is None and self.ocr is not None:
+                scr_re, _ = self.look()
+                if scr_re in (Screen.MULTI_DIFFICULTY, Screen.UNIT_CONFIRM):
+                    disp, red_capped = self._displayed_lb_cost()
         partial_ok = held is not None and 0 < held < target and (self._lb_cost == target or red_capped)
         if disp is not None:
             exact_ok = (held is None or held >= target) and not red_capped and disp == target

@@ -2737,6 +2737,18 @@ class TestAndroidLocalMilestoneM0(unittest.TestCase):
         self.assertTrue(2786.0 <= det_px_x <= 2902.0 and abs(det_px_x - 2844.0) <= 6.0, f"视觉落点偏移：{det_pt} -> ({det_px_x},{det_px_y})")
         self.assertTrue(39.0 <= det_px_y <= 156.0 and abs(det_px_y - 97.0) <= 6.0, f"视觉 y 偏移：{det_pt} -> ({det_px_x},{det_px_y})")
 
+        # 实机白底紫环 ×（纯紫 fill_ratio≈0.266，白心+紫环合并占比>=0.50）：必须直接命中视觉定位
+        k60_ring = np.full((1440, 3200, 3), 45, dtype=np.uint8)
+        cv2.circle(k60_ring, (2844, 97), 56, (250, 250, 250), -1)
+        cv2.circle(k60_ring, (2844, 97), 54, purple_bgr, 8)
+        cv2.line(k60_ring, (2822, 75), (2866, 119), purple_bgr, 6)
+        cv2.line(k60_ring, (2866, 75), (2822, 119), purple_bgr, 6)
+        det_ring = detect_high_low_close_button(k60_ring)
+        self.assertIsNotNone(det_ring, "白底紫环实机样式(fill_ratio≈0.26)应直接命中视觉检测")
+        assert det_ring is not None
+        self.assertLess(abs(det_ring[0] * 3200.0 / 1280.0 - 2844.0), 8.0)
+        self.assertLess(abs(det_ring[1] * 1440.0 / 720.0 - 97.0), 8.0)
+
         # 无紫 × 时返回 None，且兜底 wide_point(HL_TABLE_CLOSE_XY, 3200, 1440, "right") 精准落于 x∈[2786..2902]
         k60_blank = np.full((1440, 3200, 3), 50, dtype=np.uint8)
         self.assertIsNone(detect_high_low_close_button(k60_blank))
@@ -3120,6 +3132,76 @@ class TestAndroidLocalMilestoneM0(unittest.TestCase):
                 logs_rec[-1],
                 "自动点面板已完成：执行重置=2，解锁=6，连结卡=3（报告=board_audit_report.json）",
             )
+
+    def test_multi_difficulty_16x9_lb_cost_slide_in_refresh_and_roi(self) -> None:
+        """16:9 共同演出难度页：首帧滑入未读出 ×3 时先刷新 1 帧复检跳过充能设定；×0/×3 不被左界截断且不误读右侧礼物 ×17。"""
+        import numpy as np
+
+        from holodreams_auto.config import Config
+        from holodreams_auto.nav.navigator import GameNavigator
+        from holodreams_auto.nav.screens import Screen
+        from holodreams_auto.result_reader import OcrItem
+
+        frm = np.full((720, 1280, 3), 80, dtype=np.uint8)
+        frm[0:240, 0:240] = 220  # std > 5.0
+        # 在 16:9 (560, 654) 处绘制橙红火焰钮（r>=200, 65<=g<=175, b<=85）
+        frm[638:670, 544:576] = (40, 110, 235)
+
+        base_items = [
+            OcrItem(554, 22, 178, 26, "正在选择难度"),
+            OcrItem(1066, 42, 63, 24, "10/10"),
+            OcrItem(936, 668, 72, 22, "EXPERT"),
+            OcrItem(1129, 642, 48, 25, "决定"),
+        ]
+        settled_items = [*base_items, OcrItem(505, 593, 120, 26, "×3|×17")]
+
+        class _SlideInMultiNav(GameNavigator):
+            def __init__(self) -> None:
+                class _Src:
+                    size = (1280, 720)
+
+                    @staticmethod
+                    def grab():
+                        return frm.copy(), 0.0
+
+                class _Ocr:
+                    @staticmethod
+                    def read(_frame):
+                        return list(settled_items)
+
+                    @staticmethod
+                    def read_text(_frame, _roi):
+                        return ""
+
+                super().__init__(Config(), source=_Src(), touch=None, ocr=_Ocr())
+                self._frame = frm.copy()
+                self._items = list(base_items)
+                self.last_screen = Screen.MULTI_DIFFICULTY
+                self._last_look_ts = 1e18
+                self.taps: list[str] = []
+
+            def _sleep(self, _seconds: float) -> None:
+                pass
+
+            def tap(self, _point, label: str = "") -> None:
+                self.taps.append(label)
+
+        nav = _SlideInMultiNav()
+        used = nav.set_boost_cost(3)
+        self.assertEqual(used, 3)
+        self.assertEqual(nav.taps, [], f"首帧滑入过渡刷新复检已读到 ×3，不应点开充能设定：{nav.taps}")
+
+        nav_roi = GameNavigator(Config(), source=None, touch=None, ocr=None)
+        nav_roi.last_screen = Screen.MULTI_DIFFICULTY
+        nav_roi._frame = frm.copy()
+        nav_roi._items = [*base_items, OcrItem(554, 593, 32, 24, "×0")]
+        self.assertEqual(nav_roi._displayed_lb_cost(), (0, False))
+
+        nav_roi._items = [*base_items, OcrItem(552, 593, 32, 24, "×3"), OcrItem(585, 593, 40, 24, "×17")]
+        self.assertEqual(nav_roi._displayed_lb_cost(), (3, False))
+
+        nav_roi._items = [*base_items, OcrItem(585, 593, 40, 24, "×17")]
+        self.assertEqual(nav_roi._displayed_lb_cost(), (None, False))
 
 
 if __name__ == "__main__":

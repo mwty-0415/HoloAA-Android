@@ -4210,10 +4210,14 @@ class TestChartIntegration(unittest.TestCase):
             KeyAction(3.235, 5, "down", "tap", 3.235),
             KeyAction(3.257, 5, "up", "tap", 3.235),
         ]
-        # 4.0s 起布置 36 颗安全单键/滑键（含部分较密间距，测试贪心动态防撞）
+        # 开头 10s 保护窗内的孤立单键（5.0s, 10.5s <= first_nt(1.0) + 10.0）-> 绝不可动
+        for t_early, k_early in ((5.0, 0), (8.0, 1), (10.5, 4)):
+            synth_actions.append(KeyAction(t_early, k_early, "down", "tap", t_early))
+            synth_actions.append(KeyAction(t_early + 0.022, k_early, "up", "tap", t_early))
+        # 12.0s 起（跳过开头 10s 保护窗后）布置 36 颗安全单键/滑键（含部分较密间距，测试贪心动态防撞）
         for i in range(36):
             k = i % 6
-            t = 4.0 + i * 0.14
+            t = 12.0 + i * 0.14
             r = "flick" if (i % 4 == 0) else "tap"
             synth_actions.append(KeyAction(t, k, "down", r, t))
             synth_actions.append(KeyAction(t + 0.022, k, "up", r, t))
@@ -4286,11 +4290,11 @@ class TestChartIntegration(unittest.TestCase):
                         if od.reason == "flick" or ou.reason in ("flick", "flick_up"):
                             self.assertAlmostEqual(dd, 0.0, places=9, msg=f"{label}: flick 上滑键严禁施加拟人化偏移")
                         if is_shifted:
-                            # 仅允许安全孤立普通 tap 且避开开局首拍，幅度严格落在 [28, 42]ms
+                            # 仅允许安全孤立普通 tap 且跳过开头 10s 保护窗，幅度严格落在 [28, 42]ms
                             self.assertEqual(od.reason, "tap")
                             self.assertIn(ou.reason, ("tap_up", "tap"))
                             self.assertFalse(ou.is_flick_end)
-                            self.assertGreater(od.note_time_s, first_nt + 0.5)
+                            self.assertGreater(od.note_time_s, first_nt + 10.0)
                             self.assertGreaterEqual(abs(dd) * 1000.0, 28.0 - 1e-6)
                             self.assertLessEqual(abs(dd) * 1000.0, 42.0 + 1e-6)
                             # 动态防撞：同键相邻间隔 >= 15ms（算法按 18ms 守护）
@@ -4300,9 +4304,9 @@ class TestChartIntegration(unittest.TestCase):
                                 self.assertGreaterEqual(n_seq[idx_p + 2].time_s - nu.time_s, 0.015)
                             shifted_sig.append((k, round(od.note_time_s, 4)))
                         else:
-                            # 验证合成谱面的受保护音符（开局、长条/滑轨、跨键滑条近邻、retrigger_gap）确实 0 改动
+                            # 验证合成谱面的受保护音符（开头 10s、长条/滑轨、跨键滑条近邻、retrigger_gap）确实 0 改动
                             pass
-                        if check_protected_synth and od.note_time_s < 3.5:
+                        if check_protected_synth and od.note_time_s <= first_nt + 10.0:
                             self.assertAlmostEqual(dd, 0.0, places=9, msg=f"受保护音符 {od} 不应被偏移")
                         prev_up_t = nu.time_s
                 self.assertEqual(len(shifted_sig), info["applied"])
@@ -5607,6 +5611,152 @@ class TestChartIntegration(unittest.TestCase):
         )
         sync_e._try_initial_lock(good_e, batch_lanes=frozenset({0}))
         self.assertFalse(sync_e.state.locked, "已发生过误锁回退后必须禁用 early 单点预锁")
+
+    def test_song_title_greek_confusables_and_modifier_apostrophe(self) -> None:
+        """希腊形近字母（ω cat / ω猫）与修饰撇号（Sʼil vous President）在看谱解析、自动识曲与选曲匹配中均能准确命中且零新增碰撞。"""
+        import re as _re
+        import unicodedata as _ud
+        from holodreams_auto.nav.screens import normalize_song_query, song_title_matches
+        from holodreams_auto.nav.song_detect import detect_song_and_difficulty_from_ocr
+        from holodreams_auto.player.chart import _is_internal_music_id, _normalize_song_title
+        from holodreams_auto.result_reader import OcrItem
+
+        # 1) 归一化函数单测：希腊形近字母 + 修饰字母撇号
+        self.assertEqual(_normalize_song_title("ω cat"), "wcat")
+        self.assertEqual(_normalize_song_title("ϖ cat"), "wcat")
+        self.assertEqual(_normalize_song_title("ώ cat"), "wcat")
+        self.assertEqual(_normalize_song_title("ω猫"), "w猫")
+        self.assertEqual(_normalize_song_title("S\u02bcil vous President"), "silvouspresident")
+        self.assertEqual(_normalize_song_title("S\u02bbil\u02b9 vous"), "silvous")
+        self.assertEqual(_normalize_song_title("αβεηικμνορτυχ"), "abenikuvoptux")
+
+        self.assertEqual(normalize_song_query("ω cat"), "wcat")
+        self.assertEqual(normalize_song_query("ϖ cat"), "wcat")
+        self.assertEqual(normalize_song_query("ω猫"), "w猫")
+        self.assertEqual(normalize_song_query("S\u02bcil vous President"), "silvouspresident")
+
+        with tempfile.TemporaryDirectory() as td:
+            cache = Path(td)
+            self._write_sample_index(cache)
+            idx_path = cache / "song_index.json"
+            payload = json.loads(idx_path.read_text(encoding="utf-8"))
+            payload["songs"]["m0074"] = {
+                "music_id": "m0074",
+                "titles": {"eng": "ω cat", "chs": "ω cat", "jpn": "ω猫"},
+                "difficulties": {
+                    "easy": {"level": 9},
+                    "normal": {"level": 16},
+                    "hard": {"level": 23},
+                    "expert": {"level": 28},
+                },
+            }
+            payload["songs"]["m0077"] = {
+                "music_id": "m0077",
+                "titles": {"eng": "S\u02bcil vous President", "chs": "S\u02bcil vous President", "jpn": "シル・ヴ・プレジデント"},
+                "difficulties": {
+                    "easy": {"level": 5},
+                    "normal": {"level": 11},
+                    "hard": {"level": 21},
+                    "expert": {"level": 25},
+                },
+            }
+            payload["count"] = len(payload["songs"])
+            idx_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+
+            # 2) resolve_song 命中 m0074 与 m0077
+            for query, lv in (
+                ("w cat", 28),
+                ("wcat", None),
+                ("W cat", None),
+                ("w猫", None),
+                ("ω cat", None),
+            ):
+                hit = resolve_song(query, "expert", level=lv, cache_dir=cache, auto_fetch=False)
+                self.assertIsNotNone(hit, f"query={query!r} 应命中 m0074")
+                assert hit is not None
+                self.assertEqual(hit[0], "m0074", f"query={query!r} 命中曲目错误: {hit[0]}")
+
+            for query in ("S'il vous President", "Sil vous President", "S\u02bcil vous President"):
+                hit = resolve_song(query, "expert", cache_dir=cache, auto_fetch=False)
+                self.assertIsNotNone(hit, f"query={query!r} 应命中 m0077")
+                assert hit is not None
+                self.assertEqual(hit[0], "m0077", f"query={query!r} 命中曲目错误: {hit[0]}")
+
+            # 3) detect_song_and_difficulty_from_ocr 识别编队确认页 wcat + EXPERT + 28
+            ocr_items = [
+                OcrItem(360, 120, 120, 32, "wcat"),
+                OcrItem(500, 120, 90, 28, "EXPERT"),
+                OcrItem(600, 120, 40, 28, "28"),
+            ]
+            det = detect_song_and_difficulty_from_ocr(ocr_items, cache_dir=cache, auto_fetch=False)
+            self.assertIsNotNone(det)
+            assert det is not None
+            self.assertEqual(det[0], "m0074")
+            self.assertEqual(det[3], "expert")
+
+            # 4) 负例防回归：短词 / 无关词不得误命中
+            for bad_q in ("cat", "w", "xyz", "ok"):
+                self.assertIsNone(
+                    resolve_song(bad_q, "expert", cache_dir=cache, auto_fetch=False),
+                    f"负例 {bad_q!r} 绝不应误匹配",
+                )
+
+        # 5) 选曲列表匹配 song_title_matches 正例与负例
+        for cand, query in (
+            ("w cat", "ω cat"),
+            ("wcat", "ω cat"),
+            ("W cat", "ω cat"),
+            ("w猫", "ω猫"),
+            ("S'il vous President", "S\u02bcil vous President"),
+            ("Sil vous President", "S\u02bcil vous President"),
+        ):
+            self.assertTrue(song_title_matches(cand, query), f"应匹配: cand={cand!r}, query={query!r}")
+
+        for cand, query in (
+            ("cat", "ω cat"),
+            ("w", "ω cat"),
+            ("BIBBIDIBA", "ω cat"),
+            ("President", "ω cat"),
+        ):
+            self.assertFalse(song_title_matches(cand, query), f"不应误匹配: cand={cand!r}, query={query!r}")
+
+        # 6) 若本地存在真实曲库索引，校验映射未在正式曲（music_id < 9000）中引入任何新增同名碰撞
+        real_idx_path = Path("data/charts/song_index.json")
+        if real_idx_path.is_file():
+            real_songs = json.loads(real_idx_path.read_text(encoding="utf-8")).get("songs", {})
+
+            def _legacy_norm(t: str) -> str:
+                return _re.sub(r"[\s\W_]+", "", _ud.normalize("NFKC", str(t or "")).strip().lower())
+
+            legacy_map: dict[str, set[str]] = {}
+            new_map: dict[str, set[str]] = {}
+            for mid, info in real_songs.items():
+                if _is_internal_music_id(mid) or not isinstance(info, dict):
+                    continue
+                for title in (info.get("titles") or {}).values():
+                    old_k = _legacy_norm(str(title or ""))
+                    if old_k:
+                        legacy_map.setdefault(old_k, set()).add(mid)
+                    new_k = _normalize_song_title(str(title or ""))
+                    if new_k:
+                        new_map.setdefault(new_k, set()).add(mid)
+
+            legacy_pairs = {
+                tuple(sorted((a, b)))
+                for mids in legacy_map.values()
+                if len(mids) > 1
+                for i, a in enumerate(sorted(mids))
+                for b in sorted(mids)[i + 1 :]
+            }
+            new_pairs = {
+                tuple(sorted((a, b)))
+                for mids in new_map.values()
+                if len(mids) > 1
+                for i, a in enumerate(sorted(mids))
+                for b in sorted(mids)[i + 1 :]
+            }
+            added_collisions = new_pairs - legacy_pairs
+            self.assertEqual(added_collisions, set(), f"归一化映射在正式曲库中引入了新增碰撞: {added_collisions}")
 
 
 if __name__ == "__main__":

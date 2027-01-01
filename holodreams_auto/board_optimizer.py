@@ -40,6 +40,7 @@ from .nav.screens import (
     center,
     find,
     in_roi,
+    loading,
     wide_point,
     wide_roi,
     wide_x,
@@ -3978,12 +3979,18 @@ class BoardExecutor:
             tap_y = max(195, round(target_it.y) - 70)
             self.nav.tap((tap_x, tap_y), f"选中成员·{member_name}")
             prof_items: list[Any] = []
-            for _ in range(4):
+            non_loading_checks = 0
+            for _ in range(16):
                 self.nav._sleep(0.65)
                 _, prof_items = self.nav.look(still_ok=True)
                 if self._has_danger_diamond(prof_items):
                     raise SetupError(f"切换成员时检测到钻石字样（目标成员：{member_name}），已安全中止")
                 if self._is_on_member_profile(prof_items) or self._is_on_board(prof_items):
+                    break
+                if loading(prof_items):
+                    continue
+                non_loading_checks += 1
+                if non_loading_checks >= 10:
                     break
             prof_verified = False
             if self._is_on_member_profile(prof_items):

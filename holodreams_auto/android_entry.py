@@ -1954,13 +1954,33 @@ def _execute_board_spec(spec: dict[str, Any], stop_ev: threading.Event, log_call
         report_path=report_path,
         stop=stop_ev,
     )
-    res_summary = result.get("summary", result) if isinstance(result, dict) else {}
-    resets_done = res_summary.get("resets_clicked", res_summary.get("resets", 0))
-    unlocks_done = res_summary.get("unlocks_clicked", res_summary.get("unlocks", 0))
+    resets_done = 0
+    unlocks_done = 0
+    cards_done = 0
+    if isinstance(result, dict):
+        raw_summary = result.get("summary")
+        if isinstance(raw_summary, dict):
+            resets_done = int(raw_summary.get("resets_clicked", raw_summary.get("resets", 0)) or 0)
+            unlocks_done = int(raw_summary.get("unlocks_clicked", raw_summary.get("unlocks", 0)) or 0)
+            if "connect_cards" in raw_summary or "connect_cards_clicked" in raw_summary:
+                cards_done = int(raw_summary.get("connect_cards", raw_summary.get("connect_cards_clicked", 0)) or 0)
+            elif isinstance(result.get("members"), dict):
+                cards_done = sum(
+                    int(m.get("connect_cards", 0) or 0)
+                    for m in result["members"].values()
+                    if isinstance(m, dict)
+                )
+        else:
+            for v in result.values():
+                if isinstance(v, dict):
+                    resets_done += int(v.get("resets", 0) or 0)
+                    unlocks_done += int(v.get("unlocks", 0) or 0)
+                    cards_done += int(v.get("connect_cards", 0) or 0)
+    report_suffix = f"（报告={report_path.name}）" if report_path.exists() else ""
     _emit_log(
         log_callback,
         "INFO",
-        f"自动点面板已完成：执行重置={resets_done}，解锁={unlocks_done}（报告={report_path.name}）",
+        f"自动点面板已完成：执行重置={resets_done}，解锁={unlocks_done}，连结卡={cards_done}{report_suffix}",
     )
 
 

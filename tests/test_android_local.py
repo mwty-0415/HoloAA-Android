@@ -2942,6 +2942,185 @@ class TestAndroidLocalMilestoneM0(unittest.TestCase):
         self.assertTrue(ok_p)
         self.assertEqual(tapped_pts[0], exp_center_pt)
 
+    def test_android_board_webp_bitmapfactory_fallback_and_summary_counts(self) -> None:
+        """K60 自动点面板 2 项回归：Chaquopy 无 libwebp 时 BitmapFactory 解码并缓存 PNG，以及 _execute_board_spec 双返回结构统计。"""
+        import types
+        from holodreams_auto import android_entry
+        from holodreams_auto.board_optimizer import (
+            ConnectCardSlot,
+            _decode_image_bytes_bgr,
+            fetch_connect_card_thumb,
+        )
+        from holodreams_auto.config import Config
+
+        # 1) 构造真 PNG 字节与伪 WebP 字节；模拟 cv2.imdecode 对 WebP 返回 None、对 PNG 正常返回
+        sample_img = np.zeros((32, 32, 3), dtype=np.uint8)
+        sample_img[:, :] = (40, 120, 220)
+        ok_enc, png_buf = cv2.imencode(".png", sample_img)
+        self.assertTrue(ok_enc)
+        real_png_bytes = png_buf.tobytes()
+        self.assertEqual(real_png_bytes[0], 0x89)
+        fake_webp_bytes = b"RIFF\x20\x00\x00\x00WEBPFAKEPAYLOAD"
+
+        # 构造带负值 signed Java byte（例如 0x89 -> -119）的 mock Chaquopy android.graphics / java.io
+        signed_java_png = [b - 256 if b >= 128 else b for b in real_png_bytes]
+        self.assertEqual(signed_java_png[0], -119)
+        recycled = [0]
+
+        class _FakeBaos:
+            def __init__(self) -> None:
+                self._data: list[int] = []
+
+            def toByteArray(self) -> list[int]:
+                return list(self._data)
+
+        class _FakeCompressFormat:
+            PNG = "PNG"
+
+        class _FakeBitmap:
+            CompressFormat = _FakeCompressFormat
+
+            def compress(self, fmt, quality, baos) -> bool:
+                assert fmt == "PNG" and quality == 100
+                baos._data = list(signed_java_png)
+                return True
+
+            def recycle(self) -> None:
+                recycled[0] += 1
+
+        class _FakeBitmapFactory:
+            @staticmethod
+            def decodeByteArray(data, offset, length):
+                if bytes(data)[offset : offset + length] == fake_webp_bytes:
+                    return _FakeBitmap()
+                return None
+
+        mod_android = types.ModuleType("android")
+        mod_graphics = types.ModuleType("android.graphics")
+        mod_graphics.Bitmap = _FakeBitmap  # type: ignore[attr-defined]
+        mod_graphics.BitmapFactory = _FakeBitmapFactory  # type: ignore[attr-defined]
+        mod_android.graphics = mod_graphics  # type: ignore[attr-defined]
+
+        mod_java = types.ModuleType("java")
+        mod_java_io = types.ModuleType("java.io")
+        mod_java_io.ByteArrayOutputStream = _FakeBaos  # type: ignore[attr-defined]
+        mod_java.io = mod_java_io  # type: ignore[attr-defined]
+
+        orig_imdecode = cv2.imdecode
+
+        def _fake_imdecode(buf, flags):
+            raw = bytes(buf)
+            if raw.startswith(b"RIFF"):
+                return None
+            return orig_imdecode(buf, flags)
+
+        class _FakeResp:
+            status_code = 200
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def iter_content(self, chunk_size: int = 65536):
+                yield fake_webp_bytes
+
+        fake_mods = {
+            "android": mod_android,
+            "android.graphics": mod_graphics,
+            "java": mod_java,
+            "java.io": mod_java_io,
+        }
+        with mock.patch.dict(sys.modules, fake_mods), mock.patch(
+            "holodreams_auto.board_optimizer.cv2.imdecode", side_effect=_fake_imdecode
+        ):
+            decoded = _decode_image_bytes_bgr(fake_webp_bytes)
+            self.assertIsNotNone(decoded)
+            assert decoded is not None
+            self.assertEqual(decoded.shape, (32, 32, 3))
+            self.assertEqual(tuple(int(x) for x in decoded[16, 16]), (40, 120, 220))
+            self.assertEqual(recycled[0], 1)
+
+            with tempfile.TemporaryDirectory() as td:
+                slot = ConnectCardSlot(
+                    col=0,
+                    row=0,
+                    card_id="00015-5-uniq-0067-00",
+                    card_url="https://cdn.holodori.dev/assets/assetbundles/img_card_thumb_00015-5-uniq-0067-00/img_card_thumb_00015-5-uniq-0067-00.webp",
+                )
+                with mock.patch("holodreams_auto.board_optimizer.requests.get", return_value=_FakeResp()):
+                    thumb = fetch_connect_card_thumb(slot, cache_dir=td)
+                self.assertIsNotNone(thumb)
+                assert thumb is not None
+                self.assertEqual(thumb.shape, (32, 32, 3))
+                cached_png = Path(td) / "00015-5-uniq-0067-00.png"
+                self.assertTrue(cached_png.is_file())
+                self.assertEqual(cached_png.read_bytes()[:4], b"\x89PNG")
+                self.assertEqual(recycled[0], 2)
+
+                # 缓存写入失败时也不丢弃已解码成功的 img
+                with (
+                    mock.patch("holodreams_auto.board_optimizer.requests.get", return_value=_FakeResp()),
+                    mock.patch("holodreams_auto.board_optimizer._atomic_write_bytes", side_effect=PermissionError("ro")),
+                ):
+                    slot2 = ConnectCardSlot(
+                        col=7,
+                        row=0,
+                        card_id="00014-5-uniq-0013-00",
+                        card_url="https://cdn.holodori.dev/assets/assetbundles/img_card_thumb_00014-5-uniq-0013-00/img_card_thumb_00014-5-uniq-0013-00.webp",
+                    )
+                    thumb2 = fetch_connect_card_thumb(slot2, cache_dir=td)
+                    self.assertIsNotNone(thumb2)
+
+        # 2) _execute_board_spec：reconcile=False（按成员分桶返回，无报告文件）与 reconcile=True（带 summary 与真实报告）
+        with tempfile.TemporaryDirectory() as td_b:
+            missing_report = Path(td_b) / "board_audit_report.json"
+            logs_normal: list[str] = []
+            spec_normal = {
+                "summary_in": {"member_count": 2, "total_resets": 3, "total_unlocks": 9, "total_connect_cards": 4},
+                "report_path": missing_report,
+                "run_cfg": Config(),
+                "plan": object(),
+                "fast_path": True,
+                "dry_run": False,
+                "reconcile": False,
+                "equip_connect_cards": True,
+                "skip_if_matched": True,
+            }
+            per_member_ret = {
+                "Hoshimachi Suisei": {"resets": 1, "unlocks": 4, "connect_cards": 2},
+                "Sakura Miko": {"resets": 2, "unlocks": 5, "connect_cards": 2},
+            }
+            with mock.patch("holodreams_auto.board_optimizer.run_board_plan", return_value=per_member_ret):
+                android_entry._execute_board_spec(
+                    spec_normal,
+                    threading.Event(),
+                    lambda _lvl, msg: logs_normal.append(msg),
+                )
+            final_normal = logs_normal[-1]
+            self.assertEqual(final_normal, "自动点面板已完成：执行重置=3，解锁=9，连结卡=4")
+            self.assertNotIn("board_audit_report.json", final_normal)
+
+            real_report = Path(td_b) / "board_audit_report.json"
+            real_report.write_text("{}", encoding="utf-8")
+            logs_rec: list[str] = []
+            spec_rec = dict(spec_normal, reconcile=True, report_path=real_report)
+            summary_ret = {
+                "summary": {"resets_clicked": 2, "unlocks_clicked": 6, "connect_cards": 3},
+                "members": {},
+            }
+            with mock.patch("holodreams_auto.board_optimizer.run_board_plan", return_value=summary_ret):
+                android_entry._execute_board_spec(
+                    spec_rec,
+                    threading.Event(),
+                    lambda _lvl, msg: logs_rec.append(msg),
+                )
+            self.assertEqual(
+                logs_rec[-1],
+                "自动点面板已完成：执行重置=2，解锁=6，连结卡=3（报告=board_audit_report.json）",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

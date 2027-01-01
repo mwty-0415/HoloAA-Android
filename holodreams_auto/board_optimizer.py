@@ -819,13 +819,76 @@ class ConnectCardSlot:
         )
 
 
+def _java_bytes_to_pybytes(raw: Any) -> bytes:
+    """将 Chaquopy Java byte[]（有符号 -128..127）或标准字节缓冲无损转为 Python bytes。"""
+    if isinstance(raw, (bytes, bytearray)):
+        return bytes(raw)
+    if isinstance(raw, memoryview):
+        return raw.tobytes()
+    if isinstance(raw, np.ndarray):
+        if raw.dtype == np.int8:
+            return raw.view(np.uint8).tobytes()
+        return raw.astype(np.uint8, copy=False).tobytes()
+    try:
+        return np.frombuffer(raw, dtype=np.uint8).tobytes()
+    except (TypeError, ValueError):
+        pass
+    try:
+        arr = np.asarray(raw)
+        if arr.dtype == np.int8:
+            return arr.view(np.uint8).tobytes()
+    except Exception:
+        pass
+    return bytes(int(b) & 0xFF for b in raw)
+
+
+def _decode_image_bytes_with_png(payload: bytes) -> tuple[np.ndarray | None, bytes | None]:
+    if not payload:
+        return None, None
+    img = cv2.imdecode(np.frombuffer(payload, dtype=np.uint8), cv2.IMREAD_COLOR)
+    if isinstance(img, np.ndarray) and img.size > 0:
+        return img, None
+    try:
+        from android.graphics import Bitmap, BitmapFactory  # type: ignore[import-not-found]
+        from java.io import ByteArrayOutputStream  # type: ignore[import-not-found]
+
+        bmp = BitmapFactory.decodeByteArray(payload, 0, len(payload))
+        if bmp is None:
+            return None, None
+        try:
+            baos = ByteArrayOutputStream()
+            ok = bmp.compress(Bitmap.CompressFormat.PNG, 100, baos)
+            if not ok:
+                return None, None
+            png_bytes = _java_bytes_to_pybytes(baos.toByteArray())
+        finally:
+            try:
+                bmp.recycle()
+            except Exception:
+                pass
+        if not png_bytes:
+            return None, None
+        img2 = cv2.imdecode(np.frombuffer(png_bytes, dtype=np.uint8), cv2.IMREAD_COLOR)
+        if isinstance(img2, np.ndarray) and img2.size > 0:
+            return img2, png_bytes
+    except Exception as exc:
+        logger.debug("Android BitmapFactory 回退解码缩略图失败：%s", exc)
+    return None, None
+
+
+def _decode_image_bytes_bgr(payload: bytes) -> np.ndarray | None:
+    """将图片字节解码为 BGR 图像；cv2.imdecode 失败时回退 Android BitmapFactory（兼容 Chaquopy 无 libwebp）。"""
+    img, _ = _decode_image_bytes_with_png(payload)
+    return img
+
+
 def fetch_connect_card_thumb(
     slot: ConnectCardSlot,
     *,
     cache_dir: str | Path = "data/card_thumbs",
     timeout_s: float = 8.0,
 ) -> np.ndarray | None:
-    """加载或缓存连结卡官方缩略图（禁重定向防 SSRF、限 5MB、校验缓存路径并用 imdecode/imencode 原子落盘）。"""
+    """加载或缓存连结卡官方缩略图（禁重定向防 SSRF、限 5MB、校验缓存路径并用 imdecode/BitmapFactory + 原子落盘）。"""
     ext_id, _, _ = _extract_card_id_parts(slot.card_id or "", slot.card_url or "")
     safe_id = _sanitize_thumb_id(slot.card_id or ext_id or "")
     cdir = Path(cache_dir).resolve()
@@ -841,7 +904,7 @@ def fetch_connect_card_thumb(
         try:
             raw_cached = cache_file.read_bytes()
             if raw_cached:
-                img = cv2.imdecode(np.frombuffer(raw_cached, dtype=np.uint8), cv2.IMREAD_COLOR)
+                img = _decode_image_bytes_bgr(raw_cached)
                 if isinstance(img, np.ndarray) and img.size > 0:
                     return img
         except OSError as exc:
@@ -858,6 +921,7 @@ def fetch_connect_card_thumb(
     try:
         with requests.get(url, timeout=timeout_s, allow_redirects=False, stream=True) as resp:
             if resp.status_code != 200:
+                logger.warning("下载连结卡缩略图返回非 200 状态码 (%s, HTTP %s)", slot.card_id or url, resp.status_code)
                 return None
             chunks: list[bytes] = []
             total = 0
@@ -871,17 +935,25 @@ def fetch_connect_card_thumb(
                 chunks.append(chunk)
             payload = b"".join(chunks)
         if not payload:
+            logger.warning("下载连结卡缩略图返回空内容 (%s)", slot.card_id or url)
             return None
-        img = cv2.imdecode(np.frombuffer(payload, dtype=np.uint8), cv2.IMREAD_COLOR)
+        img, png_bytes = _decode_image_bytes_with_png(payload)
         if not isinstance(img, np.ndarray) or img.size == 0:
+            logger.warning("解码连结卡缩略图失败 (%s, bytes=%d)：cv2/BitmapFactory 均返回空", slot.card_id or url, len(payload))
             return None
         if cache_file is not None:
-            ok_enc, enc_buf = cv2.imencode(".png", img)
-            if ok_enc:
-                _atomic_write_bytes(cache_file, enc_buf.tobytes())
+            try:
+                if png_bytes:
+                    _atomic_write_bytes(cache_file, png_bytes)
+                else:
+                    ok_enc, enc_buf = cv2.imencode(".png", img)
+                    if ok_enc:
+                        _atomic_write_bytes(cache_file, enc_buf.tobytes())
+            except Exception as cache_exc:
+                logger.debug("写入连结卡缩略图缓存失败 (%s)：%s", cache_file, cache_exc)
         return img
     except Exception as exc:
-        logger.debug("下载连结卡缩略图失败 (%s)：%s", slot.card_id or url, exc)
+        logger.warning("下载或解码连结卡缩略图失败 (%s)：%s", slot.card_id or url, exc)
         return None
 
 

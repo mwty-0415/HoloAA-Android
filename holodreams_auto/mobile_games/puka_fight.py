@@ -1429,11 +1429,35 @@ class PukaVision:
         blue_mask = ((hsv_full[:, :, 0] >= 99) & (hsv_full[:, :, 0] <= 106) & (hsv_full[:, :, 1] >= 210) & (hsv_full[:, :, 2] >= 210)).astype(np.uint8) * 255
         orange_mask = ((hsv_full[:, :, 0] >= 7) & (hsv_full[:, :, 0] <= 12) & (hsv_full[:, :, 1] >= 205) & (hsv_full[:, :, 2] >= 225)).astype(np.uint8) * 255
         white_mask = ((hsv_full[:, :, 1] <= 32) & (hsv_full[:, :, 2] >= 190)).astype(np.uint8) * 255
-        for m in (blue_mask, orange_mask, white_mask):
-            m[530:585, 0:235] = 0
-            m[315:540, 0:210] = 0
-            m[530:585, 1045:1280] = 0
-            m[315:540, 1065:1280] = 0
+        if grid.rows == 3:
+            for m in (blue_mask, orange_mask, white_mask):
+                m[530:585, 0:235] = 0
+                m[315:540, 0:210] = 0
+                m[530:585, 1045:1280] = 0
+                m[315:540, 1065:1280] = 0
+        else:
+            # 4×4 棋盘（sq=12 横跨 x≈107.5..334.0、sq=15 横跨 x≈946.0..1172.5）：
+            # 基于棋格最左/最右外边界动态留边 5px（且外侧严格限制在 x<102 与 x>1178），绝不砍任意一格的刻度区
+            left_x = 102
+            right_x = 1178
+            min_qx: float | None = None
+            max_qx: float | None = None
+            for sq_i in range(grid.rows * grid.cols):
+                qi = grid.tile_quad_np(sq_i)
+                if qi is not None and qi.size:
+                    lo_x = float(qi[:, 0].min())
+                    hi_x = float(qi[:, 0].max())
+                    min_qx = lo_x if min_qx is None else min(min_qx, lo_x)
+                    max_qx = hi_x if max_qx is None else max(max_qx, hi_x)
+            if min_qx is not None:
+                left_x = max(0, min(102, int(np.floor(min_qx)) - 5))
+            if max_qx is not None:
+                right_x = min(img.shape[1], max(1178, int(np.ceil(max_qx)) + 5))
+            for m in (blue_mask, orange_mask, white_mask):
+                if left_x > 0:
+                    m[315:585, 0:left_x] = 0
+                if right_x < m.shape[1]:
+                    m[315:585, right_x : m.shape[1]] = 0
 
         board: list[int] = []
         confs: list[float] = []

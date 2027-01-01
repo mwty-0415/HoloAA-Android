@@ -1872,10 +1872,22 @@ class DailyMixin:
             self.tap(top_pt, "关闭当前子界面")
             return True
 
-        # 5. 已知全屏子界面/手机菜单兜底右上角关闭 + 左上角「返回」按钮
+        # 4.5 猜高低（High&Low）牌桌页专用退出：右上角紫色圆形 × 位于 wide_point((1140, 48), "right")
         joined = "".join(_compact(it.text).lower() for it in items)
+        hl_table_tokens = (
+            "high&low",
+            "highelow",
+            "highglow",
+            "押注并开始游戏",
+            "两对以上可获得加倍机会",
+        )
+        if any(tok in joined for tok in hl_table_tokens):
+            self.tap(self._wp((1140, 48), "right"), "关闭猜高低牌桌")
+            return True
+
+        # 5. 已知全屏子界面/手机菜单兜底右上角关闭 + 左上角「返回」按钮
         known_close_tokens = (
-            "highelow", "high&low", "这里能钓到的鱼", "迷你游戏传送门", "个人资料",
+            "这里能钓到的鱼", "迷你游戏传送门", "个人资料",
             "乐曲商店", "抽取记录", "摄像头视角", "保有物品", "持有物品", "holo成员", "编辑小队",
         )
         if any(tok in joined for tok in known_close_tokens):

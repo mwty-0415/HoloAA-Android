@@ -1335,6 +1335,38 @@ def _click_icon_or_text(
     return False
 
 
+HL_TABLE_CLOSE_XY: tuple[int, int] = (1140, 48)
+
+
+def _exit_high_low_table_if_open(nav: GameNavigator, card_rec: CardRecognizer) -> bool:
+    """任务正常结束前若仍停留在 START_BET 牌桌页，主动点击右上角紫色圆形 × 退出牌桌返回乐园。"""
+    closed_once = False
+    for _ in range(3):
+        if nav.stop.is_set():
+            return False
+        screen, items = nav.look(still_ok=True)
+        if screen in (Screen.HOME, Screen.PARK):
+            return True
+        if find_any_ci(items, ("确定中途离开房间", "失去已经押注")) is not None:
+            leave_btn = find_any_ci(items, ("退出房间",))
+            if leave_btn is not None:
+                nav.tap(center(leave_btn), "移动猜高低·确认退出牌桌")
+                nav._sleep(0.8)
+                continue
+        frame = getattr(nav, "_frame", None)
+        if not isinstance(frame, np.ndarray) or frame.size == 0:
+            break
+        cur_state = detect_high_low_state(frame, items, card_rec)
+        if cur_state == "START_BET" and not closed_once:
+            sw, sh = nav_size(nav, frame)
+            nav.tap(wide_point(HL_TABLE_CLOSE_XY, sw, sh, anchor="right"), "移动猜高低·退出牌桌")
+            closed_once = True
+            nav._sleep(0.8)
+            continue
+        break
+    return closed_once
+
+
 def run_mobile_high_low(
     nav: GameNavigator,
     *,
@@ -1425,6 +1457,7 @@ def run_mobile_high_low(
     session_fails = 0
     session_coins = 0
     danger_blocked = False
+    normal_exit = False
     has_tallied = False
     has_recorded_fail = False
     expected_cashout: int | None = None
@@ -1449,15 +1482,19 @@ def run_mobile_high_low(
             now = time.monotonic()
             if eff_max_s > 0.0 and (now - t_start) >= eff_max_s:
                 logger.info("移动猜高低：已达最大时长 %.1fs，自动停止", eff_max_s)
+                normal_exit = True
                 break
             if eff_max_games > 0 and session_games >= eff_max_games:
                 logger.info("移动猜高低：已达目标局数 %d，自动停止", session_games)
+                normal_exit = True
                 break
             if eff_max_coins > 0 and daily_coins >= eff_max_coins:
                 logger.info("移动猜高低：当日累计入账 %d >= 上限 %d，自动停止", daily_coins, eff_max_coins)
+                normal_exit = True
                 break
             if phased is not None and phased.complete:
                 logger.info("移动猜高低[三阶段]：今日三个阶段已全部入账完成，自动停止")
+                normal_exit = True
                 break
 
             _, items = nav.look(still_ok=True)
@@ -1491,6 +1528,7 @@ def run_mobile_high_low(
 
             if state == "FULL":
                 logger.info("移动猜高低：检测到今日代币上限提示，安全结束")
+                normal_exit = True
                 break
 
             if state == "START_BET":
@@ -1731,6 +1769,7 @@ def run_mobile_high_low(
                 nav._sleep(0.8)
                 if phased is not None and phased.complete:
                     logger.info("移动猜高低[三阶段]：三个目标均已成功入账，停止挂机")
+                    normal_exit = True
                     break
                 continue
 
@@ -1743,6 +1782,9 @@ def run_mobile_high_low(
                     except Exception:
                         pass
             nav._sleep(0.45)
+
+        if normal_exit and not nav.stop.is_set() and not danger_blocked:
+            _exit_high_low_table_if_open(nav, card_rec)
     finally:
         safe_release_all(nav)
 

@@ -651,7 +651,12 @@ def _prepare_and_enter_round(
                 return False, "用户手动停止", False
             continue
 
-        if has_next_button_fn(canonical):
+        right_has_next = False
+        if is_wide_aspect(sw, sh):
+            right_slice, _, _, _ = crop_right_16_9(frame)
+            right_canon, _, _ = model.normalize(right_slice)
+            right_has_next = bool(has_next_button_fn(right_canon))
+        if has_next_button_fn(canonical) or right_has_next:
             pt = wide_point(DEFAULT_PLAY_BTN_XY if in_lobby else DEFAULT_NEXT_BTN_XY, sw, sh, anchor="right")
             safe_pointer_tap(touch, pt[0], pt[1], source_size=source_size)
             logger.info("拼配厨房·点击右下角推进按钮 @ %s", pt)
@@ -972,7 +977,12 @@ def _settle_after_round(
                 return False, detected_tickets, "用户手动停止", False
             continue
 
-        if has_next_button_fn(canonical):
+        right_has_next = False
+        if is_wide_aspect(sw, sh):
+            right_slice, _, _, _ = crop_right_16_9(frame)
+            right_canon, _, _ = model.normalize(right_slice)
+            right_has_next = bool(has_next_button_fn(right_canon))
+        if has_next_button_fn(canonical) or right_has_next:
             pt = wide_point(DEFAULT_NEXT_BTN_XY, sw, sh, anchor="right")
             safe_pointer_tap(touch, pt[0], pt[1], source_size=source_size)
             logger.info("拼配厨房结算·点击右下角推进按钮 @ %s", pt)
@@ -984,7 +994,7 @@ def _settle_after_round(
         if sleep_cancelable(0.25, stop):
             return False, detected_tickets, "用户手动停止", False
 
-    return (not will_continue), detected_tickets, "", False
+    return False, detected_tickets, "", False
 
 
 def run_mobile_cooking(
@@ -1148,16 +1158,30 @@ def run_mobile_cooking(
             if d_blk2:
                 stats.danger_blocked = True
 
-            earned_this_round = ocr_tickets if ocr_tickets is not None else provisional_tickets
+            if ocr_tickets is not None:
+                earned_this_round = ocr_tickets
+            elif settled:
+                earned_this_round = provisional_tickets
+            else:
+                earned_this_round = 0
             stats.auto_tickets_earned += earned_this_round
-            logger.info(
-                "移动拼配厨房第 %d 局结算：料理 %d 轮，自动券 +%d（累计 %d 张，耗时 %.1fs）",
-                stats.games_played,
-                dishes,
-                earned_this_round,
-                stats.auto_tickets_earned,
-                float(round_info.get("duration_s", 0.0)),
-            )
+            if settled or ocr_tickets is not None:
+                logger.info(
+                    "移动拼配厨房第 %d 局结算：料理 %d 轮，自动券 +%d（累计 %d 张，耗时 %.1fs）",
+                    stats.games_played,
+                    dishes,
+                    earned_this_round,
+                    stats.auto_tickets_earned,
+                    float(round_info.get("duration_s", 0.0)),
+                )
+            else:
+                logger.warning(
+                    "移动拼配厨房第 %d 局未完成结算（超时未回到大厅且未识别到自动券奖励），自动券 +0（料理 %d 轮，累计 %d 张，耗时 %.1fs）",
+                    stats.games_played,
+                    dishes,
+                    stats.auto_tickets_earned,
+                    float(round_info.get("duration_s", 0.0)),
+                )
 
             if settle_err:
                 stats.stopped_reason = settle_err

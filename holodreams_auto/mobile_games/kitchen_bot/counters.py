@@ -24,11 +24,28 @@ class Counters:
             out.append({'remaining':best if 1<=best<=6 else None,'complete':False,'score':round(scores[best],3)})
         return out
 
-    def order(self,canonical):
-        crop=canonical[134:194,1390:1508]
+    def order(self,canonical,x0=1390,x1=1536):
+        w_im=canonical.shape[1]
+        cx0=max(0,min(w_im,int(x0)))
+        cx1=max(cx0+1,min(w_im,int(x1)))
+        crop=canonical[134:194,cx0:cx1]
         mask=(cv2.cvtColor(crop,cv2.COLOR_BGR2GRAY)<100).astype(np.uint8)*255
         n,cc,stats,centers=cv2.connectedComponentsWithStats(mask,8)
-        valid=[j for j in range(1,n) if stats[j,cv2.CC_STAT_AREA]>90 and 23<stats[j,cv2.CC_STAT_HEIGHT]<54]
+        crop_w=crop.shape[1]
+        valid=[]
+        for j in range(1,n):
+            x,y,w,h,area=stats[j]
+            if not (area>90 and 23<h<54):
+                continue
+            # 过滤贴边细竖线或宽块非数字噪点，保证 16:9 0 误识别同时兼容 20:9 右偏数字
+            if w<6 or w>44:
+                continue
+            ratio=w/float(max(1,h))
+            if ratio<0.15 or ratio>1.15:
+                continue
+            if x+w>=crop_w-1 and h>=50 and w<=8:
+                continue
+            valid.append(j)
         digits=[]
         for idx in sorted(valid,key=lambda j:stats[j,cv2.CC_STAT_LEFT]):
             x,y,w,h,area=stats[idx]

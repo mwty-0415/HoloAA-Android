@@ -2574,6 +2574,208 @@ class TestAndroidLocalMilestoneM0(unittest.TestCase):
 
         self.assertTrue(_MinimalStub()._cyan_btn_lit(OcrItem(1080, 630, 80, 24, "一键领取")))
 
+    def test_k60_20_9_puka_4x4_edge_cooking_order_settle_and_high_low_exit(self) -> None:
+        """K60 20:9 真机 3 项回归：浮排 4×4 sq=12/15 不被名牌框误擦、厨房 Order2 放宽与未结算不虚报、猜高低退桌。"""
+        from holodreams_auto.config import Config
+        from holodreams_auto.mobile_games.cooking import run_mobile_cooking
+        from holodreams_auto.mobile_games.high_low import CardRecognizer, run_mobile_high_low
+        from holodreams_auto.mobile_games.kitchen_bot.counters import Counters
+        from holodreams_auto.mobile_games.kitchen_bot.planner import Planner
+        from holodreams_auto.mobile_games.puka_fight import (
+            P1_LEADER,
+            P2_LEADER,
+            PukaCalibrationConfig,
+            PukaVision,
+            _CANON_DST80,
+            _TICK_ZONES,
+        )
+        from holodreams_auto.nav.daily import DailyMixin
+        from holodreams_auto.nav.navigator import GameNavigator
+        from holodreams_auto.nav.screens import Screen, wide_point
+        from holodreams_auto.result_reader import OcrItem
+
+        # 1) 浮排大战 4×4：sq=12 蓝领队(1) + sq=15 橙领队(6) 刻度绝不能被名牌擦除框砍掉
+        def _hsv_bgr(h: int, s: int, v: int) -> tuple[int, int, int]:
+            px = cv2.cvtColor(np.uint8([[[h, s, v]]]), cv2.COLOR_HSV2BGR)[0, 0]
+            return int(px[0]), int(px[1]), int(px[2])
+
+        cal = PukaCalibrationConfig()
+        grid4 = cal.grid_for_rows(4)
+        board_img = np.full((720, 1280, 3), (235, 235, 235), dtype=np.uint8)
+        blue_bgr = _hsv_bgr(102, 235, 240)
+        orange_bgr = _hsv_bgr(10, 235, 245)
+
+        def _paint_leader(img_dst: np.ndarray, sq: int, color_bgr: tuple[int, int, int]) -> None:
+            q = grid4.tile_quad_np(sq)
+            assert q is not None
+            canon = np.full((80, 80, 3), (235, 235, 235), dtype=np.uint8)
+            for (x0, y0, x1, y1) in _TICK_ZONES:
+                canon[y0:y1, x0:x1] = color_bgr
+            M = cv2.getPerspectiveTransform(q, _CANON_DST80)
+            warped = cv2.warpPerspective(canon, M, (1280, 720), flags=cv2.WARP_INVERSE_MAP)
+            mask = cv2.warpPerspective(
+                np.full((80, 80), 255, dtype=np.uint8), M, (1280, 720), flags=cv2.WARP_INVERSE_MAP
+            ) > 127
+            img_dst[mask] = warped[mask]
+
+        _paint_leader(board_img, 12, blue_bgr)
+        _paint_leader(board_img, 15, orange_bgr)
+        # 在最外侧安全名牌区(x<95 与 x>1185)放蓝/橙干扰色，确认外侧仍会被正常擦除
+        board_img[540:575, 10:90] = blue_bgr
+        board_img[540:575, 1190:1270] = orange_bgr
+        obs4 = PukaVision(cal).observe_board(board_img, rows_hint=4)
+        self.assertIsNotNone(obs4)
+        assert obs4 is not None
+        self.assertEqual(obs4.rows, 4)
+        self.assertTrue(obs4.has_both_leaders, f"4×4 sq=12/15 领队被误擦：{obs4.board}")
+        self.assertEqual(obs4.board[12], P1_LEADER)
+        self.assertEqual(obs4.board[15], P2_LEADER)
+
+        # 2A) 拼配厨房 20:9 Order 2 位于 x=1492..1513 正确返回 2，且 16:9 贴边竖线不误报
+        counters = Counters()
+        canon_ok = np.full((864, 1536, 3), 245, dtype=np.uint8)
+        d2_glyph = cv2.resize(counters.digits[2], (21, 38), interpolation=cv2.INTER_NEAREST)
+        patch = canon_ok[146:184, 1492:1513]
+        patch[d2_glyph > 128] = (25, 25, 25)
+        # 叠加右侧贴边竖线噪点，确认被过滤
+        canon_ok[134:194, 1533:1536] = (20, 20, 20)
+        self.assertEqual(counters.order(canon_ok), 2)
+
+        canon_border_only = np.full((864, 1536, 3), 245, dtype=np.uint8)
+        canon_border_only[134:194, 1533:1536] = (20, 20, 20)
+        self.assertIsNone(counters.order(canon_border_only))
+
+        # 2B) Planner 爆槽过渡 settling 提升到 4.5s（3.0s 仍 wait，4.6s 才 stop）
+        pl = Planner(burst_after_dish=True)
+        pl.order = 1
+        pl.recipe = ["ham", "cucumber", "potato"]
+        with mock.patch("holodreams_auto.mobile_games.kitchen_bot.planner.time.monotonic", side_effect=[100.0, 100.5, 103.5, 105.2]):
+            act_comp = pl.propose({"phase": "dish_complete", "complete_overlay": True, "overlay": False, "scale": 1.0, "top": 0})
+            self.assertEqual(act_comp["kind"], "continue")
+            self.assertTrue(pl.bursting)
+            act_u0 = pl.propose({"phase": "unknown"})
+            self.assertEqual(act_u0["kind"], "wait")
+            act_u3 = pl.propose({"phase": "unknown"})
+            self.assertEqual(act_u3["kind"], "wait")
+            act_u47 = pl.propose({"phase": "unknown"})
+            self.assertEqual(act_u47["kind"], "stop")
+
+        # 2C) cooking.py：settled=False & ocr_tickets=None 时绝不虚报 +2 自动券；settled=True 时回退 +2
+        class _DummyTouch:
+            def release_all(self):
+                pass
+
+        class _DummyCookNav(GameNavigator):
+            def __init__(self) -> None:
+                self.size = (2000, 900)
+                super().__init__(Config(), source=self, touch=_DummyTouch(), ocr=None)  # type: ignore[arg-type]
+                self._frame = np.full((900, 2000, 3), 40, dtype=np.uint8)
+
+            def grab(self):
+                return self._frame, time.perf_counter()
+
+            def _sleep(self, _s: float) -> None:
+                pass
+
+            def look(self, still_ok: bool = False):
+                return Screen.UNKNOWN, []
+
+        class _DummyCookModel:
+            device = "android_ort"
+
+            def normalize(self, im):
+                return cv2.resize(im, (1536, 864)), 0, 1.0
+
+            class screen_state:
+                @staticmethod
+                def classify(_c):
+                    return {"phase": "unknown"}
+
+        with (
+            mock.patch("holodreams_auto.mobile_games.cooking._prepare_and_enter_round", return_value=(True, "", False)),
+            mock.patch(
+                "holodreams_auto.mobile_games.cooking._play_single_cooking_game",
+                return_value={"natural_end": False, "burst_detected": True, "dishes": 1, "score": None, "duration_s": 5.0},
+            ),
+            mock.patch("holodreams_auto.mobile_games.cooking._settle_after_round", return_value=(False, None, "", False)),
+        ):
+            r_unsettled = run_mobile_cooking(_DummyCookNav(), once=True, auto_nav=False, model_override=_DummyCookModel())
+            self.assertEqual(r_unsettled["games_played"], 1)
+            self.assertEqual(r_unsettled["dishes_completed"], 1)
+            self.assertEqual(r_unsettled["auto_tickets_earned"], 0)
+
+        with (
+            mock.patch("holodreams_auto.mobile_games.cooking._prepare_and_enter_round", return_value=(True, "", False)),
+            mock.patch(
+                "holodreams_auto.mobile_games.cooking._play_single_cooking_game",
+                return_value={"natural_end": True, "burst_detected": True, "dishes": 1, "score": 1000, "duration_s": 5.0},
+            ),
+            mock.patch("holodreams_auto.mobile_games.cooking._settle_after_round", return_value=(True, None, "", False)),
+        ):
+            r_settled = run_mobile_cooking(_DummyCookNav(), once=True, auto_nav=False, model_override=_DummyCookModel())
+            self.assertEqual(r_settled["auto_tickets_earned"], 2)
+
+        # 3A) daily.py _leave_unknown_screen 在 20:9 下识别 High&Low 牌桌页并点击 wide_point((1140, 48), "right")
+        wide_blank = np.full((900, 2000, 3), 50, dtype=np.uint8)
+        exp_close_20_9 = wide_point((1140, 48), 2000, 900, anchor="right")
+
+        class _DailyHlNav(GameNavigator):
+            def __init__(self, seq):
+                self._seq = list(seq)
+                self._idx = 0
+                self.size = (2000, 900)
+                super().__init__(Config(), source=self, touch=_DummyTouch(), ocr=None)  # type: ignore[arg-type]
+                self.taps: list[tuple[tuple[int, int], str]] = []
+
+            def _sleep(self, _s: float) -> None:
+                pass
+
+            def tap(self, pt, what: str = "") -> None:
+                self.taps.append(((int(pt[0]), int(pt[1])), what))
+
+            def look(self, still_ok: bool = False):
+                sc, its = self._seq[min(self._idx, len(self._seq) - 1)]
+                self._idx += 1
+                self._frame = wide_blank
+                self._items = its
+                return sc, its
+
+        hl_daily_nav = _DailyHlNav([
+            (Screen.UNKNOWN, [OcrItem(40, 40, 120, 32, "HighgLow"), OcrItem(520, 560, 220, 30, "押注并开始游戏")]),
+            (Screen.UNKNOWN, [OcrItem(480, 300, 260, 30, "确定中途离开房间吗？"), OcrItem(620, 520, 120, 34, "退出房间")]),
+            (Screen.HOME, []),
+        ])
+        hl_daily_nav.go_home(timeout_s=3.0)
+        self.assertIn((exp_close_20_9, "关闭猜高低牌桌"), hl_daily_nav.taps)
+        self.assertTrue(any(lbl == "退出猜高低房间" for _, lbl in hl_daily_nav.taps))
+
+        # 3B) high_low.py 正常达标退出前若仍停在 START_BET 牌桌，主动点击右上角退出牌桌并返回乐园
+        with tempfile.TemporaryDirectory() as td_hl_exit:
+            rec_p = Path(td_hl_exit) / "hl_exit.json"
+            hl_exit_nav = _DailyHlNav([
+                (Screen.UNKNOWN, [OcrItem(520, 560, 220, 30, "押注并开始游戏")]),
+                (Screen.UNKNOWN, [OcrItem(480, 300, 260, 30, "确定中途离开房间吗？"), OcrItem(620, 520, 120, 34, "退出房间")]),
+                (Screen.PARK, []),
+            ])
+            hl_rec = CardRecognizer()
+            # 先写入当日已满币触发正常达标退出
+            from holodreams_auto.mobile_games.high_low import empty_daily_record, record_day, write_daily_record
+
+            r_full = empty_daily_record(record_day())
+            r_full["coins"] = 20000
+            write_daily_record(rec_p, r_full)
+            hl_res = run_mobile_high_low(
+                hl_exit_nav,
+                strategy="legacy",
+                max_coins=20000,
+                auto_nav=False,
+                recognizer_override=hl_rec,
+                record_path=rec_p,
+            )
+            self.assertFalse(hl_res["danger_blocked"])
+            self.assertIn((exp_close_20_9, "移动猜高低·退出牌桌"), hl_exit_nav.taps)
+            self.assertTrue(any(lbl == "移动猜高低·确认退出牌桌" for _, lbl in hl_exit_nav.taps))
+
 
 if __name__ == "__main__":
     unittest.main()

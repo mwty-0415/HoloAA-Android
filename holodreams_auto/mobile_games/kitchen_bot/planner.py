@@ -12,6 +12,7 @@ class Planner:
         self.burst_after_dish = burst_after_dish
         self.bursting = False
         self.burst_next_order = None
+        self.last_complete_at = 0.0
     def point(self,result,x,y):
         return {'x':round(x*result['scale']),'y':round(y*result['scale']+result['top'])}
     def propose(self,r):
@@ -23,11 +24,17 @@ class Planner:
         if phase=='unknown':
             self.burst_next_order = None
             if self.unknown_since is None:self.unknown_since=now
-            settling = 10 if self.order is None and self.recipe is None else 2
+            if self.order is None and self.recipe is None:
+                settling = 10
+            elif self.bursting or (self.last_complete_at > 0.0 and (now - self.last_complete_at) < 8.0):
+                settling = 4.5
+            else:
+                settling = 2
             if now-self.unknown_since<settling:return {'kind':'wait','reason':'screen transition settling'}
             return {'kind':'stop','reason':'gameplay UI absent after settling'}
         self.unknown_since=None
         if r.get('complete_overlay'):
+            self.last_complete_at = now
             if self.burst_after_dish and self.order is not None:
                 self.bursting = True
             if self.order:self.completed=max(self.completed,self.order)
